@@ -10,7 +10,7 @@
 # is strictly prohibited.
 
 """
-Unit tests for constructing Integer types from Python scalars.
+Unit tests for numeric construction and Boolean conversion.
 
 `Integer.__init__` skips the numpy round-trip when the incoming value is
 already representable in the target dtype, since the cast would return it
@@ -18,7 +18,7 @@ unchanged. The tests below pin that shortcut to the numpy cast it replaces:
 the same stored value for in-range input, the same wrap-around for out-of-range
 input, and the same exceptions for values numpy refuses outright.
 
-No GPU or compilation is involved, so these run anywhere.
+These tests run without a GPU.
 """
 
 import math
@@ -41,6 +41,10 @@ from cutlass import (
     Uint64,
     Uint128,
 )
+from cutlass._mlir import ir, passmanager
+from cutlass._mlir.dialects import arith, func, vector
+from cutlass._mlir_helpers.vector import Vector
+from cutlass.cute.tensor import TensorSSA
 
 # Integer types backed by a numpy dtype, so a cast reference exists.
 CASTABLE = [Boolean, Int8, Uint8, Int16, Uint16, Int32, Uint32, Int64, Uint64]
@@ -246,6 +250,75 @@ class TestIntegerFromNumericTypes(unittest.TestCase):
     def test_from_float_type(self):
         self.assertEqual(Int32(cutlass.Float32(5.7)).value, 5)
         self.assertEqual(Int32(cutlass.Float32(-5.7)).value, -5)
+
+
+class TestBooleanConversion(unittest.TestCase):
+    def test_scalar_and_vector(self):
+        dtypes = [
+            Int32,
+            cutlass.Float32,
+            cutlass.TFloat32,
+            cutlass.Float16,
+            cutlass.BFloat16,
+            cutlass.Float8E5M2,
+            cutlass.Float8E4M3FN,
+            cutlass.Float4E2M1FN,
+        ]
+        for dtype in dtypes:
+            values = [0, 1, 2, -2] if dtype is Int32 else [0.0, -0.0, 0.5, -0.5]
+            if dtype.is_float and (dtype.width >= 16 or dtype is cutlass.Float8E5M2):
+                values += [math.nan, math.inf, -math.inf]
+            with self.subTest(dtype=dtype), ir.Context(), ir.Location.unknown():
+                module = ir.Module.create()
+                vec_ty = ir.VectorType.get([4], dtype.mlir_type)
+                with ir.InsertionPoint(module.body):
+
+                    @func.FuncOp.from_py_func()
+                    def convert():
+                        results = []
+                        for value in values:
+                            raw = dtype(value).ir_value()
+                            vec = vector.broadcast(vec_ty, raw)
+                            for source in (
+                                dtype(raw),
+                                Vector(vec),
+                                TensorSSA(vec, ((2, 2),), dtype),
+                            ):
+                                result = source.to(Boolean)
+                                if isinstance(source, Vector):
+                                    self.assertEqual(result.shape, source.shape)
+                                results.append(result.ir_value())
+                        return results
+
+                module.operation.verify()
+                passmanager.PassManager.parse("builtin.module(canonicalize)").run(
+                    module.operation
+                )
+                module.operation.verify()
+                results = convert.func_op.body.blocks[0].operations[-1].operands
+                for i, result in enumerate(results):
+                    op = result.owner
+                    if i % 3 and dtype.is_float:
+                        # Some MLIR versions do not fold vector cmpf.
+                        self.assertEqual(op.name, "arith.cmpf")
+                        self.assertEqual(
+                            op.attributes["predicate"].value,
+                            int(arith.CmpFPredicate.UNE),
+                        )
+                        zero = op.operands[1]
+                        expected = ir.DenseElementsAttr.get_splat(
+                            zero.type, ir.FloatAttr.get(zero.type.element_type, 0.0)
+                        )
+                        self.assertEqual(zero.owner.attributes["value"], expected)
+                    else:
+                        expected = ir.IntegerAttr.get(
+                            Boolean.mlir_type, bool(values[i // 3])
+                        )
+                        if i % 3:
+                            expected = ir.DenseElementsAttr.get_splat(
+                                result.type, expected
+                            )
+                        self.assertEqual(op.attributes["value"], expected)
 
 
 if __name__ == "__main__":
