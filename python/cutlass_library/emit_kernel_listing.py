@@ -916,6 +916,9 @@ def emit_gemm_kernel_testlist(manifest, curr_build_dir, arch, mode
       f"producing {testcase_counter} test cases."
     )
 
+  if mode in ('functional_L0', 'functional_L1'):
+    testlist_csv_rows.sort()
+
   with open(outfile_name, 'w') as testlist_csv:
     csv_writer = csv.writer(testlist_csv, delimiter=',')
     csv_writer.writerow(testlist_csv_fields)
@@ -952,16 +955,8 @@ def emit_gemm_kernel_testlist(manifest, curr_build_dir, arch, mode
       for kernel_name in kernel_name_set:
           file.write(kernel_name + "\n")
 
-  # Sort L0 and L1 kernel list and csv file to avoid mixing cutlass3.x kernels and sm120_mma kernels in cutlass2.x generated together.
+  # Sort the L0 and L1 kernel lists to avoid mixing cutlass3.x kernels and sm120_mma kernels in cutlass2.x generated together.
   if mode == "functional_L0" or mode == "functional_L1":
-    # Sort the .csv file
-    outfile_name = os.path.join(curr_build_dir, f"FK_{mode}_testlist_SM{arch}_cutlass3x_gemm.csv")
-    with open(outfile_name) as file:
-      data = file.readlines()
-      data.sort()
-    with open(outfile_name, 'w') as file:
-      for i in range(len(data)):
-        file.write(data[i])
     # Sort the kernel list
     kernel_filter_outfile_name = os.path.join(curr_build_dir, f"FK_{mode}_testlist_SM{arch}_cutlass3x_gemm_kernel_filter.list")
     with open(kernel_filter_outfile_name) as file:
