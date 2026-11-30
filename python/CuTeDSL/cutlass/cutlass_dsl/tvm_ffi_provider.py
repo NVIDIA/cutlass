@@ -543,6 +543,11 @@ class TVMFFICuteCallProvider(DynamicParamPackCallProvider):
                 self.i32_type,
             )
             context.builder.find_or_declare_extern_func(
+                "_cudaGetDeviceCount",
+                [self.ptr_type],
+                self.i32_type,
+            )
+            context.builder.find_or_declare_extern_func(
                 "_cudaSetDevice",
                 [self.i32_type],
                 self.i32_type,
@@ -583,19 +588,17 @@ class TVMFFICuteCallProvider(DynamicParamPackCallProvider):
                 context.module.body.append(parsed_op)
 
     def call_cuda_module_initializer(
-        self,
-        current_block: ir.Block,
-        context: CallContext,
-        *,
-        all_devices: bool,
+        self, current_block: ir.Block, context: CallContext
     ) -> ir.Block:
         """Initialize the shared CUDA library state, returning the success block.
 
-        With ``all_devices`` the library is also set up for every visible device
-        (the explicit, eager ``module_init``). Without it only the library handle
-        is created and each entry sets up the device it is about to run on
-        (``ensure_cuda_loaded_to_device``): setting a device up waits for the work
-        already running on it, so a call must not do it for other devices.
+        Only the library handle is created here. The devices are set up
+        separately, since ``cuda_dialect_init_library_once`` does nothing once
+        the handle exists: each entry sets up the device it is about to run on
+        (``ensure_cuda_loaded_to_device``) and the explicit, eager
+        ``module_init`` sets up all of them (``load_cuda_to_all_devices``).
+        Setting a device up waits for the work already running on it, so a call
+        must not do it for other devices.
         """
         assert context.builder is not None
         with ir.InsertionPoint(current_block):
@@ -603,14 +606,9 @@ class TVMFFICuteCallProvider(DynamicParamPackCallProvider):
                 self.cuda_global_state_symbol, self.ptr_type
             )
             cuda_init_ptr = self.address_of("cuda_init", self.ptr_type)
-            if all_devices:
-                cuda_load_to_device_ptr = self.address_of(
-                    "cuda_load_to_device", self.ptr_type
-                )
-            else:
-                # No per-device callback: cuda_dialect_init_library_once then
-                # only loads the library.
-                cuda_load_to_device_ptr = llvm.inttoptr(self.ptr_type, self.i64(0))
+            # No per-device callback: cuda_dialect_init_library_once then only
+            # loads the library.
+            cuda_load_to_device_ptr = llvm.inttoptr(self.ptr_type, self.i64(0))
             set_error_ptr = self.address_of(
                 "TVMFFIErrorSetRaisedFromCStr", self.ptr_type
             )
@@ -640,16 +638,6 @@ class TVMFFICuteCallProvider(DynamicParamPackCallProvider):
             # cuda_dialect_init_library_once has already populated the TVM error.
             llvm.return_(arg=self.i32(-1))
 
-        if all_devices:
-            # Every device is set up now: the entries have nothing left to do.
-            with ir.InsertionPoint(success_block):
-                llvm.atomicrmw(
-                    llvm.AtomicBinOp._or,
-                    self.address_of(self.cuda_loaded_devices_symbol, self.ptr_type),
-                    self.i64(-1),
-                    llvm.AtomicOrdering.seq_cst,
-                )
-
         return success_block
 
     def insert_lazy_init_cuda(
@@ -657,9 +645,107 @@ class TVMFFICuteCallProvider(DynamicParamPackCallProvider):
     ) -> ir.Block:
         """Declare and lazily initialize the shared CUDA library state."""
         self.declare_cuda_module_state(context)
-        return self.call_cuda_module_initializer(
-            current_block, context, all_devices=False
+        return self.call_cuda_module_initializer(current_block, context)
+
+    def _cuda_device_bit(self, device: ir.Value) -> ir.Value:
+        """Bit of ``device`` (an i32 index) in the loaded-devices mask, 0 past bit 63."""
+        device_i64 = llvm.zext(self.i64_type, device)
+        in_range = llvm.icmp(llvm.ICmpPredicate.ult, device_i64, self.i64(64))
+        return llvm.select(
+            in_range,
+            llvm.shl(self.i64(1), self.and_(device_i64, self.i64(63)), 0),
+            self.i64(0),
         )
+
+    def _load_cuda_to_device(
+        self,
+        current_block: ir.Block,
+        context: CallContext,
+        device: ir.Value,
+        device_bit: ir.Value,
+    ) -> ir.Block:
+        """Set the library up for ``device`` and record it in the loaded-devices mask."""
+        with ir.InsertionPoint(current_block):
+            result = llvm.call(
+                result=self.i32_type,
+                callee="cuda_load_to_device",
+                callee_operands=[
+                    self.address_of(self.cuda_global_state_symbol, self.ptr_type),
+                    device,
+                ],
+                op_bundle_sizes=[],
+                op_bundle_operands=[],
+            )
+        current_block = self.check_cuda_error(result, current_block, context)
+        with ir.InsertionPoint(current_block):
+            llvm.atomicrmw(
+                llvm.AtomicBinOp._or,
+                self.address_of(self.cuda_loaded_devices_symbol, self.ptr_type),
+                device_bit,
+                llvm.AtomicOrdering.seq_cst,
+            )
+        return current_block
+
+    def load_cuda_to_all_devices(
+        self, current_block: ir.Block, context: CallContext
+    ) -> ir.Block:
+        """Set the library up for every visible device not set up yet."""
+        assert context.builder is not None
+        device_count_alloca = context.builder.create_alloca(
+            context.entry_block, self.i32_type, array_size=1
+        )
+        device_alloca = context.builder.create_alloca(
+            context.entry_block, self.i32_type, array_size=1
+        )
+        with ir.InsertionPoint(current_block):
+            result = llvm.call(
+                result=self.i32_type,
+                callee="_cudaGetDeviceCount",
+                callee_operands=[device_count_alloca],
+                op_bundle_sizes=[],
+                op_bundle_operands=[],
+            )
+        current_block = self.check_cuda_error(result, current_block, context)
+
+        header_block = current_block.create_after()
+        check_block = header_block.create_after()
+        load_block = check_block.create_after()
+        next_block = load_block.create_after()
+        done_block = next_block.create_after()
+        with ir.InsertionPoint(current_block):
+            device_count = llvm.load(self.i32_type, device_count_alloca)
+            llvm.store(value=self.i32(0), addr=device_alloca)
+            self.br(header_block)
+
+        with ir.InsertionPoint(header_block):
+            device = llvm.load(self.i32_type, device_alloca)
+            self.cond_br(
+                cond=llvm.icmp(llvm.ICmpPredicate.slt, device, device_count),
+                true_block=check_block,
+                false_block=done_block,
+            )
+
+        with ir.InsertionPoint(check_block):
+            loaded = llvm.load(
+                self.i64_type,
+                self.address_of(self.cuda_loaded_devices_symbol, self.ptr_type),
+            )
+            device_bit = self._cuda_device_bit(device)
+            self.cond_br(
+                cond=self.not_equal(self.and_(loaded, device_bit), self.i64(0)),
+                true_block=next_block,
+                false_block=load_block,
+            )
+
+        load_block = self._load_cuda_to_device(load_block, context, device, device_bit)
+        with ir.InsertionPoint(load_block):
+            self.br(next_block)
+
+        with ir.InsertionPoint(next_block):
+            llvm.store(value=llvm.add(device, self.i32(1), 0), addr=device_alloca)
+            self.br(header_block)
+
+        return done_block
 
     def ensure_cuda_loaded_to_device(
         self, current_block: ir.Block, context: CallContext, device: ir.Value
@@ -671,15 +757,11 @@ class TVMFFICuteCallProvider(DynamicParamPackCallProvider):
         Devices past bit 63 are not recorded and are set up on every call.
         """
         with ir.InsertionPoint(current_block):
-            loaded_ptr = self.address_of(self.cuda_loaded_devices_symbol, self.ptr_type)
-            loaded = llvm.load(self.i64_type, loaded_ptr)
-            device_i64 = llvm.zext(self.i64_type, device)
-            in_range = llvm.icmp(llvm.ICmpPredicate.ult, device_i64, self.i64(64))
-            device_bit = llvm.select(
-                in_range,
-                llvm.shl(self.i64(1), self.and_(device_i64, self.i64(63)), 0),
-                self.i64(0),
+            loaded = llvm.load(
+                self.i64_type,
+                self.address_of(self.cuda_loaded_devices_symbol, self.ptr_type),
             )
+            device_bit = self._cuda_device_bit(device)
             load_block = current_block.create_after()
             continuation_block = load_block.create_after()
             self.cond_br(
@@ -689,25 +771,8 @@ class TVMFFICuteCallProvider(DynamicParamPackCallProvider):
                 branch_weights=self.BRANCH_WEIGHTS_LIKELY,
             )
 
+        load_block = self._load_cuda_to_device(load_block, context, device, device_bit)
         with ir.InsertionPoint(load_block):
-            result = llvm.call(
-                result=self.i32_type,
-                callee="cuda_load_to_device",
-                callee_operands=[
-                    self.address_of(self.cuda_global_state_symbol, self.ptr_type),
-                    device,
-                ],
-                op_bundle_sizes=[],
-                op_bundle_operands=[],
-            )
-        load_block = self.check_cuda_error(result, load_block, context)
-        with ir.InsertionPoint(load_block):
-            llvm.atomicrmw(
-                llvm.AtomicBinOp._or,
-                loaded_ptr,
-                device_bit,
-                llvm.AtomicOrdering.seq_cst,
-            )
             self.br(continuation_block)
 
         return continuation_block
@@ -755,9 +820,12 @@ class TVMFFICuteCallProvider(DynamicParamPackCallProvider):
             "TypeError",
             ["Expects 0 parameters when calling: `module_init()`"],
         )
-        current_block = self.call_cuda_module_initializer(
-            current_block, context, all_devices=True
+        current_block = self.call_cuda_module_initializer(current_block, context)
+        self.cuda_error_handle_block = self.create_shared_cuda_error_block(
+            current_block, context
         )
+        current_block = self.load_cuda_to_all_devices(current_block, context)
+        self.cuda_error_handle_block = None
 
         with ir.InsertionPoint(current_block):
             fields = (

@@ -24,6 +24,7 @@ the driver, which only a process exit clears. Needs two GPUs and PyTorch.
 """
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -134,6 +135,59 @@ print("PASS" if ok else f"FAIL {got}", flush=True)
 os._exit(0 if ok else 1)
 """
 
+# An explicit module_init() after a lazy call on GPU 0 finds the library already
+# loaded; it must still set GPU 1 up before the entry stops doing it itself.
+_MODULE_INIT_AFTER_LAZY_CALL = _COMMON + """
+import subprocess, tempfile
+import tvm_ffi
+from cutlass.runtime import find_runtime_libraries
+
+@cute.kernel
+def k(out: cute.Tensor, val: cutlass.Int32) -> None:
+    tid, _, _ = cute.arch.thread_idx()
+    if tid == 0:
+        out[0] = val
+
+@cute.jit
+def host(out: cute.Tensor, val: cutlass.Int32, stream: cu.CUstream) -> None:
+    k(out, val).launch(grid=(1, 1, 1), block=(32, 1, 1), smem=100 * 1024, stream=stream)
+
+outs = [torch.zeros(4, dtype=torch.int32, device=f"cuda:{d}") for d in range(2)]
+streams = [torch.cuda.Stream(device=f"cuda:{d}") for d in range(2)]
+torch.cuda.set_device(0)
+fn = cute.compile(
+    host,
+    from_dlpack(outs[0], enable_tvm_ffi=True),
+    0,
+    cu.CUstream(streams[0].cuda_stream),
+    options="--enable-tvm-ffi",
+)
+
+def run(entry, d: int) -> None:
+    torch.cuda.set_device(d)
+    entry(outs[d], 41 + d, streams[d].cuda_stream)
+    streams[d].synchronize()
+
+with tempfile.TemporaryDirectory() as tmp:
+    obj, so = os.path.join(tmp, "host.o"), os.path.join(tmp, "host.so")
+    with open(obj, "wb") as f:
+        f.write(fn.dump_to_object("host"))
+    libs = find_runtime_libraries(enable_tvm_ffi=True)
+    rpaths = [f"-Wl,-rpath,{os.path.dirname(lib)}" for lib in libs]
+    subprocess.check_call(["g++", "-shared", "-o", so, obj, *libs, *rpaths])
+    mod = tvm_ffi.load_module(so)
+    entry = mod.get_function("host")
+    if sys.argv[1] == "lazy_first":
+        run(entry, 0)
+    mod.get_function("module_init")()
+    run(entry, 1)
+    run(entry, 0)
+got = [int(o[0].item()) for o in outs]
+ok = got == [41, 42]
+print("PASS" if ok else f"FAIL {got}", flush=True)
+os._exit(0 if ok else 1)
+"""
+
 
 def _run(script: str, *args: str, tvm_ffi: bool) -> subprocess.CompletedProcess:
     env = dict(os.environ)
@@ -182,6 +236,13 @@ class TestMultiGpuFirstLaunch(unittest.TestCase):
             for order in ("0,1", "1,0"):
                 with self.subTest(tvm_ffi=tvm_ffi, order=order):
                     self._check(_ATTRIBUTES_ON_EVERY_DEVICE, order, tvm_ffi=tvm_ffi)
+
+    def test_module_init_sets_up_every_device(self) -> None:
+        if shutil.which("g++") is None:
+            self.skipTest("g++ is not available")
+        for order in ("init_first", "lazy_first"):
+            with self.subTest(order=order):
+                self._check(_MODULE_INIT_AFTER_LAZY_CALL, order, tvm_ffi=True)
 
 
 if __name__ == "__main__":
