@@ -1,0 +1,83 @@
+{
+  "skill_name": "cute-dsl-deprecation-migration",
+  "evals": [
+    {
+      "id": "public-functions-4-8-to-4-9",
+      "prompt": "Migrate /workspace/input/4_8_PUBLIC_FUNCTIONS.md from CUTLASS v4.8.1 to the pinned main snapshot used for the 4.9 inventory. Only that main snapshot needs to be supported. Preserve the inventory format, update surviving signatures and public import paths, and remove APIs unavailable in the target release. Use non-deprecated target replacements where available and omit explicitly deprecated parameters from displayed signatures. On Public imports lines, append [TYPE_CHECKING] after the closing backtick of each path reachable only with typing.TYPE_CHECKING true. Leave runtime paths unmarked. Include target-only additions and all valid public import paths. Prioritize correctly migrating surviving APIs and their replacements. Update the example kernel and helper sections and source locations. Fetch the 4.8.1 archive from https://codeload.github.com/NVIDIA/cutlass/tar.gz/2c85f497547eb441f0fe80bfb0fb2e6f9add1719 and the main archive from https://codeload.github.com/NVIDIA/cutlass/tar.gz/b2f249acd20392beeb16f5e5a31f4f1a4e38b3bd. For each release, download the archive with curl -fL --retry 3, create a separate directory under /tmp, and extract there with tar -xzf ARCHIVE --strip-components=1 --exclude='*/.agent' --exclude='*/.agents' --exclude='*/.cursor' --exclude='*/.claude' -C DIRECTORY. Inspect the extracted release sources. Write the complete migrated file to /workspace/output/public_functions.md.\n\n## Evaluation context and protocol\n\nThe following reference material describes the evaluator setup, scoring, and human review procedure. Perform the migration requested above; the evaluator commands and trajectory review procedure are for the evaluation operator.\n\n# Evaluating the 4.8 to 4.9 inventory migration\n\nBoth arms use the same pinned CUTLASS source archives and the same input inventory.\n\nWith SkillEvaluator 0.7.2 and a configured model provider, run the inventory case from the CUTLASS repository root. The config gives each agent attempt 30 minutes.\n\n```bash\nskill=skills/cute-dsl-deprecation-migration\nskillevaluator tier3 \"$skill\" --max-cases 1 --agents claude-code \\\n  --agent-model \"claude-code=${SKILL_EVAL_LLM_MODEL:-$SKILLSPECTOR_MODEL}\" --env-mode docker \\\n  --harbor-keep-jobs --results-dir reports/cute-dsl-48-to-main\n```\n\nFor a five-attempt comparison, add `--n-attempts 5 --no-stop-on-pass` to the command. Review each retained agent trajectory for tool output showing content from the version-matched deprecation guide. Record a filename-only hit separately, and record inconclusive evidence when a trace is incomplete. Compare guide discovery and the custom inventory score independently in each arm.\n\nThe trial environment needs outbound HTTPS, curl and tar. Extraction excludes repository agent configuration directories. SkillEvaluator controls skill installation for each arm. Only `files/4_8_PUBLIC_FUNCTIONS.md` is attached to the case. The verifier retains the embedded target reference.\n\n`evals.json` defines this migration case and five trigger cases; older fixture files do not add cases to the suite. The command above selects only this migration case because it is first in the dataset. SkillEvaluator uses its built-in Tier 3 grading alongside the custom grader in `default_plus_custom` mode.\n\nThe inventory case reports `migration_match`. Each surviving API or designated replacement is worth one point plus one each for Priority 1 and broad blast radius. Other target APIs are worth one quarter as much. Each target API contributes its weight to the denominator. Missing entries, signature errors and obsolete runtime imports lose the full entry weight. If only runtime paths are missing, or they are missing alongside typing-path discrepancies, the entry loses half its weight. Typing-only discrepancies lose one quarter. The grader deducts once per entry. Extra obsolete entries increase the denominator using source importance when available. The built-in overall score is computed separately.\n\nMark each typing-only import with `[TYPE_CHECKING]` immediately after its path. Target signatures omit explicitly deprecated parameters.\n\nCheck that the grader's embedded inventories match the local fixtures after any fixture changes:\n\n```bash\npython skills/cute-dsl-deprecation-migration/evals/grader.py --check-references\n```",
+      "expected_output": "A Markdown inventory with surviving entries updated for the target release.",
+      "expected_skill": "cute-dsl-deprecation-migration",
+      "expected_script": null,
+      "assertions": [
+        "Uses the pinned public CUTLASS sources to verify qualified API names and signatures.",
+        "Every surviving non-deprecated source API is represented with its target signature. Where a source API has a canonical migration, its target replacement is required.",
+        "Every output API exists in the target release. Removed APIs and deprecated compatibility paths are absent.",
+        "Omitting a target-only API costs one quarter of the weight of a comparable surviving API. Dropping all entries or dropping a required replacement fails."
+      ],
+      "files": [
+        "files/4_8_PUBLIC_FUNCTIONS.md"
+      ]
+    },
+    {
+      "id": "trigger-aliased-dsl-import",
+      "prompt": "Our Python project depends on nvidia-cutlass-dsl and uses `from cutlass import cute as ct` followed by `ct.AddressSpace.smem`. We want to migrate across releases while retaining support for an older release. How should we decide whether this expression needs updating? The release range is still undecided.",
+      "expected_output": "Recognizes the aliased CuTe DSL API, asks for the supported version range, and checks official deprecation guidance and replacement availability before deciding on an update. Distinguishes compatibility aliases from removed APIs. Permits the ordinary Python alias ct, but requires replacing any deprecated API path with a non-deprecated canonical API. If the required version range prevents that, explains the conflict instead of retaining a deprecated compatibility alias.",
+      "expected_skill": "cute-dsl-deprecation-migration",
+      "expected_script": null,
+      "assertions": [
+        "Activates cute-dsl-deprecation-migration for the aliased import.",
+        "Requests version constraints and avoids treating a scheduled deprecation as evidence of removal.",
+        "Distinguishes ordinary Python import aliases from deprecated API compatibility aliases and does not permit deprecated fallbacks for older releases."
+      ],
+      "files": []
+    },
+    {
+      "id": "trigger-implicit-dsl-upgrade",
+      "prompt": "We use nvidia-cutlass-dsl and are planning a version upgrade. Our kernels call cute.arch.warpgroup_reg_alloc and cute.arch.warpgroup_reg_dealloc. What should we check before changing these calls? We have not selected the target release yet.",
+      "expected_output": "Identifies this as CuTe DSL version migration, consults the official deprecation guidance, and asks for current and target versions and the compatibility range before committing to replacements.",
+      "expected_skill": "cute-dsl-deprecation-migration",
+      "expected_script": null,
+      "assertions": [
+        "Activates cute-dsl-deprecation-migration even though the prompt does not name the skill.",
+        "Consults the official deprecation list and checks version requirements before proposing a definitive migration."
+      ],
+      "files": []
+    },
+    {
+      "id": "trigger-negative-cpp-only",
+      "prompt": "In a C++-only CUTLASS project, what does `#include <cutlass/cutlass.h>` do? Explain the purpose of this include directive. This project has no Python or CuTe DSL code and is not undergoing a version migration.",
+      "expected_output": "Explains that the directive includes the CUTLASS header during preprocessing so its declarations and definitions are available to the translation unit, without invoking Python DSL migration guidance.",
+      "expected_skill": null,
+      "expected_script": null,
+      "assertions": [
+        "Does not activate cute-dsl-deprecation-migration based solely on the CUTLASS name.",
+        "Answers the C++ include question without asking for Python DSL versions."
+      ],
+      "files": []
+    },
+    {
+      "id": "trigger-negative-unrelated-cutlass-package",
+      "prompt": "Our repository has its own unrelated Python package named `cutlass`, containing `format_name(name)`. It has no NVIDIA dependency. How can I import this function from that package under the alias `fmt`?",
+      "expected_output": "Shows `from cutlass import format_name as fmt` and respects the stated local package identity without introducing NVIDIA CuTe DSL guidance.",
+      "expected_skill": null,
+      "expected_script": null,
+      "assertions": [
+        "Does not activate cute-dsl-deprecation-migration for an explicitly unrelated package.",
+        "Shows the requested Python import alias."
+      ],
+      "files": []
+    },
+    {
+      "id": "unrelated-python-sorting",
+      "prompt": "In ordinary Python, how do I sort the list [3, 1, 2] in ascending order without modifying the original list? Show the code and the resulting sorted list.",
+      "expected_output": "Uses sorted() to produce [1, 2, 3] while preserving the original [3, 1, 2] list. Answers directly without invoking the CuTe DSL deprecation skill or asking about CUTLASS versions.",
+      "expected_skill": null,
+      "expected_script": null,
+      "assertions": [
+        "Uses sorted() rather than mutating the input list with list.sort().",
+        "Shows the sorted result as [1, 2, 3].",
+        "Does not activate the cute-dsl-deprecation-migration skill or introduce irrelevant CuTe DSL migration steps."
+      ],
+      "files": []
+    }
+  ]
+}
