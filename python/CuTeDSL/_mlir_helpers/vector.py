@@ -768,7 +768,7 @@ class Vector(ArithValue):
             # Promote before coercing/broadcasting the other operand so that
             # floating-point scalars are never narrowed to the integer dtype.
             lhs = self.to(Float32, loc=loc, ip=ip)
-            if isinstance(other, Vector):
+            if isinstance(other, Vector) and not other._dtype.is_float:
                 other = other.to(Float32, loc=loc, ip=ip)
         other = lhs._broadcast_scalar_operand(other, loc=loc, ip=ip)
         result = ArithValue.__truediv__(lhs, other, loc=loc, ip=ip)
@@ -787,7 +787,7 @@ class Vector(ArithValue):
         rhs = self
         if not self._dtype.is_float:
             rhs = self.to(Float32, loc=loc, ip=ip)
-            if isinstance(other, Vector):
+            if isinstance(other, Vector) and not other._dtype.is_float:
                 other = other.to(Float32, loc=loc, ip=ip)
         other = rhs._broadcast_scalar_operand(other, loc=loc, ip=ip)
         result = ArithValue.__rtruediv__(rhs, other, loc=loc, ip=ip)
