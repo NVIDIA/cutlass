@@ -102,7 +102,7 @@ class Sm100MatrixTransposeKernelV2:
         self.buffer_align_bytes = 128
 
         # Get shared memory capacity for stage computation
-        self.smem_capacity = utils.get_smem_capacity_in_bytes("sm_100")
+        self.smem_capacity = cutlass.memory.get_smem_capacity_in_bytes("sm_100")
 
     @staticmethod
     def _compute_stages(
@@ -334,7 +334,7 @@ class Sm100MatrixTransposeKernelV2:
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
 
         # ---------------- Shared mem & staged buffers ----------------
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
         sA_staged = storage.sA.get_tensor(

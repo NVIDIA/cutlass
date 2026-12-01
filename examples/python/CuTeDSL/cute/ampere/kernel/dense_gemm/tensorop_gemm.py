@@ -447,7 +447,7 @@ class TensorOpGemm:
                 ]
 
             # Shared memory buffer
-            smem = cutlass.utils.SmemAllocator()
+            smem = cutlass.memory.SmemAllocator()
             # Shared memory allocated for operations with A, B will be
             # overwritten for operations on C. This is to improve performance
             # by reducing the size of shared memory requested by each block

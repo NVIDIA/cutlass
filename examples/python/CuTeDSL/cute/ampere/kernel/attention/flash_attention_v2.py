@@ -37,7 +37,6 @@ import cutlass.cute as cute
 from cutlass.cute.nvgpu import cpasync, warp
 from cutlass.cute.runtime import from_dlpack
 import cutlass.pipeline as pipeline
-import cutlass.utils as utils
 
 """
 A flash attention v2 forward pass example for NVIDIA Ampere SM80 architecture using CUTE DSL.
@@ -166,7 +165,7 @@ class FlashAttentionForwardAmpere:
         # Check if block size setting is out of shared memory capacity
         # Shared memory usage: Q tile + (K tile + V tile) where K and V use the same tile size
         smem_usage = (m_block_size * head_dim + n_block_size * head_dim * 2) * 2
-        smem_capacity = utils.get_smem_capacity_in_bytes("sm_80")
+        smem_capacity = cutlass.memory.get_smem_capacity_in_bytes("sm_80")
         if smem_usage > smem_capacity:
             return False
 
@@ -416,7 +415,7 @@ class FlashAttentionForwardAmpere:
         # ///////////////////////////////////////////////////////////////////////////////
         # Get shared memory buffer
         # ///////////////////////////////////////////////////////////////////////////////
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
 
         storage = smem.allocate(SharedStorage)
         sQ = storage.sQ.get_tensor(sQ_layout)

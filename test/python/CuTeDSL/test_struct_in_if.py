@@ -23,7 +23,6 @@ import unittest
 
 import cutlass
 import cutlass.cute as cute
-import cutlass.utils as utils
 from cutlass import Float32, Int32
 from cutlass.cute.runtime import make_fake_tensor
 
@@ -53,7 +52,7 @@ class TestStructInIf(unittest.TestCase):
         @cute.kernel
         def k(gA: cute.Tensor):
             tidx, _, _ = cute.arch.thread_idx()
-            smem_alloc = utils.SmemAllocator()
+            smem_alloc = cutlass.memory.SmemAllocator()
             storage = smem_alloc.allocate(_OneTile)
             sA_layout = cute.make_layout((128,), stride=(1,))
             if tidx == Int32(0):
@@ -75,7 +74,7 @@ class TestStructInIf(unittest.TestCase):
         @cute.kernel
         def k(gA: cute.Tensor):
             tidx, _, _ = cute.arch.thread_idx()
-            smem_alloc = utils.SmemAllocator()
+            smem_alloc = cutlass.memory.SmemAllocator()
             storage = smem_alloc.allocate(_OneTile)
             sA_layout = cute.make_layout((128,), stride=(1,))
             sA = storage.sA.get_tensor(sA_layout)
@@ -96,7 +95,7 @@ class TestStructInIf(unittest.TestCase):
         @cute.kernel
         def k(gA: cute.Tensor):
             tidx, _, _ = cute.arch.thread_idx()
-            smem_alloc = utils.SmemAllocator()
+            smem_alloc = cutlass.memory.SmemAllocator()
             storage = smem_alloc.allocate(_Outer)
             inner_layout = cute.make_layout((64,), stride=(1,))
             if tidx == Int32(0):
@@ -117,7 +116,7 @@ class TestStructInIf(unittest.TestCase):
         @cute.kernel
         def k(gA: cute.Tensor):
             tidx, _, _ = cute.arch.thread_idx()
-            smem_alloc = utils.SmemAllocator()
+            smem_alloc = cutlass.memory.SmemAllocator()
             storage = smem_alloc.allocate(_OneTile)
             sA_layout = cute.make_layout((128,), stride=(1,))
             if tidx == Int32(0):
@@ -142,7 +141,7 @@ class TestStructInIf(unittest.TestCase):
         def k(gA: cute.Tensor):
             tidx, _, _ = cute.arch.thread_idx()
             warp = tidx // Int32(32)
-            smem_alloc = utils.SmemAllocator()
+            smem_alloc = cutlass.memory.SmemAllocator()
             storage = smem_alloc.allocate(_Outer)
             inner_layout = cute.make_layout((64,), stride=(1,))
             outer_layout = cute.make_layout((64,), stride=(1,))
@@ -171,7 +170,7 @@ class TestStructInIf(unittest.TestCase):
         @cute.kernel
         def k(gA: cute.Tensor):
             tidx, _, _ = cute.arch.thread_idx()
-            smem_alloc = utils.SmemAllocator()
+            smem_alloc = cutlass.memory.SmemAllocator()
             storage = smem_alloc.allocate(_OneTile)
             sA_layout = cute.make_layout((128,), stride=(1,))
             i = Int32(0)

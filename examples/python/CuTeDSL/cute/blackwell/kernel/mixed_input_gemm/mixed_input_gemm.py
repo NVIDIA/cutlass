@@ -729,7 +729,7 @@ class MixedInputGemmKernel:
         )
         tidx, _, _ = cute.arch.thread_idx()
 
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
         # Initialize load2transform pipeline, which tracks the dependencies between TMA's loading
@@ -819,7 +819,7 @@ class MixedInputGemmKernel:
         )
 
         # Tensor memory dealloc barrier init
-        tmem = utils.TmemAllocator(
+        tmem = cutlass.memory.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=self.tmem_ptr_sync_barrier,
             allocator_warp_id=self.epilog_warp_id[0],
@@ -1765,7 +1765,7 @@ class MixedInputGemmKernel:
         # Compute tmem columns required for accumulator
         acc_shape = tiled_mma.partition_shape_C(mma_tiler_mnk[:2])
         tCtAcc_stage1 = tiled_mma.make_fragment_C(cute.append(acc_shape, 1))
-        num_tmem_acc_col_per_stage = utils.get_num_tmem_alloc_cols(tCtAcc_stage1, True)
+        num_tmem_acc_col_per_stage = cutlass.memory.get_num_tmem_alloc_cols(tCtAcc_stage1, True)
         # Heuristic to decide the number of stages for accumulator
         sm100_tmem_columns = cute.arch.get_max_tmem_alloc_cols("sm_100")
         accumulator_stage_count = sm100_tmem_columns // num_tmem_acc_col_per_stage
@@ -1805,7 +1805,7 @@ class MixedInputGemmKernel:
         )
         c_bytes = c_bytes_per_stage * c_stage_count
 
-        smem_capacity = utils.get_smem_capacity_in_bytes("sm_100")
+        smem_capacity = cutlass.memory.get_smem_capacity_in_bytes("sm_100")
         bytes_per_pipeline_stage = 16
         if scale_mode == TransformMode.ConvertOnly:
             scale_load2trans_stage_count = 0

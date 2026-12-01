@@ -35,7 +35,6 @@ import cutlass.cute as cute
 from cutlass.cute.runtime import from_dlpack
 from cutlass._mlir.dialects import llvm
 import cutlass.pipeline as pipeline
-import cutlass.utils as utils
 
 """
 A HSTU attention forward pass example for NVIDIA Ampere SM80 architecture using Cute DSL, based on the example of flash_attention_v2 for Ampere.
@@ -180,7 +179,7 @@ class HSTUAttentionForwardAmpere(object):
                 cute.struct.MemRange[self._dtype, cute.cosize(sRAB_layout)], 1024
             ]
 
-        assert SharedStorage.size_in_bytes() < utils.get_smem_capacity_in_bytes(
+        assert SharedStorage.size_in_bytes() < cutlass.memory.get_smem_capacity_in_bytes(
             "sm_80"
         ), "insufficient shared memory"
 
@@ -465,7 +464,7 @@ class HSTUAttentionForwardAmpere(object):
         # ///////////////////////////////////////////////////////////////////////////////
         # Get shared memory buffer
         # ///////////////////////////////////////////////////////////////////////////////
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(SharedStorage)
         sQ = storage.sQ.get_tensor(sQ_layout)
         sK = storage.sK.get_tensor(sKV_layout)

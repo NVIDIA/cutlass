@@ -248,7 +248,7 @@ class GroupedGemmKernel:
             self.c_dtype, self.c_layout, self.epi_tile, 1
         )
 
-        self.smem_capacity = utils.get_smem_capacity_in_bytes()
+        self.smem_capacity = cutlass.memory.get_smem_capacity_in_bytes()
 
         # Compute stage counts
         self.num_acc_stage = 2
@@ -301,7 +301,7 @@ class GroupedGemmKernel:
         tCtAcc_fake = tiled_mma.make_fragment_C(
             cute.append(acc_shape, self.num_acc_stage)
         )
-        self.num_tmem_alloc_cols = utils.get_num_tmem_alloc_cols(
+        self.num_tmem_alloc_cols = cutlass.memory.get_num_tmem_alloc_cols(
             tCtAcc_fake, arch=self.arch
         )
 
@@ -785,7 +785,7 @@ class GroupedGemmKernel:
             tmem_dealloc_mbar_ptr: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
 
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(SharedStorage)
 
         # =================================================================
@@ -846,7 +846,7 @@ class GroupedGemmKernel:
             barrier_id=self.tmem_alloc_sync_bar_id,
             num_threads=32 * len((self.mma_warp_id, *self.epilogue_warp_id)),
         )
-        tmem = utils.TmemAllocator(
+        tmem = cutlass.memory.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
             allocator_warp_id=self.epilogue_warp_id[0],

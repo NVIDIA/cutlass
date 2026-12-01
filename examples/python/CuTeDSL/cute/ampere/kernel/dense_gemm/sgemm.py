@@ -306,7 +306,7 @@ class SGemm:
         # tAsA: (CPY, CPY_M, CPY_K, PIPE)  , tBsB: (CPY, CPY_N, CPY_K, PIPE)
         # ///////////////////////////////////////////////////////////////////////////////
         # Create shared memory buffer
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         sA = smem.allocate_tensor(mA.element_type, sA_layout, 16)
         sB = smem.allocate_tensor(mB.element_type, sB_layout, 16)
         thr_copy_A = tiled_copy_A.get_slice(tidx)

@@ -186,7 +186,7 @@ class Sm100MatrixTransposeKernelV1:
         # We need two buffers for transpose:
         # sA: Source Tile (swizzled)
         # sB: Destination Tile (swizzled) for TMA Store
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
         sA = storage.sA.get_tensor(smem_layout_sA.outer, swizzle=smem_layout_sA.inner)
         # sA = cute.make_tensor(storage.sA.iterator, smem_layout_sA)

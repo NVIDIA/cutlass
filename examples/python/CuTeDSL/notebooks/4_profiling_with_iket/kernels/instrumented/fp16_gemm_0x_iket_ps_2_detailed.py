@@ -34,7 +34,6 @@ from functools import partial, lru_cache
 import cutlass
 from cutlass import Numeric
 import cutlass.cute as cute
-import cutlass.utils as utils
 import cutlass.pipeline as pipeline
 from cutlass.cute.nvgpu import cpasync, tcgen05, OperandMajorMode
 import cutlass.utils.blackwell_helpers as sm100_utils
@@ -100,7 +99,7 @@ def kernel(
     #
 
     # Allocate SMEM
-    smem = cutlass.utils.SmemAllocator()
+    smem = cutlass.memory.SmemAllocator()
     storage = smem.allocate(SharedStorage)
     sA = smem.allocate_tensor(
         element_type=io_dtype,
@@ -120,7 +119,7 @@ def kernel(
         barrier_id=1,
         num_threads=threads_per_cta,
     )
-    tmem = utils.TmemAllocator(
+    tmem = cutlass.memory.TmemAllocator(
         storage.tmem_holding_buf.ptr,
         barrier_for_retrieve=tmem_alloc_barrier,
     )

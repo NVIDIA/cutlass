@@ -222,7 +222,7 @@ class CtaNorm:
         var  = sum((x - mean) ^ 2) / D
         y[i] = (x[i] - mean) / sqrt(var + eps) * weight[i] + bias[i]
         """
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         acc = smem.allocate_tensor(cutlass.Float32, self.warps_per_cta + 1)
         # Reduce x
         val = cute.Float32(0.0)
@@ -262,7 +262,7 @@ class CtaNorm:
         """
         y[i] = x[i] / sqrt(sum(x ^ 2) / D + eps) * w[i]
         """
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         acc = smem.allocate_tensor(cutlass.Float32, self.warps_per_cta + 1)
         val = cute.Float32(0.0)
         for i in range(cute.size(x, mode=[1])):
