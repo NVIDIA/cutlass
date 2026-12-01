@@ -69,7 +69,10 @@ class CudaDialectJitModule:
         # done lazily, only for the devices this module actually runs on.
         self._load_to_device = load_to_device
         self._loaded_devices: set[int] = set()
-        self._device_lock = threading.Lock()
+        # One lock per device, so that a setup waiting for one device does not
+        # hold back the first call under another one.
+        self._device_locks: dict[int, threading.Lock] = {}
+        self._device_locks_guard = threading.Lock()
 
     def load_to_device(self, device: int) -> None:
         """Resolves the kernels and applies device scoped attributes for ``device``.
@@ -77,11 +80,15 @@ class CudaDialectJitModule:
         Idempotent and thread safe. Only ``device`` is touched: setting a
         device scoped attribute makes the driver load the module into that
         device's context, which waits for work already running there, so it
-        must not be done for devices this module is not about to run on.
+        must not be done for devices this module is not about to run on. For
+        the same reason the setups of different devices do not wait for each
+        other.
         """
         if self._load_to_device is None or device in self._loaded_devices:
             return
-        with self._device_lock:
+        with self._device_locks_guard:
+            device_lock = self._device_locks.setdefault(device, threading.Lock())
+        with device_lock:
             if device in self._loaded_devices:
                 return
             self._load_to_device(device)
@@ -336,24 +343,22 @@ class CudaDialectJitCompiledFunction(JitCompiledFunction):
 
         checkCudaErrors((cuda_runtime.cudaError_t(err.value),))
 
-        device_id = ctypes.c_int32(0)
-        pointer_to_device_id = ctypes.pointer(device_id)
-
-        cuda_load_args: List[Any] = [
-            pointer_to_pointer_to_library,
-            pointer_to_device_id,
-            pointer_to_err,
-        ]
-        packed_args = (ctypes.c_void_p * len(cuda_load_args))()
-        for i, arg in enumerate(cuda_load_args):
-            packed_args[i] = ctypes.cast(arg, ctypes.c_void_p)
-
-        # The closure keeps the argument storage and the engine function alive.
+        # The closure keeps the library handle and the engine function alive.
+        # The device and error slots are per call: different devices may be set
+        # up at the same time.
         def load_to_device(dev: int) -> None:
-            device_id.value = dev
-            err.value = 0
-            cuda_load_to_device(packed_args)
-            checkCudaErrors((cuda_runtime.cudaError_t(err.value),))
+            device_id = ctypes.c_int32(dev)
+            load_err = ctypes.c_int32(0)
+            cuda_load_args: List[Any] = [
+                pointer_to_pointer_to_library,
+                ctypes.pointer(device_id),
+                ctypes.pointer(load_err),
+            ]
+            packed_load_args = (ctypes.c_void_p * len(cuda_load_args))()
+            for i, arg in enumerate(cuda_load_args):
+                packed_load_args[i] = ctypes.cast(arg, ctypes.c_void_p)
+            cuda_load_to_device(packed_load_args)
+            checkCudaErrors((cuda_runtime.cudaError_t(load_err.value),))
 
         return [cuda_runtime.cudaLibrary_t(library.value)], load_to_device
 

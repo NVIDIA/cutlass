@@ -101,6 +101,66 @@ print("PASS" if ok else "DEADLOCK", flush=True)
 os._exit(0 if ok else 1)
 """
 
+# GPU 0 is busy, and one thread is already waiting in the first launch of a
+# kernel on it. The first launch of the same kernel on GPU 1 must not wait for
+# that thread.
+_BUSY_FIRST_LAUNCH_ON_OTHER_DEVICE = _COMMON + """
+@cute.kernel
+def spin_kernel(flag: cute.Tensor) -> None:
+    tid, _, _ = cute.arch.thread_idx()
+    if tid == 0:
+        while cute.arch.load(flag.iterator, cutlass.Int32, sem="acquire", scope="sys") == 0:
+            pass
+
+@cute.jit
+def spin_host(flag: cute.Tensor, stream: cu.CUstream) -> None:
+    spin_kernel(flag).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
+
+@cute.kernel
+def noop_kernel() -> None:
+    pass
+
+@cute.jit
+def noop_host(stream: cu.CUstream) -> None:
+    noop_kernel().launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
+
+s0, s1 = torch.cuda.Stream(device="cuda:0"), torch.cuda.Stream(device="cuda:1")
+cu_s0, cu_s1 = cu.CUstream(s0.cuda_stream), cu.CUstream(s1.cuda_stream)
+flag = torch.ones(1, dtype=torch.int32, pin_memory=True)
+flag_cute = from_dlpack(flag)
+torch.cuda.set_device(0)
+spin_fn = cute.compile(spin_host, flag_cute, cu_s0)
+spin_fn(flag_cute, cu_s0)
+s0.synchronize()
+noop_fn = cute.compile(noop_host, cu_s1)
+
+flag[0] = 0
+spinning, done = threading.Event(), threading.Event()
+
+def gpu0() -> None:
+    torch.cuda.set_device(0)
+    spin_fn(flag_cute, cu_s0)
+    time.sleep(0.15)
+    spinning.set()
+    noop_fn(cu_s0)          # first launch on GPU 0: waits for the spinning kernel
+    s0.synchronize()
+
+def gpu1() -> None:
+    spinning.wait()
+    time.sleep(1.0)         # let the other thread get into its first launch
+    torch.cuda.set_device(1)
+    noop_fn(cu_s1)          # first launch of the same kernel, on GPU 1
+    flag[0] = 1
+    s1.synchronize()
+    done.set()
+
+threading.Thread(target=gpu0, daemon=True).start()
+threading.Thread(target=gpu1, daemon=True).start()
+ok = done.wait(timeout=20.0)
+print("PASS" if ok else "DEADLOCK", flush=True)
+os._exit(0 if ok else 1)
+"""
+
 # 100 KB of dynamic shared memory is above the default limit: the launch needs
 # the max-dynamic-shared-memory attribute set for the device it runs on.
 _ATTRIBUTES_ON_EVERY_DEVICE = _COMMON + """
@@ -230,6 +290,11 @@ class TestMultiGpuFirstLaunch(unittest.TestCase):
         for tvm_ffi in (False, True):
             with self.subTest(tvm_ffi=tvm_ffi):
                 self._check(_BUSY_OTHER_DEVICE, tvm_ffi=tvm_ffi)
+
+    def test_first_launch_does_not_wait_for_first_launch_on_other_device(self) -> None:
+        for tvm_ffi in (False, True):
+            with self.subTest(tvm_ffi=tvm_ffi):
+                self._check(_BUSY_FIRST_LAUNCH_ON_OTHER_DEVICE, tvm_ffi=tvm_ffi)
 
     def test_device_attributes_set_on_every_device(self) -> None:
         for tvm_ffi in (False, True):
