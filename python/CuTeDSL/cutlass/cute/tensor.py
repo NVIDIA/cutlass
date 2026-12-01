@@ -1839,6 +1839,23 @@ class TensorSSA(Vector):
         per-element op's result back into a TensorSSA."""
         return TensorSSA(result_ir, shape=self._shape, dtype=self._dtype)
 
+    def _wrap_result(
+        self,
+        result_ir: "ir.Value",
+        *,
+        dtype: Optional[Type[Numeric]] = None,
+        loc: Optional[ir.Location] = None,
+        ip: Optional[ir.InsertionPoint] = None,
+    ) -> "TensorSSA":
+        """Keep the nested shape when an elementwise result changes dtype."""
+        return TensorSSA(
+            result_ir,
+            shape=self._shape,
+            dtype=self._dtype if dtype is None else dtype,
+            loc=loc,
+            ip=ip,
+        )
+
     @property
     def _count(self) -> int:
         """Total element count — flatten CuTe nested shape before multiplying.
@@ -2456,6 +2473,81 @@ class TensorSSA(Vector):
         return self._apply_op(operator.xor, other, flip=True, loc=loc, ip=ip)
 
     @dsl_user_op
+    def __lshift__(
+        self,
+        other: object,
+        *,
+        loc: Optional[ir.Location] = None,
+        ip: Optional[ir.InsertionPoint] = None,
+    ) -> "TensorSSA":
+        """
+        Returns the element-wise left shift of the tensor by ``other``.
+
+        :param other: The shift amount, a tensor of the same shape or a scalar.
+        :type other: TensorSSA or Numeric or int
+        :return: The element-wise ``self << other`` with the same shape as the inputs.
+        :rtype: TensorSSA
+        """
+        return self._apply_op(operator.lshift, other, loc=loc, ip=ip)
+
+    @dsl_user_op
+    def __rlshift__(
+        self,
+        other: object,
+        *,
+        loc: Optional[ir.Location] = None,
+        ip: Optional[ir.InsertionPoint] = None,
+    ) -> "TensorSSA":
+        """
+        Returns the element-wise left shift of ``other`` by the tensor.
+
+        :param other: The value to shift, a tensor of the same shape or a scalar.
+        :type other: TensorSSA or Numeric or int
+        :return: The element-wise ``other << self`` with the same shape as the inputs.
+        :rtype: TensorSSA
+        """
+        return self._apply_op(operator.lshift, other, flip=True, loc=loc, ip=ip)
+
+    @dsl_user_op
+    def __rshift__(
+        self,
+        other: object,
+        *,
+        loc: Optional[ir.Location] = None,
+        ip: Optional[ir.InsertionPoint] = None,
+    ) -> "TensorSSA":
+        """
+        Returns the element-wise right shift of the tensor by ``other``.
+
+        Unsigned tensors shift logically (``shrui``), signed tensors
+        arithmetically (``shrsi``).
+
+        :param other: The shift amount, a tensor of the same shape or a scalar.
+        :type other: TensorSSA or Numeric or int
+        :return: The element-wise ``self >> other`` with the same shape as the inputs.
+        :rtype: TensorSSA
+        """
+        return self._apply_op(operator.rshift, other, loc=loc, ip=ip)
+
+    @dsl_user_op
+    def __rrshift__(
+        self,
+        other: object,
+        *,
+        loc: Optional[ir.Location] = None,
+        ip: Optional[ir.InsertionPoint] = None,
+    ) -> "TensorSSA":
+        """
+        Returns the element-wise right shift of ``other`` by the tensor.
+
+        :param other: The value to shift, a tensor of the same shape or a scalar.
+        :type other: TensorSSA or Numeric or int
+        :return: The element-wise ``other >> self`` with the same shape as the inputs.
+        :rtype: TensorSSA
+        """
+        return self._apply_op(operator.rshift, other, flip=True, loc=loc, ip=ip)
+
+    @dsl_user_op
     def __or__(
         self,
         other: object,
@@ -2889,7 +2981,7 @@ class TensorSSA(Vector):
         *,
         loc: Optional[ir.Location] = None,
         ip: Optional[ir.InsertionPoint] = None,
-    ) -> ir.Value:
+    ) -> Vector:
         """
         Returns int8 ir value of Boolean tensor.
         When we need to store Boolean tensor ssa, use ir_value_int8().
@@ -2899,7 +2991,7 @@ class TensorSSA(Vector):
         :param ip: Insertion point for MLIR operations, defaults to None
         :type ip: Optional[InsertionPoint], optional
         :return: The int8 value of this Boolean
-        :rtype: ir.Value
+        :rtype: Vector
         """
         assert self.element_type is Boolean, (
             f"Only boolean type needs to be converted to int8, got {self.element_type}"
@@ -3019,7 +3111,7 @@ class TensorSSA(Vector):
 @dsl_user_op
 def full(
     shape: Shape,
-    fill_value: Union[ir.Value, int, float, bool, Numeric],
+    fill_value: Union[int, float, bool, Numeric],
     dtype: Type[Numeric],
     *,
     loc: Optional[ir.Location] = None,

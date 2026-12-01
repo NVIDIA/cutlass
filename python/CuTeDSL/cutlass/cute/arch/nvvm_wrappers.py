@@ -10,9 +10,11 @@
 # is strictly prohibited.
 
 import enum
+import re
 import types
 from functools import partial
 from typing import (
+    TYPE_CHECKING,
     Any,
     Optional,
     Tuple,
@@ -34,6 +36,8 @@ import cutlass.cutlass_dsl as cutlass_dsl
 
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import arith, builtin, llvm, math, nvvm as _nvvm_raw, vector
+from cutlass._mlir_helpers.arith import ArithValue
+from cutlass._mlir_helpers.vector import Vector
 
 from .constants import WARP_SIZE
 from .elect import make_warp_uniform
@@ -61,6 +65,10 @@ from ..typing import (
     Tensor,
     as_numeric,
 )
+
+if TYPE_CHECKING:
+    from ..tensor import TensorSSA
+
 
 FULL_MASK = 0xFFFFFFFF
 
@@ -809,21 +817,12 @@ def movmatrix_trans(
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> Int32:
-    """
-    Transposes an 8x8 matrix of 16-bit elements held across a warp, with
-    ``movmatrix.sync.aligned.m8n8.trans.b16``.
+    """Transposes an 8x8 matrix of 16-bit elements held across a warp.
 
-    Before and after, lane ``4 * g + t`` holds row ``g``, columns ``2 * t`` (low
-    16 bits) and ``2 * t + 1`` (high 16 bits). This is the layout of an 8x8 tile
-    of an ``mma.sync`` fragment, so the result is the transposed tile's fragment
-    with no trip through shared memory. Every lane of the warp must execute it.
-
-    See https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-movmatrix-instruction
-
-    :param src: this lane's two elements, packed in an Int32
-    :type src: Int32
-    :return: this lane's two elements of the transposed matrix
-    :rtype: Int32
+    Alias of `cutlass.experimental.primitives.movmatrix_trans`, which holds the
+    full documentation. The import is deferred because
+    `cutlass.experimental.primitives` imports from `cutlass.cute.arch` at module
+    load time; importing it back at module scope here would be circular.
     """
     from cutlass.experimental.primitives import movmatrix_trans as _movmatrix_trans
 
@@ -1179,7 +1178,7 @@ def fence_proxy(
 
 
 @dsl_user_op
-def vote_sync_op(
+def _vote_sync_op(
     pred: Boolean,
     kind: Literal["any", "all", "uni", "ballot"],
     mask: Int = FULL_MASK,
@@ -1228,7 +1227,7 @@ def vote_ballot_sync(
 
     See the `PTX documentation <https://docs.nvidia.com/cuda/parallel-thread-execution/#parallel-synchronization-and-communication-instructions-vote-sync>`__.
     """
-    return vote_sync_op(pred, "ballot", mask, loc=loc, ip=ip)
+    return _vote_sync_op(pred, "ballot", mask, loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -1253,7 +1252,7 @@ def vote_any_sync(
 
     See the `PTX documentation <https://docs.nvidia.com/cuda/parallel-thread-execution/#parallel-synchronization-and-communication-instructions-vote-sync>`__.
     """
-    return vote_sync_op(pred, "any", mask, loc=loc, ip=ip)
+    return _vote_sync_op(pred, "any", mask, loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -1278,7 +1277,7 @@ def vote_all_sync(
 
     See the `PTX documentation <https://docs.nvidia.com/cuda/parallel-thread-execution/#parallel-synchronization-and-communication-instructions-vote-sync>`__.
     """
-    return vote_sync_op(pred, "all", mask, loc=loc, ip=ip)
+    return _vote_sync_op(pred, "all", mask, loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -1301,7 +1300,7 @@ def vote_uni_sync(
             threads in mask
     :rtype: Boolean
     """
-    return vote_sync_op(pred, "uni", mask, loc=loc, ip=ip)
+    return _vote_sync_op(pred, "uni", mask, loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -1510,9 +1509,9 @@ def _packed_f32x2_vec_type(v: Any, *, loc: Optional[ir.Location] = None) -> ir.T
 
 @dsl_user_op
 def calc_packed_f32x2_op(
-    src_a: Union[Tuple[Float32, ...], ir.Value],
-    src_b: Union[Tuple[Float32, ...], ir.Value],
-    src_c: Optional[Union[Tuple[Float32, ...], ir.Value]],
+    src_a: Union[Tuple[Float32, ...], "TensorSSA"],
+    src_b: Union[Tuple[Float32, ...], "TensorSSA"],
+    src_c: Optional[Union[Tuple[Float32, ...], "TensorSSA"]],
     calc_func: Callable,
     *,
     result_type_inferred: bool = False,
@@ -1520,13 +1519,14 @@ def calc_packed_f32x2_op(
     ftz: Optional[bool] = None,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
-) -> Union[Tuple[Float32, ...], ir.Value]:
+) -> Union[Tuple[Float32, ...], "TensorSSA"]:
     """Apply a packed-f32x2 NVVM op to scalar tuples or to vectors.
 
     Operands may be tuples of ``Float32`` -- in which case a tuple of the same
-    width comes back -- or ``<N x f32>`` vectors, in which case a vector comes
-    back and no pack/unpack is emitted. All operands must agree in width; the
-    op carries ``SameOperandsAndResultType``.
+    width comes back -- or ``Float32`` ``TensorSSA`` fragments, in which case a
+    ``TensorSSA`` of the same shape comes back and no pack/unpack is emitted.
+    All operands must agree in width; the op carries
+    ``SameOperandsAndResultType``.
     """
     from cutlass._mlir.dialects.nvvm import FPRoundingMode
 
@@ -1765,6 +1765,7 @@ def _add_packed_half2_ptx(
         write_only_types=[Int32],
         read_only_args=[a, b],
         predicate=predicate,
+        has_side_effects=predicate is not None,
         loc=loc,
         ip=ip,
     )
@@ -1789,6 +1790,7 @@ def _exp2_packed_half2_ptx(
         write_only_types=[Int32],
         read_only_args=[a],
         predicate=predicate,
+        has_side_effects=predicate is not None,
         loc=loc,
         ip=ip,
     )
@@ -1882,6 +1884,7 @@ def _sub_packed_half2_ptx(
         write_only_types=[Int32],
         read_only_args=[a, b],
         predicate=predicate,
+        has_side_effects=predicate is not None,
         loc=loc,
         ip=ip,
     )
@@ -2697,7 +2700,7 @@ def _ex2_approx_ftz_f32(
             [Float32(a).ir_value(loc=loc, ip=ip)],
             "ex2.approx.ftz.f32 $0, $1;",
             "=f,f",
-            has_side_effects=True,
+            has_side_effects=False,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
         )
@@ -2724,7 +2727,7 @@ def cvt_i8_bf16(
     *,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
-) -> ir.Value:
+) -> ArithValue:
     src_i16 = arith.extui(Int16.mlir_type, src_i8, loc=loc, ip=ip)
     val_i16 = llvm.inline_asm(
         Uint16.mlir_type,
@@ -2746,11 +2749,11 @@ def cvt_i8_bf16(
 
 @dsl_user_op
 def cvt_i8x2_to_bf16x2(
-    src_vec2: ir.Value,
+    src_vec2: Vector,
     *,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
-) -> ir.Value:
+) -> Vector:
     if not cutlass_dsl.target_version(min_version="13.1"):
         raise cutlass_dsl.DSLCudaVerNotImplemented(
             feature="cvt_i8x2_to_bf16x2", required_version="13.1"
@@ -2777,11 +2780,11 @@ def cvt_i8x2_to_bf16x2(
 
 @dsl_user_op
 def cvt_i8x4_to_bf16x4(
-    src_vec4: ir.Value,
+    src_vec4: Vector,
     *,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
-) -> ir.Value:
+) -> Vector:
     if not cutlass_dsl.target_version(min_version="13.1"):
         raise cutlass_dsl.DSLCudaVerNotImplemented(
             feature="cvt_i8x4_to_bf16x4", required_version="13.1"
@@ -2827,11 +2830,11 @@ def cvt_i8x4_to_bf16x4(
 # Convert vector of 2 float values to vector of 2 bfloat16 values with satfinite rounding
 @dsl_user_op
 def cvt_f32x2_bf16x2(
-    src_vec2: ir.Value,
+    src_vec2: Vector,
     *,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
-) -> ir.Value:
+) -> Vector:
     src0 = vector.extract(src_vec2, [], [0])
     src1 = vector.extract(src_vec2, [], [1])
     rst = llvm.inline_asm(
@@ -2842,7 +2845,7 @@ def cvt_f32x2_bf16x2(
         ],
         "cvt.rn.satfinite.bf16x2.f32 $0, $1, $2;",
         "=r,f,f",
-        has_side_effects=True,
+        has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
@@ -2872,7 +2875,7 @@ def cvt_f32_bf16(
 
 @dsl_user_op
 def cvt_f32_tf32(
-    src_f32: Union[float, Float32, ir.Value],
+    src_f32: Union[float, Float32],
     *,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
@@ -2902,11 +2905,11 @@ def cvt_f32_tf32(
 # Convert vector of 4 int8 values to vector of 4 float32 values
 @dsl_user_op
 def cvt_i8x4_to_f32x4(
-    src_vec4: ir.Value,
+    src_vec4: Vector,
     *,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
-) -> ir.Value:
+) -> Vector:
     zero = arith.constant(Int32.mlir_type, 0, loc=loc, ip=ip)
     mask4 = (
         arith.constant(Int32.mlir_type, 0x00000001, loc=loc, ip=ip),
@@ -2924,7 +2927,7 @@ def cvt_i8x4_to_f32x4(
         ],
         "dp4a.s32.s32 $0, $1, $2, $3;",
         "=r,r,r,r",
-        has_side_effects=True,
+        has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
@@ -2937,7 +2940,7 @@ def cvt_i8x4_to_f32x4(
         ],
         "dp4a.s32.s32 $0, $1, $2, $3;",
         "=r,r,r,r",
-        has_side_effects=True,
+        has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
@@ -2950,7 +2953,7 @@ def cvt_i8x4_to_f32x4(
         ],
         "dp4a.s32.s32 $0, $1, $2, $3;",
         "=r,r,r,r",
-        has_side_effects=True,
+        has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
@@ -2963,7 +2966,7 @@ def cvt_i8x4_to_f32x4(
         ],
         "dp4a.s32.s32 $0, $1, $2, $3;",
         "=r,r,r,r",
-        has_side_effects=True,
+        has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
@@ -2974,7 +2977,7 @@ def cvt_i8x4_to_f32x4(
         ],
         "cvt.rn.f32.s32 $0, $1;",
         "=f,r",
-        has_side_effects=True,
+        has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
@@ -2985,7 +2988,7 @@ def cvt_i8x4_to_f32x4(
         ],
         "cvt.rn.f32.s32 $0, $1;",
         "=f,r",
-        has_side_effects=True,
+        has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
@@ -2996,7 +2999,7 @@ def cvt_i8x4_to_f32x4(
         ],
         "cvt.rn.f32.s32 $0, $1;",
         "=f,r",
-        has_side_effects=True,
+        has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
@@ -3007,7 +3010,7 @@ def cvt_i8x4_to_f32x4(
         ],
         "cvt.rn.f32.s32 $0, $1;",
         "=f,r",
-        has_side_effects=True,
+        has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
@@ -3021,11 +3024,11 @@ def cvt_i8x4_to_f32x4(
 # Convert vector of 2 int8 values to vector of 2 float32 values
 @dsl_user_op
 def cvt_i8x2_to_f32x2(
-    src_vec2: ir.Value,
+    src_vec2: Vector,
     *,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
-) -> ir.Value:
+) -> Vector:
     zero = arith.constant(Int32.mlir_type, 0, loc=loc, ip=ip)
     mask2 = (
         arith.constant(Int32.mlir_type, 0x00000001, loc=loc, ip=ip),
@@ -3042,7 +3045,7 @@ def cvt_i8x2_to_f32x2(
         ],
         "dp4a.s32.s32 $0, $1, $2, $3;",
         "=r,r,r,r",
-        has_side_effects=True,
+        has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
@@ -3055,7 +3058,7 @@ def cvt_i8x2_to_f32x2(
         ],
         "dp4a.s32.s32 $0, $1, $2, $3;",
         "=r,r,r,r",
-        has_side_effects=True,
+        has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
@@ -3066,7 +3069,7 @@ def cvt_i8x2_to_f32x2(
         ],
         "cvt.rn.f32.s32 $0, $1;",
         "=f,r",
-        has_side_effects=True,
+        has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
@@ -3077,7 +3080,7 @@ def cvt_i8x2_to_f32x2(
         ],
         "cvt.rn.f32.s32 $0, $1;",
         "=f,r",
-        has_side_effects=True,
+        has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
@@ -3507,6 +3510,17 @@ def log2_of_pow2_int(
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> Int32:
+    """Return ``log2(a)`` for a power-of-two integer ``a``.
+
+    Emits ``brev.b32`` followed by ``bfind.shiftamt.u32``, which yields the
+    index of the lowest set bit of ``a``. That index is ``log2(a)`` when ``a``
+    is a power of two; for ``a == 0`` the result is ``-1``.
+
+    :param a: A power of two.
+    :type a: Int32
+    :return: The base-2 logarithm of ``a``.
+    :rtype: Int32
+    """
     tmp = llvm.inline_asm(
         Int32.mlir_type,
         [a.ir_value(loc=loc, ip=ip)],
@@ -3973,39 +3987,42 @@ def _atomic(
         ip=ip,
     )
 
-    # Return raw result for vectors, wrapped for scalars
+    if isinstance(val, Vector):
+        return val._wrap_like(result)
     return result if is_vector else val_type(result)
 
 
 def atomic_add(
-    ptr: Union[ir.Value, Pointer],
-    val: Union[Numeric, ir.Value],
+    ptr: Pointer,
+    val: Union[Numeric, Vector],
     *,
     sem: Optional[Literal["relaxed", "release", "acquire", "acq_rel"]] = None,
     scope: Optional[Literal["gpu", "cta", "cluster", "sys"]] = None,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
-) -> Union[Numeric, ir.Value]:
+) -> Union[Numeric, Vector]:
     """
     Performs an atomic addition operation.
 
     Atomically adds `val` to the value at memory location `ptr` and returns the old value.
 
     :param ptr: Pointer to memory location
-    :param val: Value to add (scalar Numeric or vector ir.Value)
-    :type val: Union[Numeric, ir.Value]
+    :param val: Value to add (scalar Numeric or cutlass.Vector)
+    :type val: Union[Numeric, Vector]
     :param sem: Memory semantic ("relaxed", "release", "acquire", "acq_rel")
     :type sem: Optional[Literal["relaxed", "release", "acquire", "acq_rel"]]
     :param scope: Memory scope ("gpu", "cta", "cluster", "sys")
     :type scope: Optional[Literal["gpu", "cta", "cluster", "sys"]]
-    :return: Old value at memory location
-    :rtype: Union[Numeric, ir.Value]
+    :return: Old value at memory location. A ``TensorSSA`` operand returns a
+        ``TensorSSA`` with the same nested shape and dtype; a flat ``Vector``
+        operand returns a ``Vector`` with the same dtype.
+    :rtype: Union[Numeric, Vector]
     """
     return _atomic(ptr, val, op="add", sem=sem, scope=scope, loc=loc, ip=ip)
 
 
 def atomic_and(
-    ptr: Union[ir.Value, Pointer],
+    ptr: Pointer,
     val: Numeric,
     *,
     sem: Optional[Literal["relaxed", "release", "acquire", "acq_rel"]] = None,
@@ -4032,7 +4049,7 @@ def atomic_and(
 
 
 def atomic_or(
-    ptr: Union[ir.Value, Pointer],
+    ptr: Pointer,
     val: Numeric,
     *,
     sem: Optional[Literal["relaxed", "release", "acquire", "acq_rel"]] = None,
@@ -4059,7 +4076,7 @@ def atomic_or(
 
 
 def atomic_xor(
-    ptr: Union[ir.Value, Pointer],
+    ptr: Pointer,
     val: Numeric,
     *,
     sem: Optional[Literal["relaxed", "release", "acquire", "acq_rel"]] = None,
@@ -4086,7 +4103,7 @@ def atomic_xor(
 
 
 def atomic_max(
-    ptr: Union[ir.Value, Pointer],
+    ptr: Pointer,
     val: Numeric,
     *,
     sem: Optional[Literal["relaxed", "release", "acquire", "acq_rel"]] = None,
@@ -4113,7 +4130,7 @@ def atomic_max(
 
 
 def atomic_min(
-    ptr: Union[ir.Value, Pointer],
+    ptr: Pointer,
     val: Numeric,
     *,
     sem: Optional[Literal["relaxed", "release", "acquire", "acq_rel"]] = None,
@@ -4140,7 +4157,7 @@ def atomic_min(
 
 
 def atomic_exch(
-    ptr: Union[ir.Value, Pointer],
+    ptr: Pointer,
     val: Numeric,
     *,
     sem: Optional[Literal["relaxed", "release", "acquire", "acq_rel"]] = None,
@@ -4168,7 +4185,7 @@ def atomic_exch(
 
 @dsl_user_op
 def atomic_fmax(
-    ptr: Union[ir.Value, Pointer],
+    ptr: Pointer,
     val: Float32,
     *,
     sign_bit: Optional[bool] = None,
@@ -4183,7 +4200,7 @@ def atomic_fmax(
     including canonical NaN.
 
     :param ptr: Pointer to the memory location.
-    :type ptr: Union[ir.Value, Pointer]
+    :type ptr: Pointer
     :param val: Value to combine with memory.
     :type val: Float32
     :param sign_bit: Known sign bit of ``val``, defaults to None. WARNING: if
@@ -4230,7 +4247,7 @@ def atomic_fmax(
 
 @dsl_user_op
 def atomic_fmin(
-    ptr: Union[ir.Value, Pointer],
+    ptr: Pointer,
     val: Float32,
     *,
     sign_bit: Optional[bool] = None,
@@ -4245,7 +4262,7 @@ def atomic_fmin(
     including canonical NaN.
 
     :param ptr: Pointer to the memory location.
-    :type ptr: Union[ir.Value, Pointer]
+    :type ptr: Pointer
     :param val: Value to combine with memory.
     :type val: Float32
     :param sign_bit: Known sign bit of ``val``, defaults to None. WARNING: if
@@ -4292,7 +4309,7 @@ def atomic_fmin(
 
 @_deprecated("atomic_max_float32 is deprecated, use atomic_fmax instead")
 def atomic_max_float32(
-    ptr: Union[ir.Value, Pointer],
+    ptr: Pointer,
     value: Float32,
     *,
     positive_only: bool = True,
@@ -4307,7 +4324,7 @@ def atomic_max_float32(
 
 @dsl_user_op
 def atomic_cas(
-    ptr: Union[ir.Value, Pointer],
+    ptr: Pointer,
     *,
     cmp: Numeric,
     val: Numeric,
@@ -4373,8 +4390,8 @@ def atomic_cas(
 
 @dsl_user_op
 def store(
-    ptr: Union[ir.Value, Pointer],
-    val: Union[Numeric, ir.Value],
+    ptr: Pointer,
+    val: Union[Numeric, Vector],
     *,
     level1_eviction_priority: Optional[
         Literal[
@@ -4398,8 +4415,8 @@ def store(
     :param ptr: Pointer to store to. Supports:
         - ir.Value (LLVM pointer)
         - cute.ptr (_Pointer instance)
-    :param val: Value to store (scalar Numeric or vector ir.Value)
-    :type val: Union[Numeric, ir.Value]
+    :param val: Value to store (scalar Numeric or cutlass.Vector)
+    :type val: Union[Numeric, Vector]
     :param level1_eviction_priority: L1 cache eviction policy string literal:
         "evict_normal" : .level1::eviction_priority = .L1::evict_normal
         "evict_first" : .level1::eviction_priority = .L1::evict_first
@@ -4466,9 +4483,10 @@ def store(
 
 @dsl_user_op
 def load(
-    ptr: Union[ir.Value, Pointer],
+    ptr: Pointer,
     dtype: Union[type[Numeric], ir.VectorType],
     *,
+    num_elements: Optional[int] = None,
     sem: Optional[Literal["relaxed", "acquire"]] = None,
     scope: Optional[Literal["gpu", "cta", "cluster", "sys"]] = None,
     level1_eviction_priority: Optional[
@@ -4485,7 +4503,7 @@ def load(
     level_prefetch_size: Optional[Literal["size_64b", "size_128b", "size_256b"]] = None,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
-) -> Union[Numeric, ir.Value]:
+) -> Union[Numeric, "TensorSSA", Vector]:
     """
     Load a value from a memory location.
 
@@ -4496,6 +4514,13 @@ def load(
         - Scalar: Numeric type class (Int8, Uint8, Int32, Float32, etc.)
         - Vector: ir.VectorType for vectorized load (e.g., ir.VectorType.get([4], Int64.mlir_type))
     :type dtype: Union[type[Numeric], ir.VectorType]
+    :param num_elements: Number of consecutive elements to load as a one-dimensional
+        ``TensorSSA`` with shape ``(num_elements,)`` and element type ``dtype``.
+        Must be a positive compile-time integer and requires a Numeric type class
+        for ``dtype``. Omit for a scalar load or when passing an ``ir.VectorType``.
+        The caller must provide enough accessible elements and the alignment
+        required by the selected vector load. Supported widths and qualifiers
+        depend on the target architecture.
     :param sem: Memory semantic string literal:
     :param scope: Memory scope string literal:
     :param level1_eviction_priority: L1 cache eviction policy string literal:
@@ -4513,9 +4538,21 @@ def load(
         "size_64b" : .level::prefetch_size = .L2::64B
         "size_128b" : .level::prefetch_size = .L2::128B
         "size_256b" : .level::prefetch_size = .L2::256B
-    :return: Loaded value (scalar Numeric or vector ir.Value)
-    :rtype: Union[Numeric, ir.Value]
+    :return: A scalar Numeric when ``num_elements`` is omitted, or a ``TensorSSA``
+        when it is supplied. The legacy ``ir.VectorType`` form returns a ``Vector``.
+    :rtype: Union[Numeric, TensorSSA, Vector]
+    :raises TypeError: If ``num_elements`` is not a compile-time integer or its
+        ``dtype`` is not a Numeric type class.
+    :raises ValueError: If ``num_elements`` is not positive or is combined with
+        an ``ir.VectorType``.
+
+    Example::
+
+        values = cute.arch.load(ptr, cutlass.Uint32, num_elements=4, cop="cg")
+        shifted = values >> 1
     """
+    from ..tensor import TensorSSA
+
     from cutlass._mlir.dialects.nvvm import (
         MemOrderKind,
         MemScopeKind,
@@ -4524,6 +4561,16 @@ def load(
         SharedSpace,
         L2PrefetchSize,
     )
+
+    if num_elements is not None:
+        if type(num_elements) is not int:
+            raise TypeError("num_elements must be a compile-time integer")
+        if num_elements <= 0:
+            raise ValueError("num_elements must be positive")
+        if isinstance(dtype, ir.VectorType):
+            raise ValueError("num_elements cannot be combined with an ir.VectorType")
+        if not isinstance(dtype, type) or not issubclass(dtype, Numeric):
+            raise TypeError("num_elements requires a Numeric type class for dtype")
 
     # Enhance enums and convert string literals to enum types
     MemOrderKind = _enhance_enum_with_str_mapping(MemOrderKind)
@@ -4543,17 +4590,15 @@ def load(
     # Normalize pointer type to MLIR ir.Value
     ptr = _normalize_ptr(ptr, op="load", loc=loc, ip=ip)
 
-    # Determine if dtype is a vector type or scalar type
-    is_vector = isinstance(dtype, ir.VectorType) and isinstance(dtype, ir.VectorType)
-
-    if is_vector:
-        # Vector load: dtype is already an ir.VectorType
+    if isinstance(dtype, ir.VectorType):
         mlir_type = dtype
-        scalar_dtype = None  # We don't need to wrap the result
     else:
-        # Scalar load: dtype is a Numeric type class
         mlir_type = dtype.mlir_type
-        scalar_dtype = dtype
+        if num_elements == 1:
+            # Use a scalar bit load, including for types without a scalar NVVM load.
+            mlir_type = ir.IntegerType.get_signless(dtype.width)
+        elif num_elements is not None:
+            mlir_type = ir.VectorType.get([num_elements], mlir_type, loc=loc)
 
     result = nvvm.load_ext(
         res=mlir_type,
@@ -4568,18 +4613,22 @@ def load(
         ip=ip,
     )
 
-    # Return raw ir.Value for vectors, wrapped Numeric for scalars
-    if is_vector:
+    if isinstance(dtype, ir.VectorType):
         return result
-    else:
-        assert scalar_dtype is not None
-        return scalar_dtype(result)
+    if num_elements is not None:
+        if num_elements == 1:
+            if mlir_type != dtype.mlir_type:
+                result = arith.bitcast(dtype.mlir_type, result, loc=loc, ip=ip)
+            vector_type = ir.VectorType.get([1], dtype.mlir_type, loc=loc)
+            result = vector.broadcast(vector_type, result, loc=loc, ip=ip)
+        return TensorSSA(result, (num_elements,), dtype, loc=loc, ip=ip)
+    return dtype(result)
 
 
 @dsl_user_op
 def red(
-    ptr: Union[ir.Value, Pointer],
-    val: Union[Numeric, ir.Value],
+    ptr: Pointer,
+    val: Union[Numeric, Vector],
     *,
     op: Literal["add", "min", "max", "umin", "umax", "and", "or", "xor"],
     dtype: Union[
@@ -4612,8 +4661,8 @@ def red(
     :param ptr: Pointer to memory location (global or shared). Supports:
         - ir.Value (LLVM pointer)
         - cute.ptr (_Pointer instance)
-    :param val: Value to reduce with the memory location (scalar Numeric or vector ir.Value)
-    :type val: Union[Numeric, ir.Value]
+    :param val: Value to reduce with the memory location (scalar Numeric or cutlass.Vector)
+    :type val: Union[Numeric, Vector]
     :param op: Reduction operation string literal:
         "add"  : Addition
         "min"  : Minimum (signedness determined by dtype)
@@ -4805,11 +4854,11 @@ def cvt_f4e2m1x4_to_f16x4(
 # Convert 8 float4e2m1 values to 8 float16 values
 @dsl_user_op
 def cvt_f4e2m1x8_to_f16x8(
-    src_vec8: ir.Value,
+    src_vec8: Vector,
     *,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
-) -> ir.Value:
+) -> Vector:
     # pack 8 float4e2m1 into 1 int32 value and fill upper bits with 0
     src_i32 = llvm.bitcast(Int32.mlir_type, src_vec8, loc=loc, ip=ip)
     rst_i32x4 = llvm.inline_asm(
@@ -4840,9 +4889,9 @@ def cvt_f4e2m1x8_to_f16x8(
 
 @dsl_user_op
 def cvt_f32x4_to_fp4x4(
-    src_vec_f32: ir.Value,
+    src_vec_f32: Vector,
     rbits: Union[int, Int32, Uint32],
-    dst_ty: Union[ir.TypeAttr, ir.Type],
+    dst_ty: Type[Numeric],
     *,
     relu: bool = False,
     loc: Optional[ir.Location] = None,
@@ -4855,20 +4904,21 @@ def cvt_f32x4_to_fp4x4(
 
     :param src_vec_f32: Input ``vector<4xf32>``.
     :param rbits: Random bits used for stochastic rounding.
-    :param dst_ty: Target FP4 element type.
+    :param dst_ty: Target FP4 element Numeric type class.
     :param relu: Whether to clamp negative values to zero.
     :return: Four packed FP4 values represented as ``Int16``.
     """
     arch = cutlass_dsl.BaseDSL._get_dsl().get_arch_enum()
     if arch not in cvt_f32x4_to_fp4x4.supported_archs:  # type: ignore[attr-defined]
         raise DSLRuntimeError(f"cvt_f32x4_to_fp4x4 is not supported on {arch}")
-    if not isinstance(dst_ty, ir.TypeAttr):
-        dst_ty = ir.TypeAttr.get(dst_ty)
+    dst_ir_type = getattr(dst_ty, "mlir_type", dst_ty)
+    if not isinstance(dst_ir_type, ir.TypeAttr):
+        dst_ir_type = ir.TypeAttr.get(dst_ir_type)
     return Int16(
         nvvm.convert_f32x4_to_f4x4(
             src_vec_f32,
             Int32(rbits),
-            dst_ty,
+            dst_ir_type,
             relu=relu,
             loc=loc,
             ip=ip,
@@ -4878,14 +4928,14 @@ def cvt_f32x4_to_fp4x4(
 
 @dsl_user_op
 def cvt_f32x4_to_fp6x4(
-    src_vec_f32: ir.Value,
+    src_vec_f32: Vector,
     rbits: Union[int, Int32, Uint32],
-    dst_ty: Union[ir.TypeAttr, ir.Type],
+    dst_ty: Type[Numeric],
     *,
     relu: bool = False,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
-) -> ir.Value:
+) -> Vector:
     """Convert ``vector<4xf32>`` to packed FP6x4 with stochastic rounding.
 
     This CuTe API wraps ``nvvm.convert.f32x4.to.f6x4`` and always uses
@@ -4893,7 +4943,7 @@ def cvt_f32x4_to_fp6x4(
 
     :param src_vec_f32: Input ``vector<4xf32>``.
     :param rbits: Random bits used for stochastic rounding.
-    :param dst_ty: Target FP6 element type.
+    :param dst_ty: Target FP6 element Numeric type class.
     :param relu: Whether to clamp negative values to zero.
     :return: Four packed FP6 values represented as ``vector<4xi8>``.
     """
@@ -4901,13 +4951,14 @@ def cvt_f32x4_to_fp6x4(
     if arch not in cvt_f32x4_to_fp6x4.supported_archs:  # type: ignore[attr-defined]
         raise DSLRuntimeError(f"cvt_f32x4_to_fp6x4 is not supported on {arch}")
     vec_i8x4_type = ir.VectorType.get([4], Int8.mlir_type, loc=loc)
-    if not isinstance(dst_ty, ir.TypeAttr):
-        dst_ty = ir.TypeAttr.get(dst_ty)
+    dst_ir_type = getattr(dst_ty, "mlir_type", dst_ty)
+    if not isinstance(dst_ir_type, ir.TypeAttr):
+        dst_ir_type = ir.TypeAttr.get(dst_ir_type)
     return nvvm.convert_f32x4_to_f6x4(
         vec_i8x4_type,
         src_vec_f32,
         Int32(rbits),
-        dst_ty,
+        dst_ir_type,
         relu=relu,
         loc=loc,
         ip=ip,
@@ -4916,14 +4967,14 @@ def cvt_f32x4_to_fp6x4(
 
 @dsl_user_op
 def cvt_f32x4_to_fp8x4(
-    src_vec_f32: ir.Value,
+    src_vec_f32: Vector,
     rbits: Union[int, Int32, Uint32],
-    dst_ty: Union[ir.TypeAttr, ir.Type],
+    dst_ty: Type[Numeric],
     *,
     relu: bool = False,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
-) -> ir.Value:
+) -> Vector:
     """Convert ``vector<4xf32>`` to packed FP8x4 with stochastic rounding.
 
     This CuTe API wraps ``nvvm.convert.f32x4.to.f8x4`` and always uses
@@ -4931,7 +4982,7 @@ def cvt_f32x4_to_fp8x4(
 
     :param src_vec_f32: Input ``vector<4xf32>``.
     :param rbits: Random bits used for stochastic rounding.
-    :param dst_ty: Target FP8 element type.
+    :param dst_ty: Target FP8 element Numeric type class.
     :param relu: Whether to clamp negative values to zero.
     :return: Four packed FP8 values represented as ``vector<4xi8>``.
     """
@@ -4939,13 +4990,14 @@ def cvt_f32x4_to_fp8x4(
     if arch not in cvt_f32x4_to_fp8x4.supported_archs:  # type: ignore[attr-defined]
         raise DSLRuntimeError(f"cvt_f32x4_to_fp8x4 is not supported on {arch}")
     vec_i8x4_type = ir.VectorType.get([4], Int8.mlir_type, loc=loc)
-    if not isinstance(dst_ty, ir.TypeAttr):
-        dst_ty = ir.TypeAttr.get(dst_ty)
+    dst_ir_type = getattr(dst_ty, "mlir_type", dst_ty)
+    if not isinstance(dst_ir_type, ir.TypeAttr):
+        dst_ir_type = ir.TypeAttr.get(dst_ir_type)
     return nvvm.convert_f32x4_to_f8x4(
         vec_i8x4_type,
         src_vec_f32,
         Int32(rbits),
-        dst_ty,
+        dst_ir_type,
         relu=relu,
         loc=loc,
         ip=ip,
@@ -5145,6 +5197,84 @@ def cvt_f32x2_f8x2_pzo(
 # Type alias for inline_ptx argument types
 ScalarArg = Union[int, float, bool, Numeric]
 
+_PTX_OPERAND_REF = re.compile(r"\{\$(w|r)(\d+)\}")
+
+
+def _bit_width(ty: ir.Type) -> Optional[int]:
+    if isinstance(ty, ir.VectorType):
+        count = 1
+        for dim in ty.shape:
+            count *= dim
+        width = _bit_width(ty.element_type)
+        return None if width is None else width * count
+    if isinstance(ty, (ir.FloatType, ir.IntegerType)):
+        return ty.width
+    return None
+
+
+def _ptx_register_constraint(ty: ir.Type) -> str:
+    if isinstance(ty, llvm.PointerType):
+        # Shared memory is addressed with 32-bit pointers, as in nvvm.inline_ptx.
+        return "r" if ty.address_space == 3 else "l"
+    if isinstance(ty, ir.F32Type):
+        return "f"
+    if isinstance(ty, ir.F64Type):
+        return "d"
+    width = _bit_width(ty)
+    constraint = None if width is None else {1: "b", 16: "h", 32: "r", 64: "l"}.get(width)
+    if constraint is None:
+        raise TypeError(f"inline_ptx has no PTX register type for {ty}")
+    return constraint
+
+
+def _inline_ptx_pure(
+    ptx_code: str,
+    write_only_types: list[Type[Numeric]],
+    read_only_args: list[Union[ir.Value, Numeric]],
+    *,
+    loc: Optional[ir.Location],
+    ip: Optional[ir.InsertionPoint],
+) -> Union[Numeric, tuple[Numeric, ...]]:
+    # nvvm.inline_ptx always lowers to a volatile llvm.inline_asm, so a pure
+    # instruction is built on llvm.inline_asm directly.
+    num_outputs = len(write_only_types)
+
+    def operand(match: re.Match) -> str:
+        index = int(match.group(2))
+        return f"${index if match.group(1) == 'w' else num_outputs + index}"
+
+    asm_string = _PTX_OPERAND_REF.sub(operand, ptx_code)
+    inputs = [
+        arg if isinstance(arg, ir.Value) else arg.ir_value(loc=loc, ip=ip)
+        for arg in read_only_args
+    ]
+    result_types = [dtype.mlir_type for dtype in write_only_types]
+    constraints = ",".join(
+        [f"={_ptx_register_constraint(ty)}" for ty in result_types]
+        + [_ptx_register_constraint(value.type) for value in inputs]
+    )
+    if num_outputs == 1:
+        result_type = result_types[0]
+    else:
+        result_type = llvm.StructType.get_literal(result_types)
+    result = llvm.inline_asm(
+        result_type,
+        inputs,
+        asm_string,
+        constraints,
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    if num_outputs == 1:
+        return write_only_types[0](result)
+    return tuple(
+        dtype(llvm.extractvalue(ty, result, [i], loc=loc, ip=ip))
+        for i, (dtype, ty) in enumerate(zip(write_only_types, result_types))
+    )
+
 
 @dsl_user_op
 def inline_ptx(
@@ -5154,6 +5284,7 @@ def inline_ptx(
     read_only_args: Optional[list[ScalarArg]] = None,
     read_write_args: Optional[list[ScalarArg]] = None,
     predicate: Optional[Boolean] = None,
+    has_side_effects: bool = True,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> Union[Numeric, tuple[Numeric, ...], None]:
@@ -5174,6 +5305,14 @@ def inline_ptx(
     :param read_write_args: List of values that are both read and written (correspond to {$rw0}, {$rw1}, ... in PTX).
     :type read_write_args: list[ScalarArg], optional
     :param predicate: Optional Boolean value for conditional execution (corresponds to @$p prefix).
+    :param has_side_effects: Whether the compiler must treat the PTX as volatile. When True
+                             (the default), every call is kept, in order, even if two calls
+                             compute the same value or a result is unused. Pass False for an
+                             instruction that only computes its outputs from its inputs, such
+                             as arithmetic, conversions or ``prmt``, so the compiler can CSE,
+                             hoist or delete it. A call with False needs at least one output
+                             and takes no ``predicate`` or ``read_write_args``.
+    :type has_side_effects: bool, optional
     :type predicate: Boolean, optional
     :param loc: MLIR location (advanced use, typically None).
     :type loc: Any, optional
@@ -5213,6 +5352,7 @@ def inline_ptx(
             "ex2.approx.ftz.f32 {$w0}, {$r0};",
             write_only_types=[Float32],
             read_only_args=[input_val],
+            has_side_effects=False,
         )
 
     Max of two Int32 values:
@@ -5225,6 +5365,7 @@ def inline_ptx(
             "max.s32 {$w0}, {$r0}, {$r1};",
             write_only_types=[Int32],
             read_only_args=[a, b],
+            has_side_effects=False,
         )
 
     Read-write operands:
@@ -5251,6 +5392,17 @@ def inline_ptx(
         read_only_args = []
     if read_write_args is None:
         read_write_args = []
+    if not has_side_effects:
+        if predicate is not None or read_write_args:
+            raise ValueError(
+                "inline_ptx with has_side_effects=False takes no predicate "
+                "or read_write_args"
+            )
+        if not write_only_types:
+            raise ValueError(
+                "inline_ptx with has_side_effects=False needs write_only_types, "
+                "since a call with no outputs and no side effects is dead code"
+            )
 
     # Convert inputs to Numeric types or pass through address/raw IR values.
     def convert_arg(arg: object) -> Union[ir.Value, Numeric]:
@@ -5287,6 +5439,15 @@ def inline_ptx(
             [value],
             "mov.f32 $0, $1;",
             "=f,f",
+            loc=loc,
+            ip=ip,
+        )
+
+    if not has_side_effects:
+        return _inline_ptx_pure(
+            ptx_code,
+            write_only_types,
+            [convert_arg(arg) for arg in read_only_args],
             loc=loc,
             ip=ip,
         )
@@ -7184,3 +7345,8 @@ def prefetch(
         loc=loc,
         ip=ip,
     )
+
+
+vote_sync_op = _deprecated(
+    "cute.arch.vote_sync_op is deprecated, use cute.arch.vote_ballot_sync, vote_any_sync, vote_all_sync or vote_uni_sync instead"
+)(_vote_sync_op)

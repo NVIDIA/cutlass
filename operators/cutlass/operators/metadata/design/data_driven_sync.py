@@ -50,6 +50,9 @@ class DataDrivenSyncMetadata:
     operands before the producer operator has completed and fully computed its output.
     This metadata records whether an operator can produce such data, consume it, or both.
 
+    Data-driven synchronization is also known as fine-grained synchronization:
+        https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/fine-grained-synchronization.html
+
     The primary synchronization mechanism is the use of a sentinel pattern to communicate whether the chunk of data is ready to be read.
     The producer prepares the output tensor with the sentinel pattern before writing the computed results.
     The consumer polls the output tensor chunks and once a chunk has no sentinel pattern, then it is considered valid and can be read.

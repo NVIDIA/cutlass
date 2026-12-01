@@ -52,6 +52,7 @@ __all__ = [
     "mbarrier_try_wait_conditional",
     "mbarrier_wait_conditional",
     "mbarrier_test_wait",
+    "cp_async_mbarrier_arrive_noinc",
     #
     # nvvm_wrappers.py
     #
@@ -95,6 +96,7 @@ __all__ = [
     "vote_all_sync",
     "vote_uni_sync",
     "warp_redux_sync",
+    "warp_reduction",
     "atomic_max_float32",  # Deprecated: use atomic_fmax
     "atomic_fmax",
     "atomic_fmin",
@@ -113,11 +115,14 @@ __all__ = [
     "fence_proxy",
     "fence_view_async_tmem_load",
     "fence_view_async_tmem_store",
+    "fence_view_async_shared",
     "warpgroup_reg_alloc",
     "warpgroup_reg_dealloc",
     "setmaxregister_increase",
     "setmaxregister_decrease",
     "nanosleep",
+    "griddepcontrol_wait",
+    "griddepcontrol_launch_dependents",
     "fma_packed_f32x2",
     "fma_f16",
     "fma_bf16",
@@ -153,7 +158,6 @@ __all__ = [
     "cvt_i8x4_to_bf16x4",
     "cvt_f32_tf32",
     "cvt_f32x2_bf16x2",
-    "warp_redux_sync",
     "smid",
     "nsmid",
     "total_smem_size",
@@ -191,6 +195,8 @@ __all__ = [
     "sub_sat_int",
     "lop3",
     "shf",
+    "log2_of_pow2_int",
+    "inline_ptx",
     #
     # constants.py
     #
@@ -204,11 +210,14 @@ __all__ = [
     "get_dyn_smem",
     "get_dyn_smem_size",
     "store_async_dsmem",
+    "map_dsmem_ptr",
     #
     # tmem.py
     #
     "get_max_tmem_alloc_cols",
     "get_min_tmem_alloc_cols",
+    "get_tmem_allocation_exclusive_threshold",
+    "is_tmem_allocation_exclusive",
     "retrieve_tmem_ptr",
     "alloc_tmem",
     "relinquish_tmem_alloc_permit",
@@ -219,11 +228,8 @@ __all__ = [
     "prmt",
     "cvt_i8_bf16_intrinsic",
     "cvt_i4_bf16_intrinsic",
-    "cvt_f4e2m1_f16_intrinsic",
-    "cvt_i8x4_to_f32x4",
-    "cvt_i8x2_to_f32x2",
-    "cvt_i8_bf16",
-    "cvt_f32x2_bf16x2",
+    "cvt_i4_mxf8_intrinsic",
+    "sext_unpacked_i4_i8_intrinsic",
     "cvt_f32x4_to_fp4x4",
     "cvt_f32x4_to_fp6x4",
     "cvt_f32x4_to_fp8x4",

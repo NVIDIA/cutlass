@@ -585,7 +585,7 @@ class ArithValue(ir.Value):
         *,
         loc: Optional[ir.Location] = None,
         ip: Optional[ir.InsertionPoint] = None,
-    ) -> ir.Value:
+    ) -> "ArithValue":
         return self
 
     def with_signedness(self, signed: Union[bool, None]) -> "ArithValue":

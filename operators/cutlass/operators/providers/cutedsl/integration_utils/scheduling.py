@@ -177,6 +177,10 @@ def enumerate_tile_schedulers(
     reductions = (
         NoReductionMetadata(),
         *(SplitKReductionMetadata(split_count=(count,)) for count in split_counts),
+        *(
+            ClusterSplitKReductionMetadata(split_count=(count,))
+            for count in split_counts
+        ),
     )
     rasterizations = (
         TileSwizzleRasterizationMetadata(

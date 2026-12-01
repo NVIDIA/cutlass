@@ -78,6 +78,10 @@ You can provide additional compilation options as a string when calling ``cute.c
      - Enable Apache TVM FFI.
      - False
      - bool
+   * - ``insert-random-delay{max-ns=<N>}``
+     - Inject a random ``nanosleep`` before synchronization primitives to help surface concurrency bugs. The bare form enables unbounded jitter; the optional ``{max-ns=<N>}`` bounds each injected delay to ``N`` nanoseconds (``0`` or omitting it leaves the delay unbounded).
+     - disabled
+     - flag
 
 You can use the following code to specify compilation options:
 
@@ -91,6 +95,7 @@ You can use the following code to specify compilation options:
    jit_executor_with_keep_sass = cute.compile(add, 1, 2, options="--keep-sass")
    jit_executor_with_nvdisasm_options = cute.compile(add, 1, 2, options="--keep-sass --nvdisasm-options '-c'")
    jit_executor_with_ptxas_options = cute.compile(add, 1, 2, options="--ptxas-options '--opt-level=2'")
+   jit_executor_with_random_delay = cute.compile(add, 1, 2, options="insert-random-delay{max-ns=500}")
 
 
 Advanced compiler-stage forwarding

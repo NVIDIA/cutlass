@@ -75,7 +75,7 @@ jax = [
 # the hard runtime dependencies so users who never pass ``heuristic=`` do not
 # need them; pulled in automatically via ``test`` / ``dev``.
 heuristics = [
-    "nvidia-matmul-heuristics>=0.1.0.27",
+    "nvidia-matmul-heuristics>=0.1.0.27,<0.2",
 ]
 test = [
     "jupyter",

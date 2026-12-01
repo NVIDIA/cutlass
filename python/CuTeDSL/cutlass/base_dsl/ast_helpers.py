@@ -50,6 +50,42 @@ _DSL_CONDITION_ATTR = "_dsl_condition"
 _DSL_BRANCH_WEIGHTS_ATTR = "_dsl_branch_weights"
 
 
+class _BoolOpTerm:
+    """One reached operand in the base preprocessor's comparison chain."""
+
+    __slots__ = ("combine", "value", "stop")
+    stop: bool
+
+    def __init__(self, combine: Callable[[Any, Any], Any] | None, value: Any) -> None:
+        self.combine = combine
+        self.value = value
+
+    def __bool__(self) -> bool:
+        return self.value is not self.stop
+
+    def __lt__(self, rhs: "_BoolOpTerm") -> "_BoolOpTerm":
+        """Python retains rhs as the left operand of the next comparison."""
+        assert rhs.combine is not None
+        rhs.value = rhs.combine(self.value, rhs.value)
+        rhs.stop = self.stop
+        return rhs
+
+
+class _BoolOpStart:
+    __slots__ = ("stop",)
+
+    def __init__(self, stop: bool) -> None:
+        self.stop = stop
+
+    def __lt__(self, first: _BoolOpTerm) -> _BoolOpTerm:
+        first.stop = self.stop
+        return first
+
+
+_and_start = _BoolOpStart(False)
+_or_start = _BoolOpStart(True)
+
+
 def _extract_condition_branch_weights(
     pred: Any,
 ) -> tuple[Any, Optional[tuple[int, int]]]:
@@ -551,7 +587,6 @@ class range:
         if pipelining is not None:
             _warn_deprecated(
                 "pipelining is deprecated, use prefetch_stages instead",
-                every_call=True,
             )
         self.prefetch_stages = pipelining if pipelining is not None else prefetch_stages
         self.vectorize = vectorize
@@ -621,7 +656,7 @@ def discard_deferred_for_error(error_id: int) -> None:
 def materialize_for_iter(factory: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """Construct a call-form iterable without invoking staged ``range``."""
     if factory is range_dynamic:
-        _warn_deprecated(_RANGE_DYNAMIC_DEPRECATION, every_call=True)
+        _warn_deprecated(_RANGE_DYNAMIC_DEPRECATION)
     if factory is builtins.range or factory is range_dynamic or factory is range:
         return range(*args, **kwargs)
 
