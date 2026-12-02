@@ -260,6 +260,7 @@ def epilogue_tma_store(
     amax_out: Optional[cute.Tensor] = None,
     accumulator_drain: Optional[AccumulatorDrain] = None,
     unroll_full: cutlass.Constexpr[bool] = False,
+    pzo_convert: bool = False,
 ) -> Union[TMAStorePipeline, tuple[TMAStorePipeline, GenericPipelineBase]]:
     """
     Epilogue phase: copy accumulator from TMEM to GMEM via RMEM and TMA store.
@@ -314,10 +315,20 @@ def epilogue_tma_store(
             register pressure and instruction footprint when fully unrolled.
             False (default) leaves unrolling to the compiler, rather than
             disabling it.
+        pzo_convert: Use the .pzo (positive zeros only) narrowing
+            conversion. This means any negative zero values are forced
+            to positive zero. This is useful in producer kernels
+            feeding consumer kernels that use data-driven
+            synchronization with a sentinel value of -0.0. Note that
+            this conversion is applied before ``epilogue_op``.
+            Requires an f32 accumulator and an f16/bf16/f8 output; a
+            same-type (f32) output makes it a no-op. Rubin+ only, see
+            ``cute.arch.supports_pzo_convert``.
 
     Returns:
         The updated TMAStorePipeline instance. When ``accumulator_drain`` is
         supplied, returns ``(tma_store_pipeline, accumulator_pipeline)``.
+
     """
     from .algorithm import partition_and_copy
     from .memory import allocate, tma_store
@@ -435,7 +446,7 @@ def epilogue_tma_store(
             )
             thread_amax = cute.arch.fmax(thread_amax, subtile_amax)
 
-        epilogue_out = epilogue_op(acc_vec.to(d_dtype))
+        epilogue_out = epilogue_op(acc_vec.to(d_dtype, pzo=pzo_convert))
         rmem_d_buffer.store(epilogue_out)
 
         # RMEM -> SMEM

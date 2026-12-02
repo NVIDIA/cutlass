@@ -16,6 +16,7 @@ from cutlass.base_dsl.common import DSLRuntimeError
 from cutlass.base_dsl.jit_executor import ExecutionArgs
 from cutlass.cutlass_dsl.cutlass import is_cute_algebra_type
 from ..runtime import Tensor, Pointer, _FakeStream
+from cutlass.runtime import _FakeGraph, _FakeGraphNode
 
 from typing import Any, Union, get_origin, get_args
 from inspect import isclass, Parameter
@@ -169,9 +170,6 @@ static inline void {symbol_prefix}_Kernel_Module_Unload({symbol_prefix}_Kernel_M
         """
         Generate the arguments of the wrapper function.
         """
-        # lazy import to avoid circular dependency (cute -> export -> experimental.cuda -> cute)
-        from cutlass.experimental.cuda.graph.runtime import _FakeGraph, _FakeGraphNode
-
         arguments = []
         packed_args = []
         declarations = []

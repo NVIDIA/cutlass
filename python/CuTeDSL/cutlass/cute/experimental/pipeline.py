@@ -26,6 +26,7 @@ import cutlass
 
 import cutlass.cute as cute
 from cutlass.base_dsl.typing import Int32
+from cutlass.base_dsl.common import _warn_deprecated
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import lir as cutlass_lir_ir
 from cutlass.cutlass_dsl import extract_mlir_values
@@ -1258,6 +1259,12 @@ class UMMAtoAsyncPipeline(GenericPipelineBase):
         ``mma_operation_type`` may be an ``MmaOperation(kind, MmaOperand.D)``
         naming the operand the producer MMA writes into the guarded buffers.
         """
+        if cluster_layout_vmnk is not None:
+            _warn_deprecated(
+                "UMMAtoAsyncPipeline.create(cluster_layout_vmnk=) is deprecated; "
+                "the argument is ignored, remove it.",
+                user_input=True,
+            )
         _validate_umma_operation_type(
             mma_operation_type,
         )

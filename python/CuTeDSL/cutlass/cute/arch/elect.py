@@ -9,8 +9,9 @@
 # and related documentation outside the scope permitted by the EULA
 # is strictly prohibited.
 
-from typing import Optional
+from typing import NoReturn, Optional
 
+from cutlass.base_dsl.common import DSLUserCodeTypeError
 from cutlass.cutlass_dsl import BaseDSL, dsl_user_op
 
 import cutlass._mlir.dialects.cute_nvgpu as _cute_nvgpu_ir
@@ -50,7 +51,8 @@ class IfOpRegion:
     the context. The yield always goes into ``block`` itself; where the ``scf.if``
     that owns ``block`` was inserted is decided by its creator.
     Entering the context binds nothing; the MLIR block, insertion point and
-    location it works with are private.
+    location it works with are private. It has no truth value, so
+    ``if cute.arch.elect_one():`` raises :class:`DSLUserCodeTypeError`.
     """
 
     __dsl_trace_time_ctxmgr__ = True
@@ -76,6 +78,12 @@ class IfOpRegion:
     ) -> None:
         scf.yield_([], loc=self._loc, ip=self._insert_point)
         self._insert_point.__exit__(exc_type, exc_value, traceback)
+
+    def __bool__(self) -> NoReturn:
+        raise DSLUserCodeTypeError(
+            "`cute.arch.elect_one()` returns a context manager, not a condition.",
+            suggestion="Write `with cute.arch.elect_one():` to run the block on one thread per warp.",
+        )
 
 
 @dsl_user_op

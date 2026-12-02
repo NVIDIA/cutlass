@@ -79,3 +79,27 @@ that passes on the host can fail on the device, or the other way round.
   Operations that require the CuTe extension compiler (``cute_ext`` APIs) are
   unavailable on the plain pipeline, so prefer the per-compile option and
   apply it only to the compilations that need it.
+
+
+
+``tcgen05.Cp4x256bOp`` does not copy to the TMEM lanes the instruction writes
+------------------------------------------------------------------------------
+
+**Affects:** SMEM to TMEM copies made with ``tcgen05.Cp4x256bOp``
+(``tcgen05.cp.4x256b``) through ``tcgen05.make_s2t_copy`` and
+``tcgen05.get_s2t_smem_desc_tensor``.
+
+**Symptom.** One ``tcgen05.cp.4x256b`` copies 4 SMEM rows of 256 bits and
+writes them to TMEM lanes ``L``, ``L+32``, ``L+64`` and ``L+96``, one lane in
+each 32-lane subpartition. The Copy Atom maps the 4 rows to 4 consecutive lanes
+instead:
+
+* With a TMEM layout that places the rows at the lanes the instruction writes,
+  ``get_s2t_smem_desc_tensor`` rejects the partition at trace time (8 and 16-bit
+  elements) or compilation fails with ``Not a canonical UMMA_K Layout`` (32-bit
+  elements).
+* With a TMEM layout of consecutive lanes, the kernel compiles and runs, but the
+  data lands in other lanes than the layout describes.
+
+**Workarounds.** Copy the data with ``tcgen05.Cp128x256bOp`` or
+``tcgen05.Cp128x128bOp``, which write all 128 lanes, until this is fixed.

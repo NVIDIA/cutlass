@@ -11,7 +11,7 @@
 
 
 import math
-from typing import Optional, Dict, Any, List, Tuple, Type, Union
+from typing import Optional, Dict, Any, List, Tuple, Type, Union, cast
 
 from cutlass._mlir import ir
 from cutlass.cutlass_dsl import (
@@ -302,7 +302,12 @@ def basic_copy_if(
     s = size(dst, loc=loc, ip=ip)
     # Always generate an scf.for Op when one of the tensors is dynamic
     for i in for_generate(0, s, loc=loc, ip=ip):
-        if_generate(pred[i], lambda: dst.__setitem__(i, src[i]), loc=loc, ip=ip)
+        if_generate(
+            cast(Boolean, pred[i]),
+            lambda: dst.__setitem__(i, src[i]),
+            loc=loc,
+            ip=ip,
+        )
         yield_out()
 
 
@@ -324,7 +329,12 @@ def _basic_copy_if_static(
         )
     # Fully unrolled loop in the static case for now
     for i in range(size(dst, loc=loc, ip=ip)):
-        if_generate(pred[i], lambda: dst.__setitem__(i, src[i]), loc=loc, ip=ip)
+        if_generate(
+            cast(Boolean, pred[i]),
+            lambda: dst.__setitem__(i, src[i]),
+            loc=loc,
+            ip=ip,
+        )
 
 
 @dsl_user_op

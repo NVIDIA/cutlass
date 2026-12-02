@@ -57,11 +57,9 @@ operation and work call, and record cursor motion with ``state.advance()``.
             smem.commit(state=producer)
             producer.advance()
 
-``previous()`` creates a read-only view of the preceding ring stage.
-``at(stage_idx)`` selects a physical buffer for work; it is not a wait
-cursor and is rejected on acquire, wait, commit, and release. Multiple
-calls to a state factory create independent cursor slots, which supports
-deferred release.
+``previous()`` creates a read-only view of the preceding ring stage and
+``at(stage_idx)`` selects a physical stage. Multiple calls to a state factory
+create independent cursor slots, which supports deferred release.
 
 ============================  =============================
 Call kind                     ``state=`` in manual mode
@@ -75,10 +73,10 @@ Barrier resources              Forbidden
 
 Manual state cannot be combined with ``advance_on_acquire`` or
 ``advance_on_wait``. Spell those configurations with explicit cursor slots,
-``previous()`` views, and ``advance()`` nodes. ``at()`` does not know correct
-phase, so is rejected on barrier operations. Default ``@schedule`` functions remain source-compatible:
-finalization desugars their implicit cursor behavior into the same bindings
-and ``StateAdvance`` IR consumed by lowering and validation.
+``previous()`` views, and ``advance()`` nodes. Default ``@schedule`` functions
+remain source-compatible: finalization desugars their implicit cursor behavior
+into the same bindings and ``StateAdvance`` IR consumed by lowering and
+validation.
 
 Domains
 -------
@@ -236,7 +234,9 @@ Dynamic While Loops
 dynamic loop whose cursor comes from consumer work hooks rather than a
 compile-time ``range``.  ``init`` and ``advance`` must be named consumer work
 methods that each return one named ``TaskLocalVariable`` (the loop cursor).
-The body repeats until a ``loop.break_loop()`` path fires.
+The body repeats until a ``loop.break_loop()`` path fires.  A reached break
+skips the rest of the current iteration, including later work in the same
+conditional block, and exits without calling the advance hook.
 
 The **exit formula** is not a separate API.  Each ``break_loop()`` records the
 opaque ``when_true`` / ``when_false`` guards that dominate the call (nested
@@ -250,13 +250,13 @@ holds:
 - unconditional ``break_loop()`` → always true (modeled as a single iteration)
 
 Extra flags that wrap ``break_loop()`` **are** part of the exit.  If a
-highlight marker must stay free of the exit formula, put it *after* the
-break in the same guarded block::
+highlight marker must stay free of the exit formula and still execute on
+exit, put it *before* the break in a separate nested block::
 
     with when_true(exit_now):
-        loop.break_loop()
         with when_true(is_highlight):
             trace.mark_highlight()
+        loop.break_loop()
 
 not::
 

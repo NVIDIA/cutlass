@@ -32,7 +32,7 @@ companion base classes, and the outer `EFC` class.  `Tensor` /
 `_configuration.py`) are exposed on the `EFC` namespace via class-body
 `ClassVar` aliases (`EFC.Tensor`, `EFC.Configuration`, ...).
 
-EFC (Epilogue Fusion Codegen) lets a user write a single Python
+EFC (Epilogue Fusion Configuration) lets a user write a single Python
 function describing a fused kernel epilogue; the framework
 re-invokes that function under multiple phases
 (`EFC.Phase.ParameterAnalysis`, `.ThreadOperation`,
