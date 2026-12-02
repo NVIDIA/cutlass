@@ -12,23 +12,34 @@
 from __future__ import annotations
 
 import ctypes
-import re
-import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Optional, Type, Union
 
 from cutlass._mlir import ir
 import cutlass._mlir.dialects.cuda as _cuda_dialect
 from cutlass.base_dsl import AddressSpace
-from cutlass.base_dsl.env_manager import get_prefix_dsl_libs
+from cutlass.cutlass_dsl.cutlass_env_manager import find_cute_dsl_runtime_library
 from cutlass.base_dsl.export import ExternalBinaryModule
 
 if TYPE_CHECKING:
     from cutlass.cute.runtime import _FakeTensor
     from cutlass.cute.typing import Numeric, SymInt
 
+__all__ = [
+    "FakeStream",
+    "FakeGraph",
+    "FakeGraphNode",
+    "make_fake_stream",
+    "make_fake_graph",
+    "make_fake_graph_node",
+    "find_runtime_libraries",
+    "load_module",
+    "make_fake_array",
+    "make_fake_compact_array",
+]
 
-class _FakeStream:
+
+class FakeStream:
     """A fake stream that can be used as a placeholder for a stream in compilation.
 
     When use_tvm_ffi_env_stream is True and the function is compiled with TVM-FFI,
@@ -59,7 +70,84 @@ class _FakeStream:
         return [_cuda_dialect.StreamType.get()]
 
 
-def make_fake_stream(*, use_tvm_ffi_env_stream: bool = False) -> _FakeStream:
+_FakeStream = FakeStream
+
+
+class FakeGraph:
+    """A fake CUDA graph that can be used as a placeholder in compilation.
+
+    The graph handle type itself (``cutlass.experimental.cuda.graph.Graph``)
+    is experimental. This placeholder lives in the stable package so that the
+    metadata and ABI code paths that only need to recognize a graph argument
+    do not import ``cutlass.experimental``; the experimental type is loaded
+    only when a kernel body actually receives a graph.
+    """
+
+    def __init__(self) -> None:
+        pass
+
+    def __str__(self) -> str:
+        return "FakeGraph"
+
+    def __repr__(self) -> str:
+        return self.__str__()
+
+    def __new_from_mlir_values__(self, values: list[object]) -> object:
+        assert len(values) == 1
+        from cutlass.experimental.cuda.graph.types import Graph
+
+        return Graph(values[0])
+
+    def __c_pointers__(self) -> list[int]:
+        return [0]
+
+    def __get_mlir_types__(self) -> list[ir.Type]:
+        return [_cuda_dialect.GraphType.get()]
+
+
+class FakeGraphNode:
+    """A fake CUDA graph node that can be used as a placeholder in compilation.
+
+    See :class:`FakeGraph` for why this lives in ``cutlass.runtime``.
+    """
+
+    def __init__(self) -> None:
+        pass
+
+    def __str__(self) -> str:
+        return "FakeGraphNode"
+
+    def __repr__(self) -> str:
+        return self.__str__()
+
+    def __new_from_mlir_values__(self, values: list[object]) -> object:
+        assert len(values) == 1
+        from cutlass.experimental.cuda.graph.types import GraphNode
+
+        return GraphNode(values[0])
+
+    def __c_pointers__(self) -> list[int]:
+        return [0]
+
+    def __get_mlir_types__(self) -> list[ir.Type]:
+        return [_cuda_dialect.GraphNodeType.get()]
+
+
+_FakeGraph = FakeGraph
+_FakeGraphNode = FakeGraphNode
+
+
+def make_fake_graph() -> FakeGraph:
+    """Create a fake CUDA graph that can be used as a placeholder in compilation."""
+    return FakeGraph()
+
+
+def make_fake_graph_node() -> FakeGraphNode:
+    """Create a fake CUDA graph node that can be used as a placeholder in compilation."""
+    return FakeGraphNode()
+
+
+def make_fake_stream(*, use_tvm_ffi_env_stream: bool = False) -> FakeStream:
     """Create a fake stream that can be used as a placeholder for a stream in compilation.
 
     When use_tvm_ffi_env_stream is True and the function is compiled with TVM-FFI,
@@ -71,53 +159,23 @@ def make_fake_stream(*, use_tvm_ffi_env_stream: bool = False) -> _FakeStream:
     :param use_tvm_ffi_env_stream: Whether to skip this parameter use environment stream instead.
     :type use_tvm_ffi_env_stream: bool
     """
-    return _FakeStream(use_tvm_ffi_env_stream=use_tvm_ffi_env_stream)
+    return FakeStream(use_tvm_ffi_env_stream=use_tvm_ffi_env_stream)
 
 
 def find_runtime_libraries(*, enable_tvm_ffi: bool = True) -> list[str]:
-    """
-    Find the runtime libraries that needs to be available for loading modules.
-
-    :param enable_tvm_ffi: Whether to enable TVM-FFI.
-    :type enable_tvm_ffi: bool, optional
-    :return: A list of runtime libraries that needs to be available for loading modules.
-    :rtype: list
-    """
-
-    def _get_cute_dsl_runtime_path() -> str | None:
-        libs = get_prefix_dsl_libs("CUTE_DSL")
-        if libs is None:
-            return None
-
-        # ':' before a path separator is a drive colon, not a separator.
-        if sys.platform.startswith("win32"):
-            libs = [p for p in re.split(r";|:(?![\\/])", libs) if p]  # type: ignore[assignment]
-        else:
-            libs = libs.split(":")  # type: ignore[assignment]
-
-        # MSVC drops the "lib" prefix.
-        runtime_name = (
-            "cute_dsl_runtime.dll"
-            if sys.platform.startswith("win32")
-            else "libcute_dsl_runtime.so"
-        )
-        for path in libs:
-            if path.endswith(runtime_name):
-                return path
-
-        return None
-
-    libs = []
-    cute_dsl_runtime_path = _get_cute_dsl_runtime_path()
-    if cute_dsl_runtime_path:
-        libs.append(cute_dsl_runtime_path)
+    """Find the runtime libraries required to load a compiled CuTe module."""
+    runtime_libraries: list[str] = []
+    cute_dsl_runtime = find_cute_dsl_runtime_library()
+    if cute_dsl_runtime is not None:
+        runtime_libraries.append(cute_dsl_runtime)
 
     if enable_tvm_ffi:
         import tvm_ffi
 
-        libs.append(tvm_ffi.libinfo.find_libtvm_ffi())
+        runtime_libraries.append(tvm_ffi.libinfo.find_libtvm_ffi())
 
-    return libs
+    return runtime_libraries
+
 
 # Keep runtime library handles alive so they remain visible to the DSO loader.
 _LOAD_MODULE_LIBS_CACHE: dict[str, ctypes.CDLL] = {}
