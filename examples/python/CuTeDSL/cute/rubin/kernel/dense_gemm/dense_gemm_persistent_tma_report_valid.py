@@ -1055,6 +1055,10 @@ class SM107TmaReportValidGemmKernel(BlackwellPersistentDenseGemmKernel):
                                 report_valid=True,
                             )
 
+                    # Reconverge the peer retry warp so ptxas can omit reconvergence
+                    # handling in the subsequent MMA warp region.
+                    cute.arch.sync_warp()
+
         #
         # Specialized sentinel-init warp (producer_sentinel_init)
         #
