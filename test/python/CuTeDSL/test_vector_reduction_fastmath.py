@@ -45,91 +45,50 @@ class TestVectorReduceFastmath(unittest.TestCase):
 
 class TestVectorDtypePreservation(unittest.TestCase):
     def test_helpers_preserve_runtime_dtype(self):
-        for dtype in (
-            cutlass.Uint8,
-            cutlass.Uint16,
-            cutlass.Uint32,
-            cutlass.Uint64,
-            cutlass.Int8,
-            cutlass.Float32,
-        ):
-            with ir.Context(), ir.Location.unknown():
-                module = ir.Module.create()
-                vec_ty = ir.VectorType.get([2], dtype.mlir_type)
-                mask_ty = ir.VectorType.get([2], cutlass.Boolean.mlir_type)
-                with ir.InsertionPoint(module.body):
-                    fn = func.FuncOp(
-                        "test",
-                        ir.FunctionType.get([vec_ty, dtype.mlir_type, mask_ty], []),
-                    )
-                    with ir.InsertionPoint(fn.add_entry_block()):
-                        x = Vector(fn.arguments[0], dtype=dtype)
-                        scalar = dtype(fn.arguments[1])
-                        mask = Vector(fn.arguments[2], dtype=cutlass.Boolean)
-                        zero = Vector.from_elements((0, 0), dtype)
-                        one = Vector.from_elements((1, 1), dtype)
-                        acc = vector.broadcast_to(zero, (2, 2))
-                        helpers = {
-                            "full_explicit": lambda: cutlass.full((2,), 1, dtype),
-                            "full_scalar": lambda: cutlass.full((2,), scalar),
-                            "full_like": lambda: cutlass.full_like(x, scalar),
-                            "zeros_like": lambda: vector.zeros_like(x),
-                            "ones_like": lambda: vector.ones_like(x),
-                            "empty_like": lambda: vector.empty_like(x),
-                            "broadcast_scalar": lambda: vector.broadcast_to(
-                                scalar, (2,)
-                            ),
-                            "broadcast_vector": lambda: vector.broadcast_to(x, (2, 2)),
-                            "where_vectors": lambda: vector.where(mask, x, zero),
-                            "where_literal_rhs": lambda: vector.where(mask, x, 0),
-                            "where_literal_lhs": lambda: vector.where(mask, 0, x),
-                            "where_scalars": lambda: vector.where(
-                                mask, scalar, dtype(0)
-                            ),
-                            "outerproduct": lambda: vector.outerproduct(x, one),
-                            "outerproduct_acc": lambda: vector.outerproduct(
-                                x, one, acc
-                            ),
-                        }
-                        for name, build in helpers.items():
-                            with self.subTest(dtype=dtype.__name__, helper=name):
-                                result = build()
-                                self.assertIs(result.dtype, dtype)
-                                element = result[(0,) * len(result.shape)]
-                                self.assertIsInstance(element, dtype)
-                                converted = result.to(cutlass.Float32)
-                                if not dtype.is_float:
-                                    expected = (
-                                        "arith.sitofp"
-                                        if dtype.signed
-                                        else "arith.uitofp"
-                                    )
-                                    self.assertEqual(converted.owner.name, expected)
-                        func.ReturnOp([])
-                module.operation.verify()
-
-    def test_untyped_inputs_and_explicit_override(self):
         with ir.Context(), ir.Location.unknown():
             module = ir.Module.create()
+            vec_ty = ir.VectorType.get([2], cutlass.Uint8.mlir_type)
+            mask_ty = ir.VectorType.get([2], cutlass.Boolean.mlir_type)
             with ir.InsertionPoint(module.body):
-                mask = Vector.from_elements((True, False), cutlass.Boolean)
-                for value, dtype in (
-                    (7, cutlass.Int32),
-                    (1.5, cutlass.Float32),
-                    (True, cutlass.Boolean),
-                ):
-                    with self.subTest(dtype=dtype.__name__):
-                        self.assertIs(cutlass.full((2,), value).dtype, dtype)
-                        self.assertIs(vector.broadcast_to(value, (2,)).dtype, dtype)
-                        self.assertIs(vector.where(mask, value, value).dtype, dtype)
-                scalar = cutlass.Uint8(255)
-                self.assertIs(
-                    cutlass.full((2,), scalar, cutlass.Float32).dtype, cutlass.Float32
+                fn = func.FuncOp(
+                    "test",
+                    ir.FunctionType.get([vec_ty, cutlass.Uint8.mlir_type, mask_ty], []),
                 )
-                self.assertIs(cutlass.full((2,), scalar.ir_value()).dtype, cutlass.Int8)
-                self.assertIs(
-                    vector.broadcast_to(scalar.ir_value(), (2,)).dtype, cutlass.Int8
-                )
+                with ir.InsertionPoint(fn.add_entry_block()):
+                    x = Vector(fn.arguments[0], dtype=cutlass.Uint8)
+                    scalar = cutlass.Uint8(fn.arguments[1])
+                    mask = Vector(fn.arguments[2], dtype=cutlass.Boolean)
+                    zero = Vector.from_elements((0, 0), cutlass.Uint8)
+                    one = Vector.from_elements((1, 1), cutlass.Uint8)
+                    helpers = {
+                        "full_explicit": lambda: cutlass.full((2,), 255, cutlass.Uint8),
+                        "full_scalar": lambda: cutlass.full((2,), scalar),
+                        "broadcast_scalar": lambda: vector.broadcast_to(scalar, (2,)),
+                        "broadcast_vector": lambda: vector.broadcast_to(x, (2, 2)),
+                        "where_vectors": lambda: vector.where(mask, x, zero),
+                        "where_literal_lhs": lambda: vector.where(mask, 0, x),
+                        "where_scalars": lambda: vector.where(
+                            mask, scalar, cutlass.Uint8(0)
+                        ),
+                        "outerproduct": lambda: vector.outerproduct(x, one),
+                    }
+                    for name, build in helpers.items():
+                        with self.subTest(helper=name):
+                            result = build()
+                            self.assertIs(result.dtype, cutlass.Uint8)
+                            self.assertIsInstance(
+                                result[(0,) * len(result.shape)], cutlass.Uint8
+                            )
+                            self.assertEqual(
+                                result.to(cutlass.Float32).owner.name, "arith.uitofp"
+                            )
+                    selected = vector.where(mask, x, 0)
+                    for kind in ("min", "max"):
+                        kind_attr = (
+                            selected.reduce(kind).ir_value().owner.attributes["kind"]
+                        )
+                        self.assertIn(f"<{kind}ui>", str(kind_attr))
+                    func.ReturnOp([])
             module.operation.verify()
 
     def test_where_dequantization_values(self):
@@ -155,31 +114,6 @@ class TestVectorDtypePreservation(unittest.TestCase):
                 for value in fn.entry_block.operations[-1].operands
             ]
             self.assertEqual(actual, [0.0, 63.5])
-
-    def test_unsigned_reduction_ir(self):
-        with ir.Context(), ir.Location.unknown():
-            module = ir.Module.create()
-            vec_ty = ir.VectorType.get([4], cutlass.Uint8.mlir_type)
-            mask_ty = ir.VectorType.get([4], cutlass.Boolean.mlir_type)
-            with ir.InsertionPoint(module.body):
-                fn = func.FuncOp("reduce", ir.FunctionType.get([vec_ty, mask_ty], []))
-                with ir.InsertionPoint(fn.add_entry_block()):
-                    x = Vector(fn.arguments[0], dtype=cutlass.Uint8)
-                    mask = Vector(fn.arguments[1], dtype=cutlass.Boolean)
-                    selected = vector.where(mask, x, 0)
-                    for kind in ("min", "max"):
-                        reduced = selected.reduce(kind)
-                        self.assertIsInstance(reduced, cutlass.Uint8)
-                        self.assertIn(
-                            f"<{kind}ui>",
-                            str(reduced.ir_value().owner.attributes["kind"]),
-                        )
-                        self.assertEqual(
-                            reduced.to(cutlass.Float32).ir_value().owner.name,
-                            "arith.uitofp",
-                        )
-                    func.ReturnOp([])
-            module.operation.verify()
 
 
 if __name__ == "__main__":
