@@ -3054,6 +3054,7 @@ ALL_DTYPES = {
     Float8E5M2,
     Float8E4M3,
     Float8E4M3FN,
+    FloatNV8E5M3FNU,
     Float8E8M0FNU,
     Float8E4M3B11FNUZ,
     Float4E2M1FN,

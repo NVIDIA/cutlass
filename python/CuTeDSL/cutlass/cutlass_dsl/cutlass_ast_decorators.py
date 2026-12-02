@@ -228,7 +228,7 @@ class ScfGenerator:
     ) -> Any:
         # 1) Unpack
         ir_values, pytree_def = cutlass_dsl.unpack_to_irvalue(
-            mix_iter_args, op_type_name, full_write_args_count
+            mix_iter_args, op_type_name, full_write_args_count, mix_iter_arg_names
         )
 
         # 2) Create the SCF op

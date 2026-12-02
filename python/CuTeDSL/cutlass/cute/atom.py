@@ -399,7 +399,7 @@ class MmaAtom(Atom):
         *,
         loc: Optional[ir.Location] = None,
         ip: Optional[ir.InsertionPoint] = None,
-    ) -> ir.OpResult:
+    ) -> Tensor:
         # input could be memref/shape/layout for tmem based fragment
         if isinstance(input, _Tensor):
             if self.op is not None:
@@ -418,7 +418,7 @@ class MmaAtom(Atom):
         *,
         loc: Optional[ir.Location] = None,
         ip: Optional[ir.InsertionPoint] = None,
-    ) -> ir.OpResult:
+    ) -> Tensor:
         if isinstance(input, _Tensor):
             if self.op is not None:
                 self.op._verify_fragment_B(input, loc=loc, ip=ip)  # type: ignore[attr-defined]
@@ -436,7 +436,7 @@ class MmaAtom(Atom):
         *,
         loc: Optional[ir.Location] = None,
         ip: Optional[ir.InsertionPoint] = None,
-    ) -> ir.OpResult:
+    ) -> Tensor:
         # input could be memref/shape/layout for tmem based fragment
         if isinstance(input, _Tensor):
             input = input.value

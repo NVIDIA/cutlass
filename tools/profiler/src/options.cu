@@ -663,15 +663,12 @@ void Options::Verification::print_usage(std::ostream &out) const {
     << "    Whether to perform verification checks.\n\n"
 
     << "  --epsilon=<error>                            "
-    << "    Floating-point error threshold (default: 0.05)." << end_of_line
-    << "      Set --epsilon=0 to require element-wise equality (==).\n\n"
+    << "    Error threshold. Setting to zero (default) requires" << end_of_line
+    << "      bit-level equivalence.\n\n"
 
     << "  --nonzero-floor=<floor>                      "
-    << "    Near-zero comparison scale (default: 1/256)." << end_of_line
-    << "      For floating-point comparisons with nonzero epsilon, a == b passes." << end_of_line
-    << "      Otherwise, if either value is zero or abs(a)+abs(b) < floor," << end_of_line
-    << "      require abs(a-b) < epsilon * floor; else require" << end_of_line
-    << "      abs(a-b) < epsilon * (abs(a)+abs(b)).\n\n"
+    << "    Results whose absolute value is less than this quantity" << end_of_line
+    << "      are treated as zero for comparisons.\n\n"
 
     << "  --save-workspace=<string>                    "
     << "    Specifies when to save the GEMM inputs and results to the filesystem." << end_of_line

@@ -11,13 +11,15 @@
 
 
 import argparse
+import gc
 import logging
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial, wraps
 from itertools import product
 from time import time
-from typing import Any, Callable, Dict, List, Optional, Type, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Type, Union
 
 import cuda.bindings.driver as cuda_driver
 import cuda.bindings.runtime as cuda_runtime
@@ -243,6 +245,46 @@ def _cuda_success(
         raise TypeError(
             f"{err} is an unexpected type : it should be a cudaError_t or CUresult"
         )
+
+
+@contextmanager
+def _gc_disabled() -> Iterator[None]:
+    """Keep the cyclic garbage collector out of a timed region.
+
+    A measured region spans one event pair around a Python launch loop, so a
+    collection that fires inside it is charged to the iterations in that window
+    even though it reclaims garbage produced before the window. The effect is a
+    step, not noise: the same code either contains a collection or does not,
+    depending only on how many objects the process has allocated so far, so
+    repeating the measurement does not average it away.
+
+    One collection is enough to dominate the reported figure, and whether it
+    lands in the window is decided by unrelated allocations elsewhere in the
+    process. ``timeit.Timer.timeit`` disables the collector for the same reason.
+
+    Suspending the collector is all this does; it collects nothing itself. A
+    collection walks every tracked object in the process and so evicts the cache
+    and TLB entries the launch path was using, and the region is too close to the
+    measurement for anything to restore them before it starts. Nothing is
+    stranded either: the collector's counters keep rising while it is off, so the
+    first tracked allocation after the region reclaims the garbage the region
+    made, in an ordinary generation-0 pass.
+
+    Open the region before the warmup rather than around the timed window alone,
+    so that the warmup and the measurement see the same collector state.
+
+    Reference counting is unaffected, so objects that are not part of a cycle
+    are still released as soon as the last reference goes away. Only cyclic
+    garbage waits, which is why the collector is restored on the way out
+    instead of being left off for the rest of the process.
+    """
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 def _create_timing_events(
@@ -755,39 +797,41 @@ def benchmark(
     # Branch 2: CUPTI profiler mode (without CUDA Graphs)
     # =========================================================================
     elif use_cupti:
-        # Warmup iterations to stabilize GPU state
-        warmup_workspace_idx = _loop_and_call_kernel(warmup_iterations)
+        with _gc_disabled():
+            # Warmup iterations to stabilize GPU state
+            warmup_workspace_idx = _loop_and_call_kernel(warmup_iterations)
 
-        if nvtx_tag is not None:
-            print(f"Starting nvtx tag {nvtx_tag}")
-            range_id = nvtx.start_range(nvtx_tag)
+            if nvtx_tag is not None:
+                print(f"Starting nvtx tag {nvtx_tag}")
+                range_id = nvtx.start_range(nvtx_tag)
 
-        def run_profiling_iterations() -> None:
-            _loop_and_call_kernel(iterations, warmup_workspace_idx)
+            def run_profiling_iterations() -> None:
+                _loop_and_call_kernel(iterations, warmup_workspace_idx)
 
-        elapsed_time = _measure_with_cupti(run_profiling_iterations)
+            elapsed_time = _measure_with_cupti(run_profiling_iterations)
 
-        if nvtx_tag is not None:
-            nvtx.end_range(range_id)
+            if nvtx_tag is not None:
+                nvtx.end_range(range_id)
 
     # =========================================================================
     # Branch 3: CUDA event profiler mode (default)
     # =========================================================================
     else:
-        # Warmup iterations to stabilize GPU state
-        warmup_workspace_idx = _loop_and_call_kernel(warmup_iterations)
+        with _gc_disabled():
+            # Warmup iterations to stabilize GPU state
+            warmup_workspace_idx = _loop_and_call_kernel(warmup_iterations)
 
-        if nvtx_tag is not None:
-            print(f"Starting nvtx tag {nvtx_tag}")
-            range_id = nvtx.start_range(nvtx_tag)
+            if nvtx_tag is not None:
+                print(f"Starting nvtx tag {nvtx_tag}")
+                range_id = nvtx.start_range(nvtx_tag)
 
-        def run_profiling_iterations() -> None:
-            _loop_and_call_kernel(iterations, warmup_workspace_idx)
+            def run_profiling_iterations() -> None:
+                _loop_and_call_kernel(iterations, warmup_workspace_idx)
 
-        elapsed_time = _measure_with_cuda_event(run_profiling_iterations)
+            elapsed_time = _measure_with_cuda_event(run_profiling_iterations)
 
-        if nvtx_tag is not None:
-            nvtx.end_range(range_id)
+            if nvtx_tag is not None:
+                nvtx.end_range(range_id)
 
     # Destroy events
     err = cuda_driver.cuEventDestroy(start_event)

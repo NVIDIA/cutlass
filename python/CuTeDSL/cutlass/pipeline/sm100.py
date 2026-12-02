@@ -1290,7 +1290,7 @@ class PipelineTmaMultiConsumersAsync(PipelineAsync):
                 _warn_deprecated(
                     "PipelineTmaMultiConsumersAsync now expects only one lane "
                     "per warp to arrive on the empty barrier, but consumer_group "
-                    "arrive count is a multiple of WARP_SIZE - this suggests you are expecting the"
+                    "arrive count is a multiple of WARP_SIZE - this suggests you are expecting the "
                     "legacy behavior where every lane arrives. Falling back to "
                     "the legacy path. Divide the arrive count by WARP_SIZE to "
                     "migrate, or pass force_deprecated_per_lane_signaling=False to opt out of "

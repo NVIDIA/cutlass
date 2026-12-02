@@ -189,7 +189,7 @@ def _get_memory_space(value: Any) -> Literal["device", "host"] | None:
             "unpinned_host": "host",
         }.get(memory_kind)
     # Recent JAX tracers carry memory_space; their sharding omits memory_kind.
-    memory_space = getattr(jax.core.get_aval(value), "memory_space", None)
+    memory_space = getattr(jax.typeof(value), "memory_space", None)
     return {"Device": "device", "Host": "host"}.get(
         getattr(memory_space, "name", None)
     )

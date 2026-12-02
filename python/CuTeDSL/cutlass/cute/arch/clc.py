@@ -10,6 +10,7 @@
 # is strictly prohibited.
 
 from typing import Optional, Tuple
+from cutlass import AddressSpace
 
 from cutlass.cutlass_dsl import dsl_user_op
 
