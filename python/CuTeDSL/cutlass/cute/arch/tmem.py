@@ -10,7 +10,7 @@
 # is strictly prohibited.
 
 from cutlass import AddressSpace, const_expr
-from typing import Optional, Type
+from typing import Optional, Type, Union
 
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass import base_dsl
@@ -78,9 +78,25 @@ Arch = base_dsl.Arch
 
 
 def get_tmem_allocation_exclusive_threshold(
-    arch: base_dsl.Arch,
+    arch: Union[str, base_dsl.Arch],
 ) -> Optional[int]:
-    """Return the first column count requiring exclusive TMEM allocation."""
+    """Get the largest TMEM allocation that does not need exclusive allocation.
+
+    For certain architectures (e.g., sm_107), there are more than 512 columns
+    available in TMEM (e.g., 576). The columns above the threshold can only be
+    used if TMEM is exclusively allocated. :func:`alloc_tmem` and
+    :func:`dealloc_tmem` apply this rule themselves; kernels that size their
+    own TMEM allocation use the threshold to know when it becomes exclusive.
+
+    :param arch: The architecture, as the compute capability string taken by
+                 :func:`get_max_tmem_alloc_cols` (e.g. "sm_107") or an ``Arch``
+    :type arch: Union[str, Arch]
+    :return: The column count above which an allocation is exclusive, or
+             ``None`` if the architecture has no exclusive allocation
+    :rtype: Optional[int]
+    """
+    if isinstance(arch, str):
+        arch = base_dsl.Arch.from_string(arch)
     if arch in (
         base_dsl.Arch.sm_107,
     ):
@@ -88,7 +104,9 @@ def get_tmem_allocation_exclusive_threshold(
     return None
 
 
-def is_tmem_allocation_exclusive(num_columns: int, arch: base_dsl.Arch) -> bool:
+def is_tmem_allocation_exclusive(
+    num_columns: int, arch: Union[str, base_dsl.Arch]
+) -> bool:
     """Determines whether exclusive allocation of TMEM is required
 
     For certain architectures (e.g., sm_107), there are more than 512 columns
@@ -97,8 +115,9 @@ def is_tmem_allocation_exclusive(num_columns: int, arch: base_dsl.Arch) -> bool:
 
     :param num_columns: Number of columns to be allocated
     :type num_columns: int
-    :param arch: Architecture
-    :type arch: base_dsl.Arch
+    :param arch: The architecture, as the compute capability string taken by
+                 :func:`get_max_tmem_alloc_cols` (e.g. "sm_107") or an ``Arch``
+    :type arch: Union[str, Arch]
 
     :return: Returns True if all TMEM columns need to be exclusively allocated
     :rtype: bool

@@ -2581,7 +2581,7 @@ def make_sparse_elem(
     *,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
-) -> ir.Value:
+) -> SparseElem:
     elem_0 = elems[0]
     if not isinstance(elem_0, ir.Value):
         elems = tuple(e.ir_value() for e in elems)
@@ -4697,7 +4697,7 @@ def recast_ptr(
 @dsl_user_op
 def make_ptr(
     dtype: Union[Type[Numeric], _SparseElemType],
-    value: Union[int, Integer, ir.Value],
+    value: Union[int, Integer],
     mem_space: Optional[AddressSpace] = None,
     *,
     assumed_align: Optional[int] = None,
@@ -5923,8 +5923,9 @@ class struct:
 
         @property
         def size_in_bytes(cls) -> int:
+            """Size of the range rounded up to a whole byte."""
             assert cls.size is not None
-            return cls.size * cls.elem_width // 8
+            return ceil_div(cls.size * cls.elem_width, 8)
 
     class MemRange(metaclass=_MemRangeMeta):
         """

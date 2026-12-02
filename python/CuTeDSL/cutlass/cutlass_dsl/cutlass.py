@@ -153,6 +153,7 @@ from .._mlir_helpers import arith as cutlass_arith
 from .._mlir_helpers import cuda as cuda_helper
 from .._mlir_helpers.op import dsl_user_op
 from .._mlir_helpers.arith import const
+from .._mlir_helpers.vector import Vector
 
 from ..base_dsl.ast_helpers import (
     _public_type_name,
@@ -2113,7 +2114,7 @@ class CutlassBaseDSL(BaseDSL):
 
             elif (
                 getattr(arg_annotation, "__name__", None) == "CUstream"
-                and arg.__class__.__name__ == "_FakeStream"
+                and arg.__class__.__name__ == "FakeStream"
             ):
                 # allow FakeStream to be passed as CUDA stream
                 pass
@@ -3400,8 +3401,41 @@ def insert_read_only_frozen_dataclass(
     return full_write_args + processed_remaining
 
 
+def _failing_region_value(
+    mixed_values: List[Any],
+    body_name: str,
+    full_write_args_count: int,
+    names: List[str] | None,
+) -> Tuple[str | None, Any, bool]:
+    """The name and value of the region value that fails to flatten, and whether
+    it is an invoked arg: a value the region only calls methods on. Without
+    `names`, or for a ternary, `(None, None, False)`.
+
+    Classify the region value that failed, not the leaf that failed inside it.
+    """
+    # For a for/while/if, filter as unpack_to_irvalue did, so `values` is the
+    # list that failed to flatten. A ternary is not searched: its names are
+    # placeholders, and its values have no assigned/invoked split.
+    if names is not None and body_name != "ifexp":
+        values = remove_read_only_frozen_dataclass(mixed_values, full_write_args_count)
+        value_names = filter_readonly_frozen_dataclass_names(
+            mixed_values, names, full_write_args_count
+        )
+        # Assigned names come first and are never filtered out; invoked args
+        # follow them.
+        for index, (name, value) in enumerate(zip(value_names, values)):
+            try:
+                tree_flatten(value)
+            except DSLTreeFlattenError:
+                return name, value, index >= full_write_args_count
+    return None, None, False
+
+
 def unpack_to_irvalue(
-    mixed_values: List[Any], body_name: str, full_write_args_count: int
+    mixed_values: List[Any],
+    body_name: str,
+    full_write_args_count: int,
+    names: List[str] | None = None,
 ) -> Tuple[List[ir.Value], Union[PyTreeDef, Leaf]]:
     # DEBUG: Print input values before tree_flatten (only if enabled)
     from ..base_dsl.dsl import (
@@ -3457,11 +3491,42 @@ def unpack_to_irvalue(
         # Keep a specific reason (e.g. "`MyClass(...)` has extra field `a`") as a
         # note, but drop the generic internal "Flatten Error" marker.
         detail = str(e.message) if e.message else ""
+        context = detail if detail and "Flatten Error" not in detail else None
+        # Name the failing value when `names` (aligned with `mixed_values`) are
+        # given. Only region entry passes them, before the body can change a
+        # value.
+        name, obj, is_invoked_arg = _failing_region_value(
+            mixed_values, body_name, full_write_args_count, names
+        )
+        value = (
+            f"`{name}` (type `{type(obj).__name__}`)"
+            if name is not None
+            else f"a value of type `{py_type}`"
+        )
+        suggestion = None
+        # At region entry the body has not run, so the method has not changed the
+        # receiver yet. A specific reason already says what to fix.
+        if is_invoked_arg and context is None:
+            context = (
+                f"The compiler assumes that calling a method on `{name}` may change "
+                f"it. This applies even when the method does not actually change "
+                f"`{name}`."
+            )
+            _, catalog_fixes = DiagId.TYPE_DYNAMIC_EXPR_UNSUPPORTED.fill(
+                body_name=body_name, value=value, py_type=py_type
+            )
+            suggestion = [
+                f"If the method does not change `{name}`, inline its body inside the "
+                f"`{body_name}`.",
+                *catalog_fixes,
+            ]
         raise DSLUserCodeError(
             DiagId.TYPE_DYNAMIC_EXPR_UNSUPPORTED,
             body_name=body_name,
+            value=value,
             py_type=py_type,
-            context=detail if detail and "Flatten Error" not in detail else None,
+            context=context,
+            suggestion=suggestion,
         )
 
     # DEBUG: Print unpacked values after tree_flatten
@@ -3622,7 +3687,7 @@ def _minmax(
 
 @dsl_user_op
 def min(
-    *args: Union[Numeric, ir.Value, int, float, bool],
+    *args: Union[Numeric, Vector, int, float, bool],
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> Union[Numeric, int, float]:
@@ -3685,7 +3750,7 @@ def min(
 
 @dsl_user_op
 def max(
-    *args: Union[Numeric, ir.Value, int, float, bool],
+    *args: Union[Numeric, Vector, int, float, bool],
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> Union[Numeric, int, float]:
@@ -3804,7 +3869,7 @@ def _logical_op(
 
 
 def and_(
-    *args: Union[Numeric, ir.Value, int, float, bool],
+    *args: Union[Numeric, int, float, bool],
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
     _constexpr: bool = False,
@@ -3854,7 +3919,7 @@ def and_(
 
 
 def or_(
-    *args: Union[Numeric, ir.Value, int, float, bool],
+    *args: Union[Numeric, int, float, bool],
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
     _constexpr: bool = False,
@@ -3901,7 +3966,7 @@ def or_(
     return functools.reduce(step, args[1:], args[0])
 
 
-def all_(iterable: Iterable[Union[Numeric, ir.Value, bool]]) -> Boolean:
+def all_(iterable: Iterable[Union[Numeric, int, float, bool]]) -> Boolean:
     """Logical AND operation for all elements in an iterable.
 
     Returns True if all elements in the iterable are truthy, otherwise False.
@@ -3936,7 +4001,7 @@ def all_(iterable: Iterable[Union[Numeric, ir.Value, bool]]) -> Boolean:
     return functools.reduce(reducer, bool_iterable, Boolean(True))
 
 
-def any_(iterable: Iterable[Union[Numeric, ir.Value, bool]]) -> Boolean:
+def any_(iterable: Iterable[Union[Numeric, int, float, bool]]) -> Boolean:
     """Logical OR operation for any element in an iterable.
 
     Returns True if any element in the iterable is truthy, otherwise False.
@@ -3977,16 +4042,21 @@ def any_(iterable: Iterable[Union[Numeric, ir.Value, bool]]) -> Boolean:
 
 
 def select_(
-    cond: Union[Boolean, ir.Value, bool],
-    if_value: Union[Numeric, ir.Value, int, float, bool],
-    else_value: Union[Numeric, ir.Value, int, float, bool],
-) -> Union[Numeric, ir.Value]:
+    cond: Union[Boolean, Vector, ir.Value, bool],
+    if_value: Union[Numeric, Vector, ir.Value, int, float, bool],
+    else_value: Union[Numeric, Vector, ir.Value, int, float, bool],
+) -> Union[Numeric, Vector, ir.Value]:
     """Select ``if_value`` where ``cond`` holds, otherwise ``else_value``.
 
     A scalar integer or float result is returned as a ``Numeric``: the operands'
     type, an unsigned type when the operands differ only in signedness, or the type
-    matching the MLIR result when neither operand is a ``Numeric``. Other results,
-    such as vectors and pointers, are returned as the raw MLIR value.
+    matching the MLIR result when neither operand is a ``Numeric``. Vector
+    operands must have matching shapes. A ``TensorSSA`` operand preserves the
+    fragment wrapper and nested shape. Flat vectors remain ``Vector`` and retain
+    unsigned dtype when either operand is unsigned. Pointer results keep
+    their existing raw MLIR form.
+
+    :raises DSLUserCodeError: If vector operand shapes differ.
     """
 
     def _as_scalar(
@@ -4003,6 +4073,15 @@ def select_(
 
     if not is_dynamic_expression(cond):
         raise DSLUserCodeError(DiagId.PHASE_CONDITIONAL_NOT_DYNAMIC)
+
+    vector_operands = [
+        value for value in (if_value, else_value) if isinstance(value, Vector)
+    ]
+    if (
+        len(vector_operands) == 2
+        and vector_operands[0].shape != vector_operands[1].shape
+    ):
+        raise DSLUserCodeError("select_ requires vector operands with matching shapes")
 
     operand_types = [
         type(value) for value in (if_value, else_value) if isinstance(value, Numeric)
@@ -4022,6 +4101,19 @@ def select_(
     result = arith.SelectOp(
         _as_scalar(cond), _as_scalar(if_value), _as_scalar(else_value)
     ).result
+    if vector_operands and isinstance(result.type, ir.VectorType):
+        ref = vector_operands[0]
+        if len(vector_operands) == 2 and isinstance(vector_operands[1], type(ref)):
+            ref = vector_operands[1]
+        dtype = next(
+            (
+                v.dtype
+                for v in vector_operands
+                if getattr(v.dtype, "signed", True) is False
+            ),
+            ref.dtype,
+        )
+        return ref._wrap_result(result, dtype=dtype)
     if not isinstance(result.type, (ir.IntegerType, ir.FloatType)):
         return result
     if not operand_types:
@@ -4036,7 +4128,7 @@ def select_(
 
 
 def yield_out(
-    args: Union[List[ir.Value], List[Numeric]] = [],
+    args: List[Numeric] = [],
     *,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
@@ -4056,7 +4148,7 @@ def for_generate(
     start: Union[Int32, int],
     stop: Optional[Union[Int32, int]] = None,
     step: Optional[Union[Int32, int]] = None,
-    iter_args: Optional[Sequence[ir.Value]] = None,
+    iter_args: Optional[Sequence[Numeric]] = None,
     *,
     unroll: Optional[LoopUnroll] = None,
     prefetch_stages: Optional[int] = None,
@@ -4126,17 +4218,17 @@ def for_generate(
 
 
 def not_(
-    lhs: Union[ir.Value, bool],
+    lhs: Union[Numeric, int, float, bool],
     *,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
-) -> Union[Boolean, bool, ir.Value]:
+) -> Union[Boolean, bool]:
     """
     Logical Not
 
     A raw scalar i1 operand gives a ``Boolean``, like a ``Boolean`` operand does.
     """
-    res = None
+    res: Union[Boolean, bool, ir.Value]
     # Handle Python bool first to prevent infinite recursion
     if type(lhs) == bool:
         res = lhs ^ True
@@ -4162,7 +4254,7 @@ def not_(
 
 
 def if_generate(
-    cond: Union[Boolean, ir.Value, bool],
+    cond: Union[Boolean, bool],
     then_body: Callable,
     else_body: Optional[Callable] = None,
     input_args: Optional[List[Numeric]] = None,
@@ -4326,8 +4418,8 @@ class WhileLoopContext:
 
 
 def while_generate(
-    inputs: Sequence[Union[ir.Value, Numeric]],
-    condition: Callable[..., Union[ir.Value, Numeric]],
+    inputs: Sequence[Numeric],
+    condition: Callable[..., Numeric],
     *,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,

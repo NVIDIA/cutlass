@@ -116,7 +116,7 @@ Next steps
 - [Full API reference](https://docs.nvidia.com/cutlass/latest/media/docs/operators/api_reference/index.html) for ``cutlass.operators``.
 - [Profiler](https://github.com/NVIDIA/cutlass/blob/main/operators/cutlass/profiler/README.md) — the wheel installs a ``cutlass_profiler``
   executable that benchmarks and verifies operators from the command line, e.g.
-  ``cutlass_profiler run --operation gemm --M 1024 --N 1024 --K 512``.
+  ``cutlass_profiler run --operation gemm --M 1024 --N 1024 --K 512 --layout tnt --limit 1``.
 
 
 Supported and Upcoming Features
@@ -137,7 +137,7 @@ CUTLASS Operator API will support a wide range of functionality, configurations,
   - Block-scaled grouped GEMM (Contiguous offset) for Rubin
   - Low-latency TGV GEMM for Blackwell
 
-- Custom epilogue fusions for Blackwell, and FP8/MXFP8 GEMMs on Rubin
+- Custom epilogue fusions on dense and block-scaled GEMMs
 
   - Activations (including gated ``swiglu`` / ``geglu`` / ``reglu``), elementwise ops, auxiliary tensor load/store
   - Row/column broadcasts

@@ -1284,44 +1284,18 @@ class DSLPreprocessor(ast.NodeTransformer):
         )
 
     def visit_BoolOp(self, node: ast.BoolOp) -> ast.expr:
-        # Visit child nodes first
+        """Lower to (start < term(None, a) < term(combine, b) < ...).value.
+
+        Python evaluates each comparator at most once, in the original scope,
+        and tests only intermediate results. Emit the Compare *after* visiting
+        the operands: this is interpreter control flow, not a DSL comparison.
+        """
         self.generic_visit(node)
 
-        # It is necessary to expand short circuit evaluation explicit here
-        # Although we do not support inline if-else for IR generation, this is actually evaluated in Python
-        # So it's fine here
-        # Transform "and" to "and_"
         if isinstance(node.op, ast.And):
-            # Create an if-else statement in AST form
-            # if type(lhs) == bool and lhs == False:
-            #     return lhs
-            # else
-            #     return and_(lhs, rhs)
-            short_circuit_value = ast.Constant(value=False)
-            helper_func = _create_module_attribute(
-                "and_",
-                use_base_dsl=False,
-                submodule_name=None,
-                lineno=node.lineno,
-                col_offset=node.col_offset,
-            )
-            self.session_data.import_top_module = True
-        # Transform "or" to "or_"
+            start_name, helper_name = "_and_start", "and_"
         elif isinstance(node.op, ast.Or):
-            # Create an if-else statement in AST form
-            # if type(lhs) == bool and lhs == True:
-            #     return lhs
-            # else
-            #     return or_(lhs, rhs)
-            short_circuit_value = ast.Constant(value=True)
-            helper_func = _create_module_attribute(
-                "or_",
-                use_base_dsl=False,
-                submodule_name=None,
-                lineno=node.lineno,
-                col_offset=node.col_offset,
-            )
-            self.session_data.import_top_module = True
+            start_name, helper_name = "_or_start", "or_"
         else:
             # BoolOp should be either And or Or -- reaching here is a compiler
             # bug (the AST grammar only produces And/Or), not an author mistake.
@@ -1331,50 +1305,47 @@ class DSLPreprocessor(ast.NodeTransformer):
                 snippet=ast.unparse(node),
             )
 
-        def short_circuit_eval(
-            value: ast.expr, short_circuit_value: ast.Constant
-        ) -> ast.BoolOp:
-            return ast.copy_location(
-                ast.BoolOp(
-                    op=ast.And(),
-                    values=[
-                        ast.Compare(
-                            left=ast.Call(
-                                func=ast.Name(id="type", ctx=ast.Load()),
-                                args=[value],
-                                keywords=[],
-                            ),
-                            ops=[ast.Eq()],
-                            comparators=[ast.Name(id="bool", ctx=ast.Load())],
-                        ),
-                        ast.Compare(
-                            left=value,
-                            ops=[ast.Eq()],
-                            comparators=[short_circuit_value],
-                        ),
-                    ],
-                ),
-                node,
+        self.session_data.import_top_module = True
+        terms: list[ast.expr] = []
+        for index, operand in enumerate(node.values):
+            combine = (
+                _create_module_attribute(
+                    helper_name,
+                    use_base_dsl=False,
+                    submodule_name=None,
+                    lineno=operand.lineno,
+                    col_offset=operand.col_offset,
+                )
+                if index
+                else ast.copy_location(ast.Constant(value=None), operand)
             )
-
-        lhs = node.values[0]
-
-        for i in range(1, len(node.values)):
-            test = short_circuit_eval(lhs, short_circuit_value)
-            lhs = ast.copy_location(
-                ast.IfExp(
-                    test=test,
-                    body=lhs,
-                    orelse=ast.Call(
-                        func=helper_func,
-                        args=[lhs, node.values[i]],
+            terms.append(
+                ast.copy_location(
+                    ast.Call(
+                        func=_create_module_attribute(
+                            "_BoolOpTerm",
+                            lineno=operand.lineno,
+                            col_offset=operand.col_offset,
+                        ),
+                        args=[combine, operand],
                         keywords=[],
                     ),
-                ),
-                node,
+                    operand,
+                )
             )
-
-        return lhs
+        chain = ast.copy_location(
+            ast.Compare(
+                left=_create_module_attribute(
+                    start_name, lineno=node.lineno, col_offset=node.col_offset
+                ),
+                ops=[ast.Lt() for _ in terms],
+                comparators=terms,
+            ),
+            node,
+        )
+        return ast.copy_location(
+            ast.Attribute(value=chain, attr="value", ctx=ast.Load()), node
+        )
 
     def visit_UnaryOp(self, node: ast.UnaryOp) -> ast.expr:
         # Visit child nodes first
@@ -2367,6 +2338,24 @@ class DSLPreprocessor(ast.NodeTransformer):
             self.generic_visit(node)
         return node
 
+    def _dsl_decorator_name(self, decorator: ast.expr) -> str | None:
+        if isinstance(decorator, ast.Attribute):
+            return decorator.attr
+        if isinstance(decorator, ast.Name):
+            name = decorator.id
+            if name in {"jit", "kernel"}:
+                return name
+
+            function_globals = self.session_data.function_globals
+            if function_globals is not None:
+                resolved = function_globals.get(name)
+                resolved_name = getattr(resolved, "__name__", None)
+                if resolved_name in {"jit", "kernel"}:
+                    return resolved_name
+
+            return name
+        return None
+
     def get_dsl_decorator_index(self, decorator_list: list[ast.expr]) -> Any:
         # Known decorator kwargs that should not prevent decorator recognition.
         # "preprocess" controls whether AST preprocessing is enabled.
@@ -2380,46 +2369,43 @@ class DSLPreprocessor(ast.NodeTransformer):
 
         for i, d in enumerate(decorator_list):
             if isinstance(d, ast.Call):
-                if isinstance(d.func, ast.Attribute):
-                    if d.func.attr in ["jit", "kernel"]:
-                        if d.keywords == []:
-                            return i
+                decorator_name = self._dsl_decorator_name(d.func)
+                if decorator_name in ["jit", "kernel"]:
+                    if d.keywords == []:
+                        return i
 
-                        # Check if all keywords are known DSL kwargs
-                        all_known = all(
-                            keyword.arg in _known_dsl_kwargs for keyword in d.keywords
-                        )
-                        if all_known:
-                            # Check if 'preprocess' is explicitly set
-                            for keyword in d.keywords:
-                                if keyword.arg == "preprocess":
-                                    try:
-                                        if isinstance(keyword.value, ast.Constant):
-                                            return keyword.value.value
-                                        else:
-                                            return ast.literal_eval(keyword.value)
-                                    except (ValueError, TypeError, SyntaxError):
-                                        # ast.literal_eval fails for non-literal
-                                        # expressions — treat as unknown.
-                                        pass
-                            # No 'preprocess' kwarg, but all kwargs are known — accept
-                            return i
+                    # Check if all keywords are known DSL kwargs
+                    all_known = all(
+                        keyword.arg in _known_dsl_kwargs for keyword in d.keywords
+                    )
+                    if all_known:
+                        # Check if 'preprocess' is explicitly set
+                        for keyword in d.keywords:
+                            if keyword.arg == "preprocess":
+                                try:
+                                    if isinstance(keyword.value, ast.Constant):
+                                        return keyword.value.value
+                                    else:
+                                        return ast.literal_eval(keyword.value)
+                                except (ValueError, TypeError, SyntaxError):
+                                    # ast.literal_eval fails for non-literal
+                                    # expressions — treat as unknown.
+                                    pass
+                        # No 'preprocess' kwarg, but all kwargs are known — accept
+                        return i
 
-                        keyword_names = {
-                            keyword.arg
-                            for keyword in d.keywords
-                            if keyword.arg is not None
-                        }
+                    keyword_names = {
+                        keyword.arg for keyword in d.keywords if keyword.arg is not None
+                    }
 
-                        # New behavior for kernel function attributes.
-                        # Limit this expansion to kernel decorator with
-                        # an explicit `attributes=` keyword.
-                        if d.func.attr == "kernel" and "attributes" in keyword_names:
-                            return i
+                    # New behavior for kernel function attributes.
+                    # Limit this expansion to kernel decorator with
+                    # an explicit `attributes=` keyword.
+                    if decorator_name == "kernel" and "attributes" in keyword_names:
+                        return i
 
-            elif isinstance(d, ast.Attribute):
-                if d.attr in ["jit", "kernel"]:
-                    return i
+            elif self._dsl_decorator_name(d) in ["jit", "kernel"]:
+                return i
         return None
 
     def check_decorator(self, node: ast.AST) -> bool:
@@ -2449,7 +2435,7 @@ class DSLPreprocessor(ast.NodeTransformer):
 
     def remove_dsl_decorator(self, decorator_list: list[ast.expr]) -> list[ast.expr]:
         """
-        Remove .jit and .kernel decorators
+        Remove DSL jit and kernel decorators.
         The decorator can be in two forms:
         - @jit(...)
         - @jit
@@ -2457,14 +2443,8 @@ class DSLPreprocessor(ast.NodeTransformer):
         new_decorator_list = []
         decorator_names = ["jit", "kernel"]
         for d in decorator_list:
-            is_jit_or_kernel = False
-            if isinstance(d, ast.Call):
-                if isinstance(d.func, ast.Attribute):
-                    if d.func.attr in decorator_names:
-                        is_jit_or_kernel = True
-            elif isinstance(d, ast.Attribute):
-                if d.attr in decorator_names:
-                    is_jit_or_kernel = True
+            target = d.func if isinstance(d, ast.Call) else d
+            is_jit_or_kernel = self._dsl_decorator_name(target) in decorator_names
 
             if not is_jit_or_kernel:
                 new_decorator_list.append(d)
