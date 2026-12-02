@@ -17,6 +17,7 @@ from cutlass.cutlass_dsl import BaseDSL, dsl_user_op, target_version
 
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import arith, vector
+from cutlass._mlir_helpers.vector import Vector
 
 from .nvvm_wrappers import (
     cvt_i8_bf16,
@@ -38,12 +39,12 @@ from ..typing import Int4, Int8, Float32, BFloat16, Int32, Numeric
 
 @dsl_user_op
 def cvt_i8_bf16_intrinsic(
-    vec_i8: ir.Value,
+    vec_i8: Vector,
     length: int,
     *,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
-) -> ir.Value:
+) -> Vector:
     """
     Fast conversion from int8 to bfloat16. It converts a vector of int8 to a vector of bfloat16.
 
@@ -156,13 +157,13 @@ def cvt_i8_bf16_intrinsic(
 
 @dsl_user_op
 def cvt_i4_bf16_intrinsic(
-    vec_i4: ir.Value,
+    vec_i4: Vector,
     length: int,
     *,
     with_shuffle: bool = False,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
-) -> ir.Value:
+) -> Vector:
     """
     Fast conversion from int4 to bfloat16. It converts a vector of int4 to a vector of bfloat16.
 
@@ -260,13 +261,13 @@ def cvt_i4_bf16_intrinsic(
 
 @dsl_user_op
 def cvt_i4_mxf8_intrinsic(
-    vec_i4: ir.Value,
+    vec_i4: Vector,
     length: int,
     dst_type: Type[Numeric],
     *,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
-) -> ir.Value:
+) -> Vector:
     """Convert an int4 vector to FP8 operand bytes for MXF8 MMA.
 
     This helper is used by mixed-input kernels that stage int4 weights as FP8
@@ -323,12 +324,12 @@ def cvt_i4_mxf8_intrinsic(
 
 @dsl_user_op
 def sext_unpacked_i4_i8_intrinsic(
-    vec_unpacked_i4: ir.Value,
+    vec_unpacked_i4: Vector,
     length: int,
     *,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
-) -> ir.Value:
+) -> Vector:
     """
     Sign extend vector of int4 unpacked in 8b containers to packed int8
 

@@ -1317,11 +1317,11 @@ class JitExecutor:
 
         if jit_time_profiling:
             self._get_invoke_packed_args_func = self.profiler(  # type: ignore[misc]
-                self._get_invoke_packed_args
+                type(self)._get_invoke_packed_args
             )
             self.capi_func = self.profiler(self.jit_module.capi_func)  # type: ignore[misc]
         else:
-            self._get_invoke_packed_args_func = self._get_invoke_packed_args
+            self._get_invoke_packed_args_func = type(self)._get_invoke_packed_args
             self.capi_func = self.jit_module.capi_func
 
         # Pre-compute packed args metadata
@@ -1396,7 +1396,7 @@ class JitExecutor:
 
     def run_compiled_program(self, exe_args: list[Any]) -> int | None:
         try:
-            packed_args = self._get_invoke_packed_args_func(exe_args)
+            packed_args = self._get_invoke_packed_args_func(self, exe_args)
             self.capi_func(packed_args)
             if not self._has_cuda_result:
                 return None

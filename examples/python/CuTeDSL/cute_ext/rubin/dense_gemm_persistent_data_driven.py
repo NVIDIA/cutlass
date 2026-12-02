@@ -26,18 +26,19 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+import math
 import os
 import sys
 from typing import Tuple, Type, Union, Literal
 from functools import lru_cache
-from enum import Enum, auto
+from enum import Enum, Flag, auto
 
 import cuda.bindings.driver as cuda
 
 import cutlass
 import cutlass.cute as cute
-from cutlass.cute import experimental as cute_ext
 from cutlass import testing
+from cutlass.cute import experimental as cute_ext
 import cutlass.utils as utils
 import cutlass.pipeline as pipeline
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
@@ -60,11 +61,44 @@ from blackwell.kernel.dense_gemm.dense_gemm_persistent import (
 )
 
 
-class KernelRole(Enum):
+class SyncMode(Enum):
+    """How a kernel synchronizes with its neighbours in a producer-consumer chain."""
+
+    # Overlap enabled through PDL (programmatic dependent launch)
+    # only. Producer issues griddepcontrol.launch_dependents at kernel
+    # start to signal that the consumer kernel can launch. Consumer
+    # issues griddepcontrol.wait before any reads, which blocks until
+    # the preceding grid has completed and its global-memory writes
+    # are visible.
+    PDL_ONLY = auto()
+    # PDL + data-driven synchronization. Producer issues
+    # griddepcontrol.launch_dependents at kernel start to unblock the
+    # launch of the consumer kernel. Consumer does NOT issue
+    # griddepcontrol.wait, instead it speculatively loads the inputs
+    # and checks whether the data has arrived using
+    # hardware-accelerated TMA validity check and reissues the loads
+    # if sentinel values are detected.
+    DATA_DRIVEN = auto()
+
+
+class Role(Flag):
+    """Which ends of the chain a kernel sits on. A middle kernel is both."""
+
     PRODUCER = auto()
     CONSUMER = auto()
-    DATA_DRIVEN_PRODUCER = auto()
-    DATA_DRIVEN_CONSUMER = auto()
+
+    def __str__(self) -> str:
+        # ``roles`` is a Constexpr kernel argument, and the DSL appends
+        # ``str(arg)`` to the mangled kernel symbol. Flag's default
+        # ``Role.PRODUCER|CONSUMER`` leaves a ``|`` that the mangler does not
+        # strip and PTX rejects as an identifier, so spell the members out:
+        # ``producer``, ``consumer`` or ``producer_consumer``.
+        return "_".join(role.name.lower() for role in Role if role in self)
+
+
+def _kernel_name_prefix(sync_mode: SyncMode, roles: Role) -> str:
+    """Build a kernel-name prefix such as ``data_driven_producer_consumer``."""
+    return f"{sync_mode.name.lower()}_{roles}"
 
 
 @cute.jit
@@ -75,15 +109,15 @@ def bmm(
     c: cute.Tensor,  # (l, m, n)
     max_active_clusters: cutlass.Constexpr,
     stream: cuda.CUstream,
-    kernel_role: cutlass.Constexpr,
-    use_pdl: cutlass.Constexpr,
+    sync_mode: cutlass.Constexpr,
+    roles: cutlass.Constexpr,
     epilogue_op: cutlass.Constexpr = lambda x: x,
 ):
     """
-    Wrapper API for the report_valid (data-driven sync) persistent GEMM kernel.
+    Wrapper API for persistent GEMM kernel using data-driven synchronization.
 
     Permutes tensors from PyTorch's (l,m,k) convention to CuTe's (m,k,l),
-    then calls the kernel with kernel_role and use_pdl params.
+    then calls the kernel with the sync_mode and roles params.
     """
     # (l,m,k) -> (m,k,l)
     a = cute.make_tensor(a.iterator, cute.select(a.layout, mode=[1, 2, 0]))
@@ -98,26 +132,34 @@ def bmm(
         c,
         max_active_clusters,
         stream,
-        kernel_role,
-        use_pdl,
+        sync_mode,
+        roles,
         epilogue_op,
     )
 
 
-class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
-    """Persistent dense GEMM kernel for Rubin supporting data-driven synchronization
-    between producer and consumer using Rubin's TMA report_valid feature.
+class SM107DDSGemmKernel(BlackwellPersistentDenseGemmKernel):
+    """Persistent dense GEMM kernel for Rubin supporting data-driven
+    synchronization (DDS) between producer and consumer using Rubin's
+    new TMA report_valid feature.
 
     Inherits from BlackwellPersistentDenseGemmKernel for broad dtype support
     (Float16, BFloat16, etc.) using SM100 MMA instructions (backward compatible
     on SM107). Overrides arch to use Rubin's larger SMEM and TMEM resources.
 
-    Adds a retry warp to re-issue TMA loads when data is not yet valid.
+    When the kernel is a DDS consumer, operand B is TMA-loaded with
+    report_valid and a retry warp re-issues the load until the data is valid.
+    Operand A is never valid-checked.
 
-    :param kernel_role: Role of this kernel in producer-consumer chain
-    :type kernel_role: KernelRole
-    :param check_b_valid: If True, retry warp checks/retries B buffer instead of A
-    :type check_b_valid: bool
+    A DDS producer requires a narrowing PZO conversion in the epilogue, so
+    Float32 output is unsupported. Consumer-only kernels and PDL-only mode
+    do not have this restriction.
+
+    :param sync_mode: PDL-only or data-driven synchronization with neighbouring kernels
+    :type sync_mode: SyncMode
+    :param roles: Producer, consumer, or both ends of the chain
+    :type roles: Role
+
     """
 
     def __init__(
@@ -129,8 +171,8 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
         use_tma_store: bool,
         swizzle_size: int = 1,
         raster_along: Literal["m", "n"] = "m",
-        kernel_role: KernelRole = KernelRole.PRODUCER,
-        check_b_valid: bool = False,
+        sync_mode: SyncMode = SyncMode.PDL_ONLY,
+        roles: Role = Role.PRODUCER,
         arch: str = "sm_107",
     ):
         super().__init__(
@@ -147,9 +189,12 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
         self.smem_capacity = cutlass.memory.get_smem_capacity_in_bytes(self.arch)
 
         self.retry_warp_id = 6
-        self.kernel_role = kernel_role
-        self.check_b_valid = check_b_valid
-        if cutlass.const_expr(kernel_role is KernelRole.DATA_DRIVEN_CONSUMER):
+        self.sync_mode = sync_mode
+        self.roles = roles
+        # The retry warp only exists for DDS consumers.
+        if cutlass.const_expr(
+            sync_mode is SyncMode.DATA_DRIVEN and Role.CONSUMER in roles
+        ):
             self.threads_per_cta += 32
 
     def _setup_attributes(self):
@@ -243,8 +288,8 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
         c: cute.Tensor,
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
-        kernel_role: KernelRole,
-        use_pdl: cutlass.Constexpr,
+        sync_mode: cutlass.Constexpr,
+        roles: cutlass.Constexpr,
         epilogue_op: cutlass.Constexpr = lambda x: x,
     ):
         # Setup static attributes before smem/grid/tma computation
@@ -263,6 +308,16 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
         if cutlass.const_expr(self.a_dtype != self.b_dtype):
             raise TypeError(f"Type must match: {self.a_dtype} != {self.b_dtype}")
 
+        if cutlass.const_expr(
+            sync_mode is SyncMode.DATA_DRIVEN
+            and Role.PRODUCER in roles
+            and self.c_dtype == cutlass.Float32
+        ):
+            raise TypeError(
+                "A data-driven producer requires PZO, which does not support "
+                "Float32 output. Use Float16, BFloat16, or Float8 output."
+            )
+
         tiled_mma = self._create_tiled_mma()
 
         # Setup attributes that dependent on gemm inputs
@@ -279,7 +334,7 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
         )
 
         # Launch the kernel synchronously
-        self.kernel.set_name_prefix(kernel_role.name.lower())
+        self.kernel.set_name_prefix(_kernel_name_prefix(sync_mode, roles))
         self.kernel(
             tiled_mma,
             a,
@@ -291,15 +346,15 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
             self.c_smem_layout_staged,
             self.epi_tile,
             self.tile_sched_params,
-            kernel_role,
-            use_pdl,
+            sync_mode,
+            roles,
             epilogue_op,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
             cluster=(*self.cluster_shape_mn, 1),
             stream=stream,
-            use_pdl=use_pdl,
+            use_pdl=cutlass.const_expr(Role.CONSUMER in roles),
         )
         return
 
@@ -318,17 +373,28 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
         c_smem_layout_staged: Union[cute.Layout, cute.ComposedLayout, None],
         epi_tile: cute.Tile,
         tile_sched_params: PersistentTileSchedulerParams,
-        kernel_role: cutlass.Constexpr,
-        use_pdl: cutlass.Constexpr,
+        sync_mode: cutlass.Constexpr,
+        roles: cutlass.Constexpr,
         epilogue_op: cutlass.Constexpr,
     ):
         """
         GPU device kernel performing the Persistent batched GEMM computation
         with data-driven (report_valid) synchronization support.
         """
+        is_data_driven = cutlass.const_expr(sync_mode is SyncMode.DATA_DRIVEN)
+        is_pdl_only = cutlass.const_expr(sync_mode is SyncMode.PDL_ONLY)
+        is_producer = cutlass.const_expr(Role.PRODUCER in roles)
+        is_consumer = cutlass.const_expr(Role.CONSUMER in roles)
+        is_data_driven_consumer = cutlass.const_expr(is_data_driven and is_consumer)
+        is_data_driven_producer = cutlass.const_expr(is_data_driven and is_producer)
 
-        # producer should immediately unblock the consumer
-        if cutlass.const_expr(kernel_role is KernelRole.DATA_DRIVEN_PRODUCER):
+        # Signal the runtime that the dependent kernel can now be
+        # launched. This is safe in PDL-only mode because the PDL-only
+        # consumer will execute griddepcontrol_wait() before reading
+        # its inputs. This is safe in data-driven synchronization mode
+        # because the consumer will only start computing on the inputs
+        # once they are valid (not sentinel values).
+        if cutlass.const_expr(is_producer):
             cute.arch.griddepcontrol_launch_dependents()
 
         warp_idx = cute.arch.warp_idx()
@@ -349,7 +415,7 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
         tidx, _, _ = cute.arch.thread_idx()
 
         need_peer_retry = cutlass.const_expr(
-            kernel_role is KernelRole.DATA_DRIVEN_CONSUMER and self.use_2cta_instrs
+            is_data_driven_consumer and self.use_2cta_instrs
         )
 
         @cute.struct
@@ -386,7 +452,7 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
         if cutlass.const_expr(need_peer_retry):
             peer_cta_rank = cta_rank_in_cluster ^ 1
 
-        num_tma_producer = self.num_mcast_ctas_a + self.num_mcast_ctas_b - 1
+        num_tma_consumer_ctas = self.num_mcast_ctas_a + self.num_mcast_ctas_b - 1
         if cutlass.const_expr(use_2cta_instrs):
             mma_operation_type = cute_ext.OperationTypeEnum.SM100_MMA_2SM_SS
             if cutlass.const_expr(self.is_a_mcast or self.is_b_mcast):
@@ -403,7 +469,7 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
                 tma_operation_type = cute_ext.OperationTypeEnum.SM90_TMA_LOAD
 
         # Initialize mainloop AB pipeline through LIR. This example intentionally
-        # keeps the report_valid TMA -> MMA synchronization path on cute_ext APIs.
+        # keeps the DDS TMA -> MMA synchronization path on cute_ext APIs.
         ab_arrival_mask = None
         if cutlass.const_expr(self.is_a_mcast or self.is_b_mcast):
             block_in_cluster_coord_vmnk = cluster_layout_vmnk.get_flat_coord(
@@ -444,15 +510,19 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
                 cluster_layout_vmnk, block_in_cluster_coord_vmnk, mode=0
             )
 
+        num_ab_consumers_per_cta = (
+            2 if cutlass.const_expr(is_data_driven_consumer) else 1
+        )
         raw_ab_pipeline, ab_producer_state, ab_consumer_state = (
             cute_ext.create_pipeline(
                 self.num_ab_stage,
                 tma_operation_type,
                 mma_operation_type,
                 producer_arv_count=1,
-                consumer_arv_count=2 * num_tma_producer,
+                consumer_arv_count=num_ab_consumers_per_cta * num_tma_consumer_ctas,
                 arrival_mask=ab_arrival_mask,
-                producer_report_valid=True,
+                # Only DDS consumers issue report_valid TMA loads.
+                producer_report_valid=is_data_driven_consumer,
             )
         )
         ab_pipeline = cute_ext.GenericPipeline(
@@ -519,16 +589,10 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
         retry_dst_rank = None
         retry_is_signalling = None
         need_retry_sync = cutlass.const_expr(
-            kernel_role is KernelRole.DATA_DRIVEN_CONSUMER
-            and (
-                (self.check_b_valid and self.is_b_mcast)
-                or (not self.check_b_valid and self.is_a_mcast)
-            )
+            is_data_driven_consumer and self.is_b_mcast
         )
         if cutlass.const_expr(need_retry_sync):
-            num_mcast = (
-                self.num_mcast_ctas_b if self.check_b_valid else self.num_mcast_ctas_a
-            )
+            num_mcast = self.num_mcast_ctas_b
             retry_sync_group = pipeline.CooperativeGroup(
                 pipeline.Agent.Thread, num_mcast - 1
             )
@@ -543,13 +607,11 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
                 if cluster_layout_vmnk is not None
                 else cute.make_layout((1, 1, 1, 1))
             )
-            # Only sync with CTAs in the checked operand's multicast group
-            # Checking A → A multicast across N-dim → mcast_mode (1, 0)
-            # Checking B → B multicast across M-dim → mcast_mode (0, 1)
-            retry_mcast_mode = (0, 1) if self.check_b_valid else (1, 0)
+            # Only sync with CTAs in B's multicast group: B is multicast across
+            # the M-dim, so mcast_mode is (0, 1).
             retry_dst_rank, retry_is_signalling = (
                 pipeline.PipelineTmaAsync.init_empty_barrier_arrive_signal(
-                    cta_layout_for_retry, tidx, retry_mcast_mode
+                    cta_layout_for_retry, tidx, (0, 1)
                 )
             )
             retry_is_signalling = retry_is_signalling & (
@@ -635,8 +697,9 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
         # Specialized TMA load warp
         #
 
-        # wait for producer grid-ending MEMBAR
-        if cutlass.const_expr(use_pdl and kernel_role is KernelRole.CONSUMER):
+        # PDL-only consumer: wait for the producer grid to complete and its
+        # memory to become visible. A no-op if no prerequisite grid is in flight.
+        if cutlass.const_expr(is_pdl_only and is_consumer):
             cute.arch.griddepcontrol_wait()
 
         if warp_idx == self.tma_warp_id:
@@ -676,7 +739,8 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
                     tBgB_lir_slice = thr_mma.partition_B(
                         gB_lir_slice[(None, None, tma_k_tile)]
                     )
-                    # report_valid=True enables TMA to check data for sentinel (reported in mbarrier)
+                    # DDS consumers load B with report_valid so the TMA reports
+                    # sentinel data through the mbarrier. A is never checked.
                     if cutlass.const_expr(self.is_a_mcast or self.is_b_mcast):
                         cute_ext.tma_load(
                             tAgA_lir_slice,
@@ -685,7 +749,7 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
                             vmnk_layout=cluster_layout_vmnk,
                             tma_operation_type=tma_operation_type,
                             multicast_mode=2,
-                            report_valid=not self.check_b_valid,
+                            report_valid=False,
                         )
                         cute_ext.tma_load(
                             tBgB_lir_slice,
@@ -694,7 +758,7 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
                             vmnk_layout=cluster_layout_vmnk,
                             tma_operation_type=tma_operation_type,
                             multicast_mode=1,
-                            report_valid=self.check_b_valid,
+                            report_valid=is_data_driven_consumer,
                         )
                     else:
                         cute_ext.tma_load(
@@ -705,7 +769,7 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
                             internal_type=cutlass.TFloat32
                             if self.a_dtype is cutlass.Float32
                             else None,
-                            report_valid=not self.check_b_valid,
+                            report_valid=False,
                         )
                         cute_ext.tma_load(
                             tBgB_lir_slice,
@@ -715,7 +779,7 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
                             internal_type=cutlass.TFloat32
                             if self.b_dtype is cutlass.Float32
                             else None,
-                            report_valid=self.check_b_valid,
+                            report_valid=is_data_driven_consumer,
                         )
                     ab_pipeline.producer_commit(elect_one_sync=True)
                     ab_pipeline.producer_state = cute_ext.pipeline_advance_iterator(
@@ -738,7 +802,7 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
         #
         # Specialized Retry warp
         #
-        if cutlass.const_expr(kernel_role is KernelRole.DATA_DRIVEN_CONSUMER):
+        if cutlass.const_expr(is_data_driven_consumer):
             # Only executed by leader CTA because a 2-CTA TMA load only signals leader CTA's full barrier
             if warp_idx == self.retry_warp_id and is_leader_cta:
                 state = pipeline.PerStagePipelineState(self.num_ab_stage)
@@ -849,53 +913,23 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
                                             )
                                             retry_sync_states[stage_idx, 1] = 0
 
-                                        # Re-arm and re-issue TMA for the checked operand
-                                        if cutlass.const_expr(self.check_b_valid):
-                                            retry_gX_slice = gB_lir[
-                                                (None, None),
-                                                (
-                                                    mma_tile_coord_mnl[1],
-                                                    None,
-                                                    mma_tile_coord_mnl[2],
-                                                ),
+                                        # Re-arm and re-issue the TMA for B
+                                        retry_gB_slice = gB_lir[
+                                            (None, None),
+                                            (
+                                                mma_tile_coord_mnl[1],
+                                                None,
+                                                mma_tile_coord_mnl[2],
+                                            ),
+                                        ]
+                                        retry_gB_slice = thr_mma.partition_B(
+                                            retry_gB_slice[
+                                                (None, None, k_tile_for_stage)
                                             ]
-                                            retry_gX_slice = thr_mma.partition_B(
-                                                retry_gX_slice[
-                                                    (None, None, k_tile_for_stage)
-                                                ]
-                                            )
-                                            retry_smem_slice = sB[
-                                                (None, None, None, stage_idx)
-                                            ]
-                                            retry_multicast_mode = 1
-                                            retry_internal_type = (
-                                                cutlass.TFloat32
-                                                if self.b_dtype is cutlass.Float32
-                                                else None
-                                            )
-                                        else:
-                                            retry_gX_slice = gA_lir[
-                                                (None, None),
-                                                (
-                                                    mma_tile_coord_mnl[0],
-                                                    None,
-                                                    mma_tile_coord_mnl[2],
-                                                ),
-                                            ]
-                                            retry_gX_slice = thr_mma.partition_A(
-                                                retry_gX_slice[
-                                                    (None, None, k_tile_for_stage)
-                                                ]
-                                            )
-                                            retry_smem_slice = sA[
-                                                (None, None, None, stage_idx)
-                                            ]
-                                            retry_multicast_mode = 2
-                                            retry_internal_type = (
-                                                cutlass.TFloat32
-                                                if self.a_dtype is cutlass.Float32
-                                                else None
-                                            )
+                                        )
+                                        retry_sB_slice = sB[
+                                            (None, None, None, stage_idx)
+                                        ]
 
                                         # Signal peer CTA to re-issue its half of the collaborative cute.copy
                                         if cutlass.const_expr(need_peer_retry):
@@ -945,21 +979,23 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
                                             self.is_a_mcast or self.is_b_mcast
                                         ):
                                             cute_ext.tma_load(
-                                                retry_gX_slice,
-                                                retry_smem_slice,
+                                                retry_gB_slice,
+                                                retry_sB_slice,
                                                 retry_tma_bar_ptr.value,
                                                 vmnk_layout=cluster_layout_vmnk,
                                                 tma_operation_type=tma_operation_type,
-                                                multicast_mode=retry_multicast_mode,
+                                                multicast_mode=1,
                                                 report_valid=True,
                                             )
                                         else:
                                             cute_ext.tma_load(
-                                                retry_gX_slice,
-                                                retry_smem_slice,
+                                                retry_gB_slice,
+                                                retry_sB_slice,
                                                 retry_tma_bar_ptr.value,
                                                 tma_operation_type=tma_operation_type,
-                                                internal_type=retry_internal_type,
+                                                internal_type=cutlass.TFloat32
+                                                if self.b_dtype is cutlass.Float32
+                                                else None,
                                                 report_valid=True,
                                             )
                                         cute_ext.producer_commit(
@@ -1018,10 +1054,8 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
                         coord = coord_mailbox.recv()
                         retry_stage_idx = coord.stage
                         retry_k_tile = coord.k_tile
-                        retry_coord_m = coord.m
                         retry_coord_n = coord.n
                         retry_coord_l = coord.l
-                        retry_mma_m = retry_coord_m // num_mma_ctas
                         retry_mma_n = retry_coord_n // num_mma_ctas
 
                         coord_pipeline.consumer_release_and_advance()
@@ -1040,66 +1074,37 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
                                 peer_stage_token
                             ).result
 
-                            if cutlass.const_expr(self.check_b_valid):
-                                retry_gX_slice = gB_lir[
-                                    (None, None), (retry_mma_n, None, retry_coord_l)
-                                ]
-                                retry_gX_slice = thr_mma.partition_B(
-                                    retry_gX_slice[(None, None, retry_k_tile)]
+                            retry_gB_slice = gB_lir[
+                                (None, None), (retry_mma_n, None, retry_coord_l)
+                            ]
+                            retry_gB_slice = thr_mma.partition_B(
+                                retry_gB_slice[(None, None, retry_k_tile)]
+                            )
+                            if cutlass.const_expr(self.is_a_mcast or self.is_b_mcast):
+                                cute_ext.tma_load(
+                                    retry_gB_slice,
+                                    sB[(None, None, None, retry_stage_idx)],
+                                    peer_tma_bar_ptr.value,
+                                    vmnk_layout=cluster_layout_vmnk,
+                                    tma_operation_type=tma_operation_type,
+                                    multicast_mode=1,
+                                    report_valid=True,
                                 )
-                                if cutlass.const_expr(
-                                    self.is_a_mcast or self.is_b_mcast
-                                ):
-                                    cute_ext.tma_load(
-                                        retry_gX_slice,
-                                        sB[(None, None, None, retry_stage_idx)],
-                                        peer_tma_bar_ptr.value,
-                                        vmnk_layout=cluster_layout_vmnk,
-                                        tma_operation_type=tma_operation_type,
-                                        multicast_mode=1,
-                                        report_valid=True,
-                                    )
-                                else:
-                                    cute_ext.tma_load(
-                                        retry_gX_slice,
-                                        sB[(None, None, None, retry_stage_idx)],
-                                        peer_tma_bar_ptr.value,
-                                        tma_operation_type=tma_operation_type,
-                                        internal_type=cutlass.TFloat32
-                                        if self.b_dtype is cutlass.Float32
-                                        else None,
-                                        report_valid=True,
-                                    )
                             else:
-                                retry_gX_slice = gA_lir[
-                                    (None, None), (retry_mma_m, None, retry_coord_l)
-                                ]
-                                retry_gX_slice = thr_mma.partition_A(
-                                    retry_gX_slice[(None, None, retry_k_tile)]
+                                cute_ext.tma_load(
+                                    retry_gB_slice,
+                                    sB[(None, None, None, retry_stage_idx)],
+                                    peer_tma_bar_ptr.value,
+                                    tma_operation_type=tma_operation_type,
+                                    internal_type=cutlass.TFloat32
+                                    if self.b_dtype is cutlass.Float32
+                                    else None,
+                                    report_valid=True,
                                 )
-                                if cutlass.const_expr(
-                                    self.is_a_mcast or self.is_b_mcast
-                                ):
-                                    cute_ext.tma_load(
-                                        retry_gX_slice,
-                                        sA[(None, None, None, retry_stage_idx)],
-                                        peer_tma_bar_ptr.value,
-                                        vmnk_layout=cluster_layout_vmnk,
-                                        tma_operation_type=tma_operation_type,
-                                        multicast_mode=2,
-                                        report_valid=True,
-                                    )
-                                else:
-                                    cute_ext.tma_load(
-                                        retry_gX_slice,
-                                        sA[(None, None, None, retry_stage_idx)],
-                                        peer_tma_bar_ptr.value,
-                                        tma_operation_type=tma_operation_type,
-                                        internal_type=cutlass.TFloat32
-                                        if self.a_dtype is cutlass.Float32
-                                        else None,
-                                        report_valid=True,
-                                    )
+
+                    # Reconverge the peer retry warp so ptxas can omit reconvergence
+                    # handling in the subsequent MMA warp region.
+                    cute.arch.sync_warp()
 
         #
         # Specialized MMA warp
@@ -1240,54 +1245,37 @@ class PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
 
-                if cutlass.const_expr(self.use_tma_store):
-                    acc_pipeline.consumer_wait(acc_consumer_state)
-                    tCtAcc = tCtAcc_lir[(None, None, acc_consumer_state.index)]
-                    c_pipeline = cute_ext.epilogue_tma_store(
-                        self.cta_tile_shape_mnk,
-                        use_2cta_instrs,
-                        tCtAcc,
-                        mC_mnl,
-                        cur_tile_coord,
-                        c_pipeline,
-                        self.epilogue_warp_id[0],
-                        epilogue_op,
-                        d_major_mode=self.c_layout,
-                        tid_x_in_group=tidx,
-                    )
-                    with cute.arch.elect_one():
-                        acc_pipeline.consumer_release(acc_consumer_state)
-                    acc_consumer_state.advance()
-                else:
-                    acc_consumer_state = utils.gemm.sm100.epilogue(
-                        self,
-                        tidx,
-                        tCtAcc_base,
-                        tCgC,
-                        epi_tile,
-                        epilogue_op,
-                        mma_tile_coord_mnl,
-                        acc_consumer_state,
-                        acc_pipeline,
-                    )
+                # To ensure that a producer's output never contains -0.0
+                # (data-driven synchronization sentinel value), we
+                # apply PZO (positive zeros only) conversion during
+                # the epilogue store to ensure that all true negative
+                # zero values are not mistaken for sentinels by a
+                # consumer. Nobody polls a non-producer's output, so it
+                # keeps the regular conversion.
+                acc_pipeline.consumer_wait(acc_consumer_state)
+                tCtAcc = tCtAcc_lir[(None, None, acc_consumer_state.index)]
+                c_pipeline = cute_ext.epilogue_tma_store(
+                    self.cta_tile_shape_mnk,
+                    use_2cta_instrs,
+                    tCtAcc,
+                    mC_mnl,
+                    cur_tile_coord,
+                    c_pipeline,
+                    self.epilogue_warp_id[0],
+                    epilogue_op,
+                    d_major_mode=self.c_layout,
+                    tid_x_in_group=tidx,
+                    pzo_convert=is_data_driven_producer,
+                )
+                with cute.arch.elect_one():
+                    acc_pipeline.consumer_release(acc_consumer_state)
+                acc_consumer_state.advance()
 
-            if cutlass.const_expr(self.use_tma_store):
-                # Stage reuse across CTA tiles is protected by acquire_sync(),
-                # so the pipeline is drained once here instead of per CTA
-                # tile. Drain before griddepcontrol_launch_dependents below so
-                # dependent-grid visibility is unchanged.
-                c_pipeline.tail()
-
-            if cutlass.const_expr(not self.use_tma_store):
-                # Synchronize before TMEM dealloc (done by the caller)
-                tmem_dealloc_barrier.arrive_and_wait()
-
+            c_pipeline.tail()
             #
             # Dealloc the tensor memory buffer
             #
             tmem.relinquish_alloc_permit()
-            if cutlass.const_expr(use_pdl and kernel_role is KernelRole.PRODUCER):
-                cute.arch.griddepcontrol_launch_dependents()
             tmem.free(tmem_ptr)
 
 
@@ -1308,20 +1296,19 @@ def compile_bmm(
     use_tma_store: bool = True,
     swizzle_size: int = 1,
     raster_along: Literal["m", "n"] = "m",
-    kernel_role: cutlass.Constexpr = None,
-    use_pdl: cutlass.Constexpr = None,
+    sync_mode: cutlass.Constexpr = None,
+    roles: cutlass.Constexpr = None,
     epilogue_op: cutlass.Constexpr = lambda x: x,
-    check_b_valid: bool = False,
     arch: str = "sm_107",
 ):
     from cutlass.cute.runtime import make_fake_stream
 
-    if kernel_role is None:
-        raise ValueError("kernel_role must be explicitly specified")
-    if use_pdl is None:
-        raise ValueError("use_pdl must be explicitly specified")
+    if sync_mode is None:
+        raise ValueError("sync_mode must be explicitly specified")
+    if roles is None:
+        raise ValueError("roles must be explicitly specified")
 
-    gemm = PersistentDenseGemmKernel(
+    gemm = SM107DDSGemmKernel(
         acc_dtype,
         use_2cta_instrs,
         mma_tiler,
@@ -1329,8 +1316,8 @@ def compile_bmm(
         use_tma_store,
         swizzle_size,
         raster_along,
-        kernel_role,
-        check_b_valid,
+        sync_mode,
+        roles,
         arch,
     )
 
@@ -1356,8 +1343,8 @@ def compile_bmm(
         c,
         max_active_clusters,
         stream,
-        kernel_role,
-        use_pdl,
+        sync_mode,
+        roles,
         epilogue_op,
         # Avoid a local libNVVM crash on sm_107a with V1 mbarriers and
         # generated LLVM debug metadata.
@@ -1367,116 +1354,193 @@ def compile_bmm(
     return func
 
 
-def run_standalone_lir_consumer(
-    mnk: Tuple[int, int, int] = (512, 256, 128),
-    n2: int = 128,
-    mma_tiler_mn: Tuple[int, int] = (128, 128),
-    cluster_shape_mn: Tuple[int, int] = (2, 2),
-    use_2cta_instrs: bool = True,
-    transpose: bool = True,
+def run_lir_data_driven_producer_consumer(
+    ms: Tuple[int, ...],
+    n: int,
+    k: int,
+    mma_tiler: Tuple[int, int],
+    cluster_shape_mn: Tuple[int, int],
+    use_2cta_instrs: bool,
     tolerance: float = 1e-1,
-    arch: str = "sm_107",
+    sync_mode: SyncMode = SyncMode.DATA_DRIVEN,
+    warmup_iterations: int = 10,
+    iterations: int = 100,
+    chunk_size: int = 1,
 ) -> float:
     import torch
     import cutlass.torch as cutlass_torch
     from cutlass.cute.runtime import from_dlpack
 
-    if len(mnk) != 3:
-        raise ValueError("mnk must contain exactly 3 values")
-    if len(mma_tiler_mn) != 2:
-        raise ValueError("mma_tiler_mn must contain exactly 2 values")
+    if iterations < 1:
+        raise ValueError(f"iterations must be at least 1, got {iterations}")
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be at least 1, got {chunk_size}")
+
+    chunk_size = min(chunk_size, iterations)
+    num_chunks = (iterations + chunk_size - 1) // chunk_size
+    total_iterations = num_chunks * chunk_size
+    warmup_iterations = min(warmup_iterations, iterations)
+    warmup_replays = (warmup_iterations + chunk_size - 1) // chunk_size
 
     cuda.cuInit(0)
 
-    m, n, k = mnk
-    if transpose:
-        m, n = n, m
+    def make_random_tensor(size, dtype, scale=1.0):
+        return torch.randint(-1, 2, size, dtype=dtype, device="cuda") * scale
+
+    def make_sentinel_tensor(size, dtype):
+        return torch.full(size, -0.0, dtype=dtype, device="cuda")
+
     l = 1
     torch.manual_seed(1111)
-    torch_dtype = cutlass_torch.dtype(cutlass.Float16)
-    c_major = "m" if transpose else "n"
+    dtype = cutlass_torch.dtype(cutlass.Float16)
 
-    # Match the CuteDSL report_valid producer-consumer test's standalone consumer
-    # setup: z1 is already valid input, and the consumer computes z2.
-    if transpose:
-        z1 = (
-            torch.empty(l, n, m, dtype=torch.int32, device="cuda")
-            .random_(-1, 2)
-            .to(torch_dtype)
-        ).permute(0, 2, 1)
-        w2 = (
-            torch.empty(l, n2, m, dtype=torch.int32, device="cuda")
-            .random_(-1, 2)
-            .to(torch_dtype)
-        )
-        z2 = torch.zeros(l, n, n2, dtype=torch_dtype, device="cuda").permute(0, 2, 1)
-        consumer_a = w2
-        consumer_b = z1
-        consumer_c = z2
-        consumer_mnkl = (n2, n, m, l)
-    else:
-        z1 = (
-            torch.empty(l, m, n, dtype=torch.int32, device="cuda")
-            .random_(-1, 2)
-            .to(torch_dtype)
-        )
-        w2 = (
-            torch.empty(l, n2, n, dtype=torch.int32, device="cuda")
-            .random_(-1, 2)
-            .to(torch_dtype)
-        ).permute(0, 2, 1)
-        z2 = torch.zeros(l, m, n2, dtype=torch_dtype, device="cuda")
-        consumer_a = z1
-        consumer_b = w2
-        consumer_c = z2
-        consumer_mnkl = (m, n2, n, l)
+    def make_workspace():
+        # Keep the torch handles: they share memory with the CuTe tensors and are
+        # what the reference check below reads back.
+        A_torch = []
+        B_torch = [make_random_tensor((l, n, k), dtype).transpose(1, 2)]
+        k_i = k
+        for i, m in enumerate(ms):
+            # Each GEMM grows the values by about sqrt(k_i); left unchecked a chain
+            # overflows fp16 within a few layers. Scale A[i] by the power of two
+            # nearest 1/sqrt(k_i) to hold the magnitude roughly constant.
+            a_scale = 2.0 ** -round(math.log2(k_i) / 2)
+            A_torch.append(make_random_tensor((l, m, k_i), dtype, a_scale))
+            k_i = m
+            B_torch.append(make_sentinel_tensor((l, n, k_i), dtype).transpose(1, 2))
 
-    consumer_a_memref = from_dlpack(consumer_a).mark_layout_dynamic(leading_dim=2)
-    consumer_b_memref = from_dlpack(consumer_b).mark_layout_dynamic(leading_dim=1)
-    consumer_c_memref = from_dlpack(consumer_c).mark_layout_dynamic(
-        leading_dim=1 if transpose else 2
-    )
+        # Construct inputs such that the accumulator contains -2^-28,
+        # which is representable in fp32 but not fp16. During normal fp32
+        # -> fp16 conversion this turns into -0.0, the DDS sentinel value
+        # for fp16. We expect however that this value is then further
+        # converted to +0.0 in the epilogue, thus avoiding the consumer
+        # hang. Disabling PZO instead should cause the consumer to hang.
+        A_torch[0][0, :, 0] = 0.0
+        A_torch[0][0, 0, :] = 0.0
+        B_torch[0][0, 0, :] = 0.0
+        A_torch[0][0, 0, 0] = 2.0**-14
+        B_torch[0][0, 0, 0] = -(2.0**-14)
+        # Match the regular GEMM drivers' dynamic layouts. A is (L, M, K)
+        # with contiguous K; B and the intermediate outputs are (L, K, N)
+        # with contiguous K after the transpose above.
+        A = [
+            from_dlpack(t, assumed_align=16).mark_layout_dynamic(leading_dim=2)
+            for t in A_torch
+        ]
+        B = [
+            from_dlpack(t, assumed_align=16).mark_layout_dynamic(leading_dim=1)
+            for t in B_torch
+        ]
+        return A_torch, B_torch, A, B
+
+    workspaces = [make_workspace() for _ in range(chunk_size)]
+    A_torch, B_torch, A, B = workspaces[0]
 
     max_active_clusters = utils.HardwareInfo().get_max_active_clusters(
         cluster_shape_mn[0] * cluster_shape_mn[1]
     )
-    print("[DSL INFO] Compiling standalone LIR report_valid consumer...")
-    compiled = compile_bmm(
-        consumer_mnkl,
-        consumer_a_memref,
-        consumer_b_memref,
-        consumer_c_memref,
-        cutlass.Float32,
-        a_major="k",
-        b_major="k",
-        c_major=c_major,
-        mma_tiler=tuple(mma_tiler_mn),
-        cluster_shape_mn=tuple(cluster_shape_mn),
-        max_active_clusters=max_active_clusters,
-        use_2cta_instrs=use_2cta_instrs,
-        use_tma_store=True,
-        kernel_role=KernelRole.DATA_DRIVEN_CONSUMER,
-        use_pdl=False,
-        check_b_valid=transpose,
-        arch=arch,
+    GEMM = []
+    k_i = k
+    for i, m in enumerate(ms):
+        roles = Role.PRODUCER | Role.CONSUMER
+        is_first = i == 0
+        is_last = i == len(ms) - 1
+        if is_first:
+            roles &= ~Role.CONSUMER
+        if is_last:
+            roles &= ~Role.PRODUCER
+        GEMM.append(
+            compile_bmm(
+                mnkl=(m, n, k_i, l),
+                a=A[i],
+                b=B[i],
+                c=B[i + 1],
+                acc_dtype=cutlass.Float32,
+                a_major="k",
+                b_major="k",
+                c_major="m",
+                mma_tiler=mma_tiler,
+                cluster_shape_mn=cluster_shape_mn,
+                max_active_clusters=max_active_clusters,
+                use_2cta_instrs=use_2cta_instrs,
+                # This helps satisfy the 16B chunk write atomicity
+                # (hardware only checks the first element out of 16B).
+                use_tma_store=True,
+                sync_mode=sync_mode,
+                roles=roles,
+            )
+        )
+        k_i = m
+
+    torch_nondefault_stream = torch.cuda.Stream()
+    capture_stream = cuda.CUstream(torch_nondefault_stream.cuda_stream)
+
+    def run_chain(A, B):
+        for i in range(len(ms)):
+            GEMM[i](A[i], B[i], B[i + 1], capture_stream)
+
+    def reset_buffers():
+        for _, workspace_b_torch, _, _ in workspaces:
+            for b in workspace_b_torch[1:]:
+                b.fill_(-0.0)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(
+        graph, stream=torch_nondefault_stream, capture_error_mode="thread_local"
+    ):
+        for _, _, workspace_a, workspace_b in workspaces:
+            run_chain(workspace_a, workspace_b)
+
+    start_events = [torch.cuda.Event(enable_timing=True) for _ in range(num_chunks)]
+    end_events = [torch.cuda.Event(enable_timing=True) for _ in range(num_chunks)]
+    # Prepare buffers identically in both modes, outside the timed interval.
+    # Resets, events, and graph replays are ordered on the same stream.
+    with torch.cuda.stream(torch_nondefault_stream):
+        for _ in range(warmup_replays):
+            reset_buffers()
+            graph.replay()
+        for start, end in zip(start_events, end_events):
+            reset_buffers()
+            start.record()
+            graph.replay()
+            end.record()
+    end_events[-1].synchronize()
+
+    total_ms = sum(s.elapsed_time(e) for s, e in zip(start_events, end_events))
+    mean_us = total_ms * 1e3 / total_iterations
+    flops = sum(2 * m * n * k_i for m, k_i in zip(ms, (k, *ms[:-1])))
+    print(
+        f"[DSL INFO] {sync_mode.name.lower()} chain of {len(ms)} GEMMs: "
+        f"mean {mean_us:.1f} us per chain over {total_iterations} chains "
+        f"({num_chunks} replays of {chunk_size}), "
+        f"{flops / mean_us / 1e6:.1f} TFLOP/s"
     )
 
-    print("[DSL INFO] Launching standalone LIR report_valid consumer...")
-    compiled(
-        consumer_a_memref,
-        consumer_b_memref,
-        consumer_c_memref,
-        torch.cuda.current_stream().cuda_stream,
-    )
-    torch.cuda.synchronize()
-
-    if transpose:
-        ref = (w2[0].float() @ z1[0].float()).to(torch_dtype)
-    else:
-        ref = torch.einsum("mn,np->mp", z1[0].float(), w2[0].float()).to(torch_dtype)
-    max_diff = (z2[0] - ref).abs().max().item()
-    print(f"[DSL INFO] max_diff: {max_diff}")
-    torch.testing.assert_close(z2[0].cpu(), ref.cpu(), atol=tolerance, rtol=1e-5)
+    max_diff = 0.0
+    for i in range(len(ms)):
+        out = B_torch[i + 1]
+        ref = torch.bmm(A_torch[i].float(), B_torch[i].float()).to(dtype)
+        # assert_close treats two infinities as equal and the max diff of
+        # inf - inf is NaN, so overflow must be rejected explicitly.
+        if not torch.isfinite(out).all():
+            raise AssertionError(f"GEMM {i}: output holds non-finite values")
+        if not torch.isfinite(ref).all():
+            raise AssertionError(
+                f"GEMM {i}: reference overflows fp16; the inputs need more scaling"
+            )
+        diff = (out.float() - ref.float()).abs().max().item()
+        max_diff = max(max_diff, diff)
+        print(f"[DSL INFO] GEMM {i}: max_diff: {diff}")
+        torch.testing.assert_close(out.cpu(), ref.cpu(), atol=tolerance, rtol=1e-5)
+        # Only producers canonicalize -0.0, so the last GEMM's output may
+        # legitimately hold it.
+        if sync_mode is SyncMode.DATA_DRIVEN and i < len(ms) - 1:
+            num_sentinels = (torch.signbit(out) & (out == 0)).sum().item()
+            if num_sentinels != 0:
+                raise AssertionError(
+                    f"GEMM {i}: {num_sentinels} output elements still hold the "
+                    "-0.0 sentinel"
+                )
     return max_diff
 
 
@@ -1484,32 +1548,63 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Standalone LIR report_valid consumer smoke test"
+        description="LIR GEMM chain: each GEMM's output is the next GEMM's B "
+        "operand. Consecutive GEMMs use data-driven synchronization (DDS) or "
+        "griddepcontrol alone (PDL only)."
     )
     parser.add_argument(
-        "--mnk", type=cli.comma_separated_ints_of(3), default=(512, 256, 128)
+        "--sync_mode",
+        choices=[mode.name.lower() for mode in SyncMode],
+        default=SyncMode.DATA_DRIVEN.name.lower(),
+        help="data_driven (DDS): consumers use TMA report_valid on the produced operand "
+        "and retry if necessary; "
+        "pdl_only: consumers griddepcontrol.wait for the producer grid",
     )
-    parser.add_argument("--n2", type=int, default=128)
+    parser.add_argument(
+        "--m_list",
+        type=cli.comma_separated_ints,
+        default=(1024, 2048, 512),
+        help="M of each GEMM in the chain; GEMM i+1 uses M_i as its K",
+    )
+    parser.add_argument(
+        "--nk",
+        type=cli.comma_separated_ints_of(2),
+        default=(512, 1024),
+        help="shared N and the first GEMM's K",
+    )
     cli.add_mma_tiler_arg(parser, strict_length=True)
-    cli.add_cluster_shape_arg(parser, default=(2, 2), strict_length=True)
-    parser.add_argument("--use_2cta_instrs", action="store_true", default=True)
-    parser.add_argument(
-        "--no_2cta_instrs", dest="use_2cta_instrs", action="store_false"
-    )
-    parser.add_argument("--transpose", action="store_true", default=True)
-    parser.add_argument("--no_transpose", dest="transpose", action="store_false")
+    cli.add_cluster_shape_arg(parser, default=(1, 1), strict_length=True)
+    parser.add_argument("--use_2cta_instrs", action="store_true", default=False)
     parser.add_argument("--tolerance", type=float, default=1e-1)
-    parser.add_argument("--arch", type=str, default="sm_107")
+    parser.add_argument(
+        "--warmup_iterations",
+        type=int,
+        default=10,
+        help="Warmup chains, rounded up to full chunks",
+    )
+    parser.add_argument(
+        "--iterations",
+        type=int,
+        default=100,
+        help="Timed chains, rounded up to full chunks",
+    )
+    parser.add_argument(
+        "--chunk_size", type=int, default=1, help="Independent chains per graph replay"
+    )
     args = parser.parse_args()
 
-    run_standalone_lir_consumer(
-        mnk=tuple(args.mnk),
-        n2=args.n2,
-        mma_tiler_mn=tuple(args.mma_tiler_mn),
+    n, k = args.nk
+    run_lir_data_driven_producer_consumer(
+        ms=tuple(args.m_list),
+        n=n,
+        k=k,
+        mma_tiler=tuple(args.mma_tiler_mn),
         cluster_shape_mn=tuple(args.cluster_shape_mn),
         use_2cta_instrs=args.use_2cta_instrs,
-        transpose=args.transpose,
         tolerance=args.tolerance,
-        arch=args.arch,
+        sync_mode=SyncMode[args.sync_mode.upper()],
+        warmup_iterations=args.warmup_iterations,
+        iterations=args.iterations,
+        chunk_size=args.chunk_size,
     )
     print("PASS")

@@ -47,6 +47,7 @@ from cutlass.operators.arguments import (
     DenseTensor,
     GemmArguments,
 )
+from cutlass.operators.arguments.performance import GemmPerformanceControls
 from cutlass.operators.arguments.tile_scheduler_settings import RasterOrder
 from cutlass.operators.metadata import (
     DataDrivenSyncConsumerMetadata,
@@ -64,6 +65,7 @@ from cutlass.operators.metadata.design.tile_scheduler import (
     TileSwizzleRasterizationMetadata,
 )
 from cutlass.operators.mma import RubinTcgen05Mma
+from cutlass.operators.status import Status
 from cutlass.operators.typing import AnyValue
 from cutlass.operators.utils.common import tuple_to_string
 from cutlass.operators.utils.device import to_cuda_stream
@@ -79,6 +81,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from cutlass.operators.arguments import EpilogueArguments
+    from cutlass.operators.arguments.pdl import PDLProgrammaticEvent
     from cutlass.operators.artifact import CompiledArtifact
     from cutlass.operators.device_properties import DeviceProperties
 
@@ -167,6 +170,16 @@ class Sm107DenseGemmDataDrivenSyncOperator(CuteDslOperator):
             positive_zero_only=is_data_driven_producer,
         )
 
+    def _supports(
+        self, args: GemmArguments, target_sm: TargetSm | None = None
+    ) -> Status:
+        if _event_precedes_sentinel_prefill(self.metadata.design, args):
+            return Status.fail(
+                "A programmatic event triggered at block start would release the "
+                "consumer before this producer writes the sentinel prefill"
+            )
+        return Status.success()
+
     def _compile(
         self, args: GemmArguments, target_sm: TargetSm | None = None
     ) -> CompiledArtifact:
@@ -182,6 +195,7 @@ class Sm107DenseGemmDataDrivenSyncOperator(CuteDslOperator):
             self.pdl_early_start,
             self.check_b_valid,
             self.eager_launch_next,
+            *_programmatic_event_compile_args(args),
             target_sm=target_sm,
         )
 
@@ -194,6 +208,7 @@ class Sm107DenseGemmDataDrivenSyncOperator(CuteDslOperator):
         *,
         device_properties: DeviceProperties,
     ) -> None:
+        programmatic_event = _programmatic_event(args)
         self.cute_run(
             compiled_artifact.compiled_obj,
             args.A.tensor,
@@ -201,6 +216,11 @@ class Sm107DenseGemmDataDrivenSyncOperator(CuteDslOperator):
             args.out.tensor,
             device_properties.max_active_clusters(self.impl.cluster_shape_mn),
             to_cuda_stream(stream),
+            *(
+                ()
+                if programmatic_event is None
+                else (programmatic_event.programmatic_event,)
+            ),
         )
 
     @classmethod
@@ -221,6 +241,8 @@ class Sm107DenseGemmDataDrivenSyncOperator(CuteDslOperator):
             for design, design_name in _valid_designs(
                 operand_keys["a_dtype"], operand_keys["b_dtype"]
             ):
+                if args is not None and _event_precedes_sentinel_prefill(design, args):
+                    continue
                 metadata = OperatorMetadata(
                     operands=operands,
                     design=design,
@@ -238,6 +260,50 @@ class Sm107DenseGemmDataDrivenSyncOperator(CuteDslOperator):
 ################################################################################
 # Helpers to enumerate the configuration space
 ################################################################################
+
+
+def _programmatic_event(args: GemmArguments) -> PDLProgrammaticEvent | None:
+    """Return the PDL programmatic event ``args`` requests the launch to record, if any."""
+    performance = args.performance
+    if not isinstance(performance, GemmPerformanceControls) or performance.pdl is None:
+        return None
+    early_launch_dependent = performance.pdl.early_launch_dependent
+    if early_launch_dependent is None:
+        return None
+    return early_launch_dependent.pdl_programmatic_event
+
+
+def _event_precedes_sentinel_prefill(
+    design: Sm107DesignMetadata, args: GemmArguments
+) -> bool:
+    """Return whether ``args`` requests a block-start event from a sentinel-prefilling producer.
+
+    Such an event fires before the producer writes the sentinel prefill.
+    """
+    producer = design.data_driven_sync.producer
+    programmatic_event = _programmatic_event(args)
+    return (
+        producer is not None
+        and producer.output_sentinel_prefill
+        and programmatic_event is not None
+        and programmatic_event.programmatic_event_trigger_at_block_start
+    )
+
+
+def _programmatic_event_compile_args(args: GemmArguments) -> list:
+    """Return the ``bmm`` compile arguments that record ``args``' programmatic event.
+
+    Empty when ``args`` requests no programmatic event; otherwise the event, its record
+    flags and its block-start trigger.
+    """
+    programmatic_event = _programmatic_event(args)
+    if programmatic_event is None:
+        return []
+    return [
+        programmatic_event.programmatic_event,
+        programmatic_event.programmatic_event_flags,
+        programmatic_event.programmatic_event_trigger_at_block_start,
+    ]
 
 
 def _valid_operand_combos(args: GemmArguments | None) -> list[dict]:

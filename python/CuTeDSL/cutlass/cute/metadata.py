@@ -58,7 +58,7 @@ from cutlass.base_dsl.runtime.jit_arg_adapters import is_arg_annotation_constexp
 from cutlass.base_dsl.typing import Constexpr, implements_jit_argument
 from cutlass.compiler import DType, DTypeCode
 from cutlass.cutlass_dsl import is_cute_algebra_type
-from cutlass.experimental.cuda.graph.runtime import _FakeGraph, _FakeGraphNode
+from cutlass.runtime import _FakeGraph, _FakeGraphNode
 from .runtime import _FakeStream
 from .typing import (
     Numeric,

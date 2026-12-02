@@ -25,8 +25,21 @@ if TYPE_CHECKING:
     from cutlass.cute.runtime import _FakeTensor
     from cutlass.cute.typing import Numeric, SymInt
 
+__all__ = [
+    "FakeStream",
+    "FakeGraph",
+    "FakeGraphNode",
+    "make_fake_stream",
+    "make_fake_graph",
+    "make_fake_graph_node",
+    "find_runtime_libraries",
+    "load_module",
+    "make_fake_array",
+    "make_fake_compact_array",
+]
 
-class _FakeStream:
+
+class FakeStream:
     """A fake stream that can be used as a placeholder for a stream in compilation.
 
     When use_tvm_ffi_env_stream is True and the function is compiled with TVM-FFI,
@@ -57,7 +70,84 @@ class _FakeStream:
         return [_cuda_dialect.StreamType.get()]
 
 
-def make_fake_stream(*, use_tvm_ffi_env_stream: bool = False) -> _FakeStream:
+_FakeStream = FakeStream
+
+
+class FakeGraph:
+    """A fake CUDA graph that can be used as a placeholder in compilation.
+
+    The graph handle type itself (``cutlass.experimental.cuda.graph.Graph``)
+    is experimental. This placeholder lives in the stable package so that the
+    metadata and ABI code paths that only need to recognize a graph argument
+    do not import ``cutlass.experimental``; the experimental type is loaded
+    only when a kernel body actually receives a graph.
+    """
+
+    def __init__(self) -> None:
+        pass
+
+    def __str__(self) -> str:
+        return "FakeGraph"
+
+    def __repr__(self) -> str:
+        return self.__str__()
+
+    def __new_from_mlir_values__(self, values: list[object]) -> object:
+        assert len(values) == 1
+        from cutlass.experimental.cuda.graph.types import Graph
+
+        return Graph(values[0])
+
+    def __c_pointers__(self) -> list[int]:
+        return [0]
+
+    def __get_mlir_types__(self) -> list[ir.Type]:
+        return [_cuda_dialect.GraphType.get()]
+
+
+class FakeGraphNode:
+    """A fake CUDA graph node that can be used as a placeholder in compilation.
+
+    See :class:`FakeGraph` for why this lives in ``cutlass.runtime``.
+    """
+
+    def __init__(self) -> None:
+        pass
+
+    def __str__(self) -> str:
+        return "FakeGraphNode"
+
+    def __repr__(self) -> str:
+        return self.__str__()
+
+    def __new_from_mlir_values__(self, values: list[object]) -> object:
+        assert len(values) == 1
+        from cutlass.experimental.cuda.graph.types import GraphNode
+
+        return GraphNode(values[0])
+
+    def __c_pointers__(self) -> list[int]:
+        return [0]
+
+    def __get_mlir_types__(self) -> list[ir.Type]:
+        return [_cuda_dialect.GraphNodeType.get()]
+
+
+_FakeGraph = FakeGraph
+_FakeGraphNode = FakeGraphNode
+
+
+def make_fake_graph() -> FakeGraph:
+    """Create a fake CUDA graph that can be used as a placeholder in compilation."""
+    return FakeGraph()
+
+
+def make_fake_graph_node() -> FakeGraphNode:
+    """Create a fake CUDA graph node that can be used as a placeholder in compilation."""
+    return FakeGraphNode()
+
+
+def make_fake_stream(*, use_tvm_ffi_env_stream: bool = False) -> FakeStream:
     """Create a fake stream that can be used as a placeholder for a stream in compilation.
 
     When use_tvm_ffi_env_stream is True and the function is compiled with TVM-FFI,
@@ -69,7 +159,7 @@ def make_fake_stream(*, use_tvm_ffi_env_stream: bool = False) -> _FakeStream:
     :param use_tvm_ffi_env_stream: Whether to skip this parameter use environment stream instead.
     :type use_tvm_ffi_env_stream: bool
     """
-    return _FakeStream(use_tvm_ffi_env_stream=use_tvm_ffi_env_stream)
+    return FakeStream(use_tvm_ffi_env_stream=use_tvm_ffi_env_stream)
 
 
 def find_runtime_libraries(*, enable_tvm_ffi: bool = True) -> list[str]:

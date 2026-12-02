@@ -130,6 +130,15 @@ class BLASDesignMetadata(DesignMetadata):
                 "requested PDL controls"
             )
 
+        if (
+            not hasattr(self, "data_driven_sync")
+            and performance.data_driven_sync.is_enabled()
+        ):
+            return Status.fail(
+                "this design offers no data-driven synchronization, so it cannot "
+                "honor the requested data-driven sync controls"
+            )
+
         controls = performance.tile_scheduler_controls
         if isinstance(controls, TileSchedulerControls):
             return Status.fail(
