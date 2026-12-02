@@ -36,10 +36,17 @@ from typing_extensions import override
 import torch
 
 import cutlass
-import cutlass.cute.testing as testing
-import cutlass.torch as cutlass_torch
 
-from common_dense_gemm_efc import DenseGemmEFC
+# Make the `helpers.*` package resolvable for direct `python <file>.py`
+# invocation; under pytest the test conftest already extends sys.path.
+import os
+import sys
+
+if __name__ == "__main__":
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    sys.path.insert(0, os.path.join(current_dir, "../../.."))
+
+from helpers.efc.dense_gemm.sm100 import DenseGemmEFC
 
 """
 A high-performance persistent batched dense GEMM with custom epilogue fusion for the NVIDIA Blackwell SM100 architecture
@@ -47,7 +54,7 @@ using CUTE DSL and Epilogue Fusion Configuration (EFC).
 
 This example demonstrates a GEMM with a custom fused epilogue that performs:
   Y = A * B (accumulator stored to Y)
-  D = (A * B) * alpha + C * beta + X * x_factor
+  D = relu((A * B) * alpha + C * beta) + X * x_factor
 
 Tensor dimensions:
 - Matrix A is MxKxL, L is batch dimension, A can be row-major("K") or column-major("M")
@@ -60,10 +67,10 @@ Tensor dimensions:
 
 This GEMM kernel supports the following features:
     - Utilizes Tensor Memory Access (TMA) for efficient memory operations
-    - Utilizes Blackwell's tcgen05.mma for matrix multiply-accumulate (MMA) operations (including 2cta mma instructions)
+    - Utilizes Blackwell's tcgen05.mma for matrix multiply-accumulate (MMA) operations (including 2CTA MMA instructions)
     - Implements TMA multicast with cluster to reduce L2 memory traffic
-    - Supports persistent tile scheduling to better overlap memory load/store with mma between tiles
-    - Supports warp specialization to avoid explicit pipelining between mainloop load and mma
+    - Supports persistent tile scheduling to better overlap memory load/store with MMA across tiles
+    - Supports warp specialization to avoid explicit pipelining between mainloop load and MMA
     - Uses Epilogue Fusion Configuration (EFC) to define custom epilogue operations
 
 This GEMM works as follows:
@@ -73,7 +80,7 @@ This GEMM works as follows:
     - Load completed accumulator from tensor memory (TMEM) to registers (RMEM) using tcgen05.ld.
     - Load C and X matrices from global memory (GMEM) to shared memory (SMEM) using TMA, then to registers (RMEM).
     - Compute Y = accumulator (copy of A*B result)
-    - Compute D = accumulator * alpha + C * beta + X * x_factor
+    - Compute D = relu(accumulator * alpha + C * beta) + X * x_factor
     - Type convert D and Y matrices to output types.
     - Store D and Y matrices from registers (RMEM) to shared memory (SMEM) to global memory (GMEM) with TMA operations
 
@@ -115,7 +122,7 @@ Constraints:
 * Cluster shape M/N must be positive and power of 2, total cluster size <= 16
 * Cluster shape M must be multiple of 2 if use_2cta_instrs=True
 * The contiguous dimension of all tensors must be at least 16 bytes aligned,
-  i.e, number of elements is a multiple of 4, 8, and 16 for TFloat32,
+  i.e., number of elements is a multiple of 4, 8, and 16 for TFloat32,
   Float16/BFloat16, and Int8/Uint8/Float8, respectively.
 * OOB tiles are not allowed when TMA store is disabled
 """
@@ -127,7 +134,7 @@ class DenseGemmAlphaBeta(DenseGemmEFC):
     This class extends DenseGemmEFC to provide a fused epilogue that:
     - Reads from input tensors C and X
     - Writes to output tensors D and Y
-    - Performs: Y = A*B and D = (A*B) * alpha + C * beta + X * x_factor
+    - Performs: Y = A*B and D = relu((A*B) * alpha + C * beta) + X * x_factor
 
     The class provides CLI argument parsing and tensor creation for the
     specific epilogue configuration with C, D, X, Y tensors and alpha,
@@ -191,6 +198,9 @@ class DenseGemmAlphaBeta(DenseGemmEFC):
         std_args = super().create_arguments(
             l, m, n, k, a_major, b_major, cd_major, ab_dtype
         )
+
+        # Import lazily to avoid a strong dependency on PyTorch.
+        import cutlass.torch as cutlass_torch
 
         # Add the auxiliary accumulator tensors
         c_torch_cpu = cutlass_torch.matrix(l, m, n, cd_major == "m", c_dtype)
@@ -292,7 +302,7 @@ class DenseGemmAlphaBeta(DenseGemmEFC):
         torch.testing.assert_close(
             y_torch_gpu.cpu(), y_torch_cpu, atol=tolerance, rtol=1e-05
         )
-        # Assert that the read tensors has not been changed.
+        # Assert that the read tensors have not been changed.
         torch.testing.assert_close(
             c_torch_gpu.cpu(), c_torch_cpu, atol=tolerance, rtol=1e-05
         )
@@ -302,15 +312,15 @@ class DenseGemmAlphaBeta(DenseGemmEFC):
 
     @staticmethod
     def format_as_cli_args(
-        mnkl: typing.Tuple[int, int, int, int],
+        mnkl: tuple[int, int, int, int],
         ab_dtype: typing.Type[cutlass.Numeric],
         acc_dtype: typing.Type[cutlass.Numeric],
         epi_dtype: typing.Type[cutlass.Numeric],
         a_major: str,
         b_major: str,
         cd_major: str,
-        mma_tiler_mn: typing.Tuple[int, int],
-        cluster_shape_mn: typing.Tuple[int, int],
+        mma_tiler_mn: tuple[int, int],
+        cluster_shape_mn: tuple[int, int],
         use_2cta_instrs: bool,
         c_dtype: typing.Type[cutlass.Numeric],
         d_dtype: typing.Type[cutlass.Numeric],
@@ -320,6 +330,10 @@ class DenseGemmAlphaBeta(DenseGemmEFC):
         x_factor: float,
         y_dtype: typing.Type[cutlass.Numeric],
         tolerance: float,
+        warmup_iterations: int = 0,
+        iterations: int = 1,
+        skip_ref_check: bool = False,
+        use_cold_l2: bool = False,
     ) -> str:
         """Format test parameters as CLI arguments for custom_epilogue_dense_gemm.py
 
@@ -344,6 +358,10 @@ class DenseGemmAlphaBeta(DenseGemmEFC):
             cluster_shape_mn,
             use_2cta_instrs,
             tolerance,
+            warmup_iterations=warmup_iterations,
+            iterations=iterations,
+            skip_ref_check=skip_ref_check,
+            use_cold_l2=use_cold_l2,
         )
 
         # Add epilogue-specific parameters
@@ -361,7 +379,7 @@ class DenseGemmAlphaBeta(DenseGemmEFC):
 
 
 def run(
-    mnkl: typing.Tuple[int, int, int, int],
+    mnkl: tuple[int, int, int, int],
     ab_dtype: typing.Type[cutlass.Numeric],
     acc_dtype: typing.Type[cutlass.Numeric],
     epi_dtype: typing.Type[cutlass.Numeric],
@@ -377,19 +395,22 @@ def run(
     x_factor: float,
     y_dtype: typing.Type[cutlass.Numeric],
     # Common arguments.
-    mma_tiler_mn: typing.Tuple[int, int],
-    cluster_shape_mn: typing.Tuple[int, int],
+    mma_tiler_mn: tuple[int, int],
+    cluster_shape_mn: tuple[int, int],
     use_2cta_instrs: bool,
     tolerance: float,
     warmup_iterations: int = 0,
     iterations: int = 1,
     skip_ref_check: bool = False,
+    use_cold_l2: bool = False,
+    swizzle_size: int = 1,
+    raster_along: str = "m",
 ):
     """Execute batched GEMM with custom epilogue fusion.
 
     Performs:
         Y = A * B
-        D = (A * B) * alpha + C * beta + X * x_factor
+        D = relu((A * B) * alpha + C * beta) + X * x_factor
 
     :param mnkl: Matrix dimensions (M, N, K, L) where L is batch dimension
     :param ab_dtype: Data type for input matrices A and B
@@ -412,6 +433,7 @@ def run(
     :param warmup_iterations: Number of warmup iterations
     :param iterations: Number of iterations to run
     :param skip_ref_check: Skip reference checking
+    :param use_cold_l2: Use circular buffer tensor sets to ensure L2 cold cache
     """
     print("Running Blackwell Persistent Dense GEMM test with:")
     print(f"mnkl: {mnkl}")
@@ -425,6 +447,7 @@ def run(
     print(f"Warmup iterations: {warmup_iterations}")
     print(f"Iterations: {iterations}")
     print(f"Skip reference checking: {skip_ref_check}")
+    print(f"Use cold L2: {use_cold_l2}")
     print("Epilogue:")
     print(f"\t{c_dtype = !s}, {d_dtype = !s}")
     print(f"\t{alpha = }, {beta = }")
@@ -467,6 +490,8 @@ def run(
         mma_tiler_mn,
         cluster_shape_mn,
         epilogue,
+        swizzle_size=swizzle_size,
+        raster_along=raster_along,
     )
     (
         a_tensor,
@@ -544,23 +569,61 @@ def run(
         y_tensor,
     )
 
-    # TODO: unify with modern way to do benchmarking.
-    exec_time = testing.benchmark(
-        compiled_gemm,
-        kernel_arguments=testing.JitArguments(
-            a_tensor,
-            b_tensor,
+    # Generate fresh tensors for benchmarking to avoid overwriting the
+    # original results validated by the reference check.
+    workspace_count = 1
+    if use_cold_l2:
+        one_workspace_bytes = (
+            a_torch_cpu.numel() * a_torch_cpu.element_size()
+            + b_torch_cpu.numel() * b_torch_cpu.element_size()
+            + c_torch_gpu.numel() * c_torch_gpu.element_size()
+            + d_torch_gpu.numel() * d_torch_gpu.element_size()
+            + x_torch_gpu.numel() * x_torch_gpu.element_size()
+            + y_torch_gpu.numel() * y_torch_gpu.element_size()
+        )
+        workspace_count = cutlass.testing.get_workspace_count(
+            one_workspace_bytes, warmup_iterations, iterations
+        )
+
+    def generate_tensors():
+        tensors = gemm.create_arguments(
+            l,
+            m,
+            n,
+            k,
+            a_major,
+            b_major,
+            cd_major,
+            ab_dtype,
+            c_dtype,
+            d_dtype,
+            x_dtype,
+            y_dtype,
+        )
+        # Extract only the CuTe tensors (every 3rd element starting at index 4).
+        a, b = tensors[0], tensors[1]
+        c, d, x, y = tensors[4], tensors[7], tensors[10], tensors[13]
+        args = cutlass.testing.JitArguments(
+            a,
+            b,
             current_stream,
-            # Here are the supplemental arguments in the same order as for the
-            # epilogue configuration function.
-            c_tensor,
-            d_tensor,
+            # Here are the supplemental arguments in the same order as for
+            # the epilogue configuration function.
+            c,
+            d,
             alpha,
             beta,
-            x_tensor,
+            x,
             x_factor,
-            y_tensor,
-        ),
+            y,
+        )
+        args.add_to_scope(list(tensors))
+        return args
+
+    exec_time = cutlass.testing.benchmark(
+        compiled_gemm,
+        workspace_generator=generate_tensors,
+        workspace_count=workspace_count,
         stream=current_stream,
         warmup_iterations=warmup_iterations,
         iterations=iterations,
@@ -570,6 +633,7 @@ def run(
 
     # Compute reference result
     if not skip_ref_check:
+        print("Checking results against CPU reference...")
         gemm.compare(
             # The usual arguments.
             a_torch_cpu,
@@ -590,6 +654,7 @@ def run(
             x_factor,
             y_torch_cpu,
         )
+        print("Results match CPU reference!")
 
 
 if __name__ == "__main__":
@@ -618,6 +683,9 @@ if __name__ == "__main__":
             args.warmup_iterations,
             args.iterations,
             args.skip_ref_check,
+            args.use_cold_l2,
+            swizzle_size=args.swizzle_size,
+            raster_along=args.raster_order,
         )
         print("PASS")
     except Exception as exc:
