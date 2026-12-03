@@ -5506,11 +5506,30 @@ def local_tile(
             result = cute.local_tile(tensor, tiler=tiler, coord=coord, proj=proj)
     """
 
-    tiler_val = _pack_tile(tiler, loc=loc, ip=ip)
-    coord_val = _pack_coord(coord, loc=loc, ip=ip)
     if proj is not None:
         if not isinstance(proj, tuple):
             raise TypeError(f"Expected tuple for proj, but got {type(proj)}")
+        # A flat projection over a tuple tiler and coord is applied here, so
+        # that the op is emitted without `proj`: both forms select the same
+        # tile, but the compiler aborts on a copy from a tile whose projection
+        # dropped a mode of a rank-2 tensor (NVIDIA/cutlass#3957). `coord` may
+        # have more modes than `proj`; those are kept as they are.
+        if (
+            all(p is None or is_integer(p) for p in proj)
+            and isinstance(tiler, tuple)
+            and len(tiler) == len(proj)
+            and isinstance(coord, tuple)
+            and len(coord) >= len(proj)
+        ):
+            kept = [i for i, p in enumerate(proj) if p is not None]
+            if kept:
+                tiler = tuple(tiler[i] for i in kept)
+                coord = tuple(coord[i] for i in kept) + coord[len(proj) :]
+                proj = None
+
+    tiler_val = _pack_tile(tiler, loc=loc, ip=ip)
+    coord_val = _pack_coord(coord, loc=loc, ip=ip)
+    if proj is not None:
         proj_val = _pack_coord(proj, loc=loc, ip=ip)
         proj = proj_val.type.attribute
 
