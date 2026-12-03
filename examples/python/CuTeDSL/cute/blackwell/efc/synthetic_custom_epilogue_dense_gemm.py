@@ -33,39 +33,62 @@ import cuda.bindings.driver as cuda
 import torch
 
 import cutlass
-import cutlass.cute.testing as testing
-import cutlass.torch as cutlass_torch
 
-from common_dense_gemm_efc import DenseGemmEFC
-import common_efc
+# Make the `helpers.*` package resolvable for direct `python <file>.py`
+# invocation; under pytest the test conftest already extends sys.path.
+import os
+import sys
+
+if __name__ == "__main__":
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    sys.path.insert(0, os.path.join(current_dir, "../../.."))
+
+from helpers.efc.dense_gemm.sm100 import DenseGemmEFC
+import helpers.efc as common_efc
 
 """
-A high-performance persistent batched dense GEMM (D = alpha * A * B + beta * C) example for the NVIDIA Blackwell SM100 architecture
-using CUTE DSL.
+A synthetic epilogue stress-test for the NVIDIA Blackwell SM100 architecture using CUTE DSL
+and Epilogue Fusion Configuration (EFC).
+
+This example generates a configurable epilogue with an arbitrary number of read and written
+tensors to exercise the EFC infrastructure. It is not meant to implement a useful mathematical
+operation; it is designed to test multi-tensor epilogues, conditional operations, and iterative
+store chains.
+
+The synthetic epilogue performs:
+  read = beta + sum(read_t[i] * alpha for i in range(read_tensors))
+  if read_tensors > 0:
+      read = where(read < 1, read, read * 2)  # threshold-doubling, NOT relu
+  t = accumulator (A * B)
+  for each written_t[j]:
+      t = t * alpha + read + 5000
+      written_t[j].store(t)
+
+Tensor dimensions:
 - Matrix A is MxKxL, L is batch dimension, A can be row-major("K") or column-major("M")
 - Matrix B is NxKxL, L is batch dimension, B can be row-major("N") or column-major("K")
-- Matrix C is MxNxL, L is batch dimension, C can be row-major("N") or column-major("M")
-- Matrix D is MxNxL, L is batch dimension, D can be row-major("N") or column-major("M")
+- read_t[i] are MxNxL (read-only inputs)
+- written_t[j] are MxNxL (outputs), each receiving an iteratively chained value
 - alpha and beta are float scalars
 
 This GEMM kernel supports the following features:
     - Utilizes Tensor Memory Access (TMA) for efficient memory operations
-    - Utilizes Blackwell's tcgen05.mma for matrix multiply-accumulate (MMA) operations (including 2cta mma instructions)
+    - Utilizes Blackwell's tcgen05.mma for matrix multiply-accumulate (MMA) operations (including 2CTA MMA instructions)
     - Implements TMA multicast with cluster to reduce L2 memory traffic
-    - Support persistent tile scheduling to better overlap memory load/store with mma between tiles
-    - Support warp specialization to avoid explicit pipelining between mainloop load and mma
+    - Supports persistent tile scheduling to better overlap memory load/store with MMA across tiles
+    - Supports warp specialization to avoid explicit pipelining between mainloop load and MMA
+    - Uses Epilogue Fusion Configuration (EFC) to define custom epilogue operations
 
 This GEMM works as follows:
 1. DMA warp: Load A and B matrices from global memory (GMEM) to shared memory (SMEM) using TMA operations.
 2. MMA warp: Perform matrix multiply-accumulate (MMA) operations using tcgen05.mma instruction.
-3. EPILOGUE warp:
+3. EPILOGUE warp (defined via EFC):
     - Load completed accumulator from tensor memory (TMEM) to registers (RMEM) using tcgen05.ld.
-    - Load C matrix from global memory (GMEM) to shared memory (SMEM) using TMA operations and then copied to registers (RMEM).
-    - Compute D = alpha * accumulator + beta * C.
-    - Type convert D matrix to output type.
-    - Store D matrix from registers (RMEM) to shared memory (SMEM) to global memory (GMEM) with TMA operations,
-    - Optionally accept an elementwise lambda function epilogue_op to apply to the output tensor:
-      e.g., relu can set epilogue_op = lambda x: cute.where(x > 0, x, cute.full_like(x, 0))
+    - Load read tensors from global memory (GMEM) to shared memory (SMEM) using TMA, then to registers (RMEM).
+    - Accumulate a ``read`` value from beta and loaded tensors scaled by alpha.
+    - Apply conditional doubling via ``where(read < 1, read, read * 2)``.
+    - For each written tensor, compute ``t = t * alpha + read + 5000`` and store.
+    - Store written tensors from registers (RMEM) to shared memory (SMEM) to global memory (GMEM) with TMA operations.
 
 SM100 tcgen05.mma instructions operate as follows:
 - Read matrix A from SMEM
@@ -73,11 +96,11 @@ SM100 tcgen05.mma instructions operate as follows:
 - Write accumulator to TMEM
 The accumulator in TMEM must then be loaded to registers before writing back to GMEM.
 
-Input arguments to this example is same as dense_gemm.py.
+Example usage:
 
 .. code-block:: bash
 
-    python examples/internal/blackwell/epilogue/synthetic_custom_epilogue_dense_gemm.py \
+    python synthetic_custom_epilogue_dense_gemm.py \
       --ab_dtype Float16 --c_dtype Float16 --d_dtype Float16 --acc_dtype Float32 --epi_dtype Float32 \
       --mma_tiler_mn 256,128 --cluster_shape_mn 2,1 \
       --mnkl 8192,8192,8192,1 \
@@ -87,15 +110,14 @@ To collect performance with NCU profiler:
 
 .. code-block:: bash
 
-    ncu python examples/internal/blackwell/epilogue/synthetic_custom_epilogue_dense_gemm.py \
+    ncu python synthetic_custom_epilogue_dense_gemm.py \
       --ab_dtype Float16 --c_dtype Float16 --d_dtype Float16 --acc_dtype Float32 --epi_dtype Float32 \
       --mma_tiler_mn 256,128 --cluster_shape_mn 2,1 \
       --mnkl 8192,8192,8192,1 \
       --use_2cta_instrs --alpha 2.0 --beta 1.0 --t_dtype Float32 --read_tensors 2 --written_tensors 3 \
       --warmup_iterations 1 --iterations 10 --skip_ref_check
 
-
-Constraints are same as dense_gemm.py:
+Constraints are the same as dense_gemm.py:
 * Supported input data types: fp16, bf16, tf32, int8, uint8, fp8 (e4m3fn, e5m2),
   see detailed valid dtype combinations in below SM100PersistentDenseGemmAlphaBetaKernel class documentation
 * A/B tensor must have the same data type
@@ -105,22 +127,22 @@ Constraints are same as dense_gemm.py:
 * Cluster shape M/N must be positive and power of 2, total cluster size <= 16
 * Cluster shape M must be multiple of 2 if use_2cta_instrs=True
 * The contiguous dimension of A/B/C/D tensors must be at least 16 bytes aligned,
-  i.e, number of elements is a multiple of 4, 8, and 16 for TFloat32,
+  i.e., number of elements is a multiple of 4, 8, and 16 for TFloat32,
   Float16/BFloat16, and Int8/Uint8/Float8, respectively.
 * OOB tiles are not allowed when TMA store is disabled
 """
 
 
 def format_as_cli_args(
-    mnkl: typing.Tuple[int, int, int, int],
+    mnkl: tuple[int, int, int, int],
     ab_dtype: typing.Type[cutlass.Numeric],
     acc_dtype: typing.Type[cutlass.Numeric],
     epi_dtype: typing.Type[cutlass.Numeric],
     a_major: str,
     b_major: str,
     cd_major: str,
-    mma_tiler_mn: typing.Tuple[int, int],
-    cluster_shape_mn: typing.Tuple[int, int],
+    mma_tiler_mn: tuple[int, int],
+    cluster_shape_mn: tuple[int, int],
     use_2cta_instrs: bool,
     t_dtype: typing.Type[cutlass.Numeric],
     alpha: float,
@@ -128,6 +150,10 @@ def format_as_cli_args(
     read_tensors: int,
     written_tensors: int,
     tolerance: float,
+    warmup_iterations: int = 0,
+    iterations: int = 1,
+    skip_ref_check: bool = False,
+    use_cold_l2: bool = False,
 ) -> str:
     """Format test parameters as CLI arguments for synthetic_custom_epilogue_dense_gemm.py"""
 
@@ -145,6 +171,10 @@ def format_as_cli_args(
         cluster_shape_mn,
         use_2cta_instrs,
         tolerance,
+        warmup_iterations=warmup_iterations,
+        iterations=iterations,
+        skip_ref_check=skip_ref_check,
+        use_cold_l2=use_cold_l2,
     )
 
     # Add synthetic epilogue-specific parameters
@@ -160,7 +190,7 @@ def format_as_cli_args(
 
 
 def run(
-    mnkl: typing.Tuple[int, int, int, int],
+    mnkl: tuple[int, int, int, int],
     ab_dtype: typing.Type[cutlass.Numeric],
     acc_dtype: typing.Type[cutlass.Numeric],
     epi_dtype: typing.Type[cutlass.Numeric],
@@ -170,19 +200,26 @@ def run(
     alpha: float,
     beta: float,
     t_dtype: typing.Type[cutlass.Numeric],
-    mma_tiler_mn: typing.Tuple[int, int],
-    cluster_shape_mn: typing.Tuple[int, int],
+    mma_tiler_mn: tuple[int, int],
+    cluster_shape_mn: tuple[int, int],
     use_2cta_instrs: bool,
     tolerance: float,
     warmup_iterations: int = 0,
     iterations: int = 1,
     skip_ref_check: bool = False,
+    use_cold_l2: bool = False,
     read_tensors: int = 1,
     written_tensors: int = 1,
     verbose: bool = False,
+    swizzle_size: int = 1,
+    raster_along: str = "m",
 ):
-    """
-    Prepare A/B/C/D tensors, launch GPU kernel, and reference checking.
+    """Execute synthetic GEMM with configurable multi-tensor epilogue.
+
+    Performs a GEMM (A * B) followed by a synthetic epilogue that reads
+    ``read_tensors`` input tensors, applies a conditional doubling, and
+    iteratively stores to ``written_tensors`` output tensors. See module
+    docstring for the full formula.
     """
     print("Running Blackwell Persistent Dense GEMM test with:")
     print(f"mnkl: {mnkl}")
@@ -196,6 +233,7 @@ def run(
     print(f"Warmup iterations: {warmup_iterations}")
     print(f"Iterations: {iterations}")
     print(f"Skip reference checking: {skip_ref_check}")
+    print(f"Use cold L2: {use_cold_l2}")
     print("Epilogue:")
     print(f"\t{alpha = }, {beta = }")
     print(f"\t{t_dtype = !s}")
@@ -214,7 +252,7 @@ def run(
 
     def meta_epilogue(read_tensors, written_tensors):
         """Build a synthetic epilogue function with parameters
-        (self, alpha, beta, read_t0, read_t1,..., read_t{read__tensors-1}, written_t0, written_t1,..., written_t{written_tensors-1}"""
+        (efc_config, alpha, beta, read_t0, read_t1,..., read_t{read_tensors-1}, written_t0, written_t1,..., written_t{written_tensors-1})"""
 
         param_names = (
             ["efc_config", "alpha", "beta"]
@@ -222,9 +260,8 @@ def run(
             + [f"written_t{i}" for i in range(written_tensors)]
         )
 
-        assert written_tensors > 0, (
-            "At least one tensor must be written in the epilogue."
-        )
+        if written_tensors <= 0:
+            raise ValueError("At least one tensor must be written in the epilogue.")
 
         def computation_impl(efc_config, alpha, beta, *tensors):
             """Implementation of the epilogue computation."""
@@ -250,7 +287,6 @@ def run(
     epilogue = meta_epilogue(read_tensors, written_tensors)
 
     # Build GEMM object with EFC configuration:
-    # TODO: generalize acc_dtype and epi_dtype
     gemm = DenseGemmEFC(
         acc_dtype,
         epi_dtype,
@@ -258,13 +294,19 @@ def run(
         mma_tiler_mn,
         cluster_shape_mn,
         epilogue,
+        swizzle_size=swizzle_size,
+        raster_along=raster_along,
     )
+
     (
         a_tensor,
         b_tensor,
         a_torch_cpu,
         b_torch_cpu,
     ) = gemm.create_arguments(l, m, n, k, a_major, b_major, cd_major, ab_dtype)
+
+    # Import lazily to avoid a strong dependency on PyTorch.
+    import cutlass.torch as cutlass_torch
 
     # Create all the supplemental tensors.
     t_torch_cpu, t_torch_gpu, t_tensor = ([], [], [])
@@ -294,21 +336,64 @@ def run(
         beta,
         *t_tensor,
     )
-    torch.cuda.synchronize()
 
-    # TODO: unify with modern way to do benchmarking.
-    exec_time = testing.benchmark(
-        compiled_gemm,
-        kernel_arguments=testing.JitArguments(
-            a_tensor,
-            b_tensor,
+    # Run the kernel once with the original tensors for reference checking.
+    compiled_gemm(
+        a_tensor,
+        b_tensor,
+        current_stream,
+        # Here are the supplemental arguments in the same order as for the
+        # epilogue configuration function.
+        alpha,
+        beta,
+        *t_tensor,
+    )
+
+    # Generate fresh tensors for benchmarking to avoid overwriting the
+    # original results validated by the reference check.
+    workspace_count = 1
+    if use_cold_l2:
+        one_workspace_bytes = (
+            a_torch_cpu.numel() * a_torch_cpu.element_size()
+            + b_torch_cpu.numel() * b_torch_cpu.element_size()
+            + sum(t.numel() * t.element_size() for t in t_torch_gpu)
+        )
+        workspace_count = cutlass.testing.get_workspace_count(
+            one_workspace_bytes, warmup_iterations, iterations
+        )
+
+    def generate_tensors():
+        tensors = gemm.create_arguments(
+            l, m, n, k, a_major, b_major, cd_major, ab_dtype
+        )
+        a_new, b_new = tensors[0], tensors[1]
+        # Create fresh supplemental tensors.
+        new_t_tensor = []
+        new_all_tensors = list(tensors)
+        for i in range(read_tensors + written_tensors):
+            t_cpu = cutlass_torch.matrix(l, m, n, cd_major == "m", t_dtype)
+            tensor, torch_gpu = cutlass_torch.cute_tensor_like(
+                t_cpu, t_dtype, is_dynamic_layout=True, assumed_align=16
+            )
+            new_t_tensor.append(tensor)
+            new_all_tensors.extend([t_cpu, tensor, torch_gpu])
+        args = cutlass.testing.JitArguments(
+            a_new,
+            b_new,
             current_stream,
-            # Here are the supplemental arguments in the same order as for the
-            # epilogue configuration function.
+            # Here are the supplemental arguments in the same order as for
+            # the epilogue configuration function.
             alpha,
             beta,
-            *t_tensor,
-        ),
+            *new_t_tensor,
+        )
+        args.add_to_scope(new_all_tensors)
+        return args
+
+    exec_time = cutlass.testing.benchmark(
+        compiled_gemm,
+        workspace_generator=generate_tensors,
+        workspace_count=workspace_count,
         stream=current_stream,
         warmup_iterations=warmup_iterations,
         iterations=iterations,
@@ -316,36 +401,40 @@ def run(
 
     print(f"Execution time: {exec_time} us")
 
-    # Evaluate the epilogue on the host:
-    gemm.evaluate_on_cpu(
-        a_torch_cpu,
-        b_torch_cpu,
-        epi_dtype,
-        # The EFC arguments:
-        alpha,
-        beta,
-        *t_torch_cpu,
-    )
-
-    # Print tensors if verbose mode is enabled
-    if verbose:
-        print("\n=== Read Tensors ===")
-        for i in range(read_tensors):
-            print(f"\nRead Tensor {i} (GPU):")
-            print(t_torch_gpu[i].cpu())
-
-        print("\n=== Written Tensors ===")
-        for i in range(written_tensors):
-            idx = read_tensors + i
-            print(f"\nWritten Tensor {i} (GPU):")
-            print(t_torch_gpu[idx].cpu())
-        print()
-
-    # Assert close results between the values computed on GPU and CPU.
-    for torch_gpu, torch_cpu in zip(t_torch_gpu, t_torch_cpu):
-        torch.testing.assert_close(
-            torch_gpu.cpu(), torch_cpu, atol=tolerance, rtol=1e-03
+    # Compute reference result
+    if not skip_ref_check:
+        print("Checking results against CPU reference...")
+        # Evaluate the epilogue on the host:
+        gemm.evaluate_on_cpu(
+            a_torch_cpu,
+            b_torch_cpu,
+            epi_dtype,
+            # The EFC arguments:
+            alpha,
+            beta,
+            *t_torch_cpu,
         )
+
+        # Print tensors if verbose mode is enabled.
+        if verbose:
+            print("\n=== Read Tensors ===")
+            for i in range(read_tensors):
+                print(f"\nRead Tensor {i} (GPU):")
+                print(t_torch_gpu[i].cpu())
+
+            print("\n=== Written Tensors ===")
+            for i in range(written_tensors):
+                idx = read_tensors + i
+                print(f"\nWritten Tensor {i} (GPU):")
+                print(t_torch_gpu[idx].cpu())
+            print()
+
+        # Assert close results between the values computed on GPU and CPU.
+        for torch_gpu, torch_cpu in zip(t_torch_gpu, t_torch_cpu):
+            torch.testing.assert_close(
+                torch_gpu.cpu(), torch_cpu, atol=tolerance, rtol=1e-03
+            )
+        print("Results match CPU reference!")
 
 
 if __name__ == "__main__":
@@ -393,9 +482,12 @@ if __name__ == "__main__":
             args.warmup_iterations,
             args.iterations,
             args.skip_ref_check,
+            args.use_cold_l2,
             args.read_tensors,
             args.written_tensors,
             args.verbose,
+            swizzle_size=args.swizzle_size,
+            raster_along=args.raster_order,
         )
         print("PASS")
     except Exception as exc:
