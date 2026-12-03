@@ -273,7 +273,7 @@ class AllReduceTmaKernel:
         # ======================================================================
         staged_smem_layout = cute.make_layout((self._elems_per_cta, self._num_stages))
 
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self._SharedStorage)
         mbar_ptr = storage.mbar_array.data_ptr()
         staged_smem_tensor = storage.smem_buffer.get_tensor(staged_smem_layout)

@@ -31,7 +31,6 @@ from typing import Type, Union
 
 import cutlass
 import cutlass.cute as cute
-import cutlass.utils as utils
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.runtime import from_dlpack
 import torch
@@ -143,7 +142,7 @@ class Sm100SimpleCopyKernel:
         bidx, bidy, _ = cute.arch.block_idx()
 
         # Allocate Shared Memory
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
         # Initialize barrier for TMA synchronization

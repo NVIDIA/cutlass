@@ -136,7 +136,7 @@ class SSDKernel:
                 *self.epilog_warp_id,
             )
         )
-        self.smem_capacity = utils.get_smem_capacity_in_bytes("sm_100")
+        self.smem_capacity = cutlass.memory.get_smem_capacity_in_bytes("sm_100")
 
         # Named barriers
         self.pre_inter_sync_barrier = pipeline.NamedBarrier(
@@ -750,7 +750,7 @@ class SSDKernel:
         local_warp_idx = cute.arch.make_warp_uniform(local_tidx // 32)
 
         # Alloc and init smem tensors and pipelines
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         smem_storage = smem.allocate(self.shared_storage)
 
         # Setup smem tensors
@@ -832,7 +832,7 @@ class SSDKernel:
             barrier_id=0,
             num_threads=self.threads_per_cta,
         )
-        tmem = utils.TmemAllocator(
+        tmem = cutlass.memory.TmemAllocator(
             smem_storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
             allocator_warp_id=self.epilog_warp_id[0],

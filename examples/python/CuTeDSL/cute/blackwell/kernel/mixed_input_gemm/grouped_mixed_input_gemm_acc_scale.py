@@ -607,7 +607,7 @@ class GroupedMixedInputGemmAccScaleKernel:
         )
         tidx, _, _ = cute.arch.thread_idx()
 
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
         # Initialize load2transform pipeline, which tracks the dependencies between TMA's loading
@@ -707,7 +707,7 @@ class GroupedMixedInputGemmAccScaleKernel:
         )
 
         # Tensor memory dealloc barrier init
-        tmem = utils.TmemAllocator(
+        tmem = cutlass.memory.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=self.tmem_ptr_sync_barrier,
             allocator_warp_id=self.epilog_warp_id[0],
@@ -1979,7 +1979,7 @@ class GroupedMixedInputGemmAccScaleKernel:
         c_bytes_per_stage = cute.size_in_bytes(c_dtype, c_smem_layout_staged_one)
         c_bytes = c_bytes_per_stage * c_stage_count
 
-        smem_capacity = utils.get_smem_capacity_in_bytes("sm_100")
+        smem_capacity = cutlass.memory.get_smem_capacity_in_bytes("sm_100")
         # Ensure we have 4 buffers for scale tiles needed for 1 CTA tile
         a_scale_k_mode = max(cta_tile_shape_mnk[2] // scale_granularity_k, 1)
         a_scale_m_mode = max(cta_tile_shape_mnk[0] // scale_granularity_m, 1)

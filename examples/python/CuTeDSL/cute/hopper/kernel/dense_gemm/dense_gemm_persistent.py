@@ -305,7 +305,7 @@ class HopperWgmmaGemmPersistentKernel:
         )
         self.load_register_requirement = 40
         self.mma_register_requirement = 232
-        self.smem_capacity = utils.get_smem_capacity_in_bytes("sm_90")
+        self.smem_capacity = cutlass.memory.get_smem_capacity_in_bytes("sm_90")
 
         self.ab_stage = None
         self.epi_stage = None
@@ -606,7 +606,7 @@ class HopperWgmmaGemmPersistentKernel:
         ) + cute.size_in_bytes(self.b_dtype, b_smem_layout)
 
         # Alloc and init AB full/empty + ACC full mbar (pipeline)
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
         # mbar arrays

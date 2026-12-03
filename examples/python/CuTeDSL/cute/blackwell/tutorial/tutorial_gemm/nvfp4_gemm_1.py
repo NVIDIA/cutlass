@@ -117,7 +117,7 @@ Constraints for this example:
 class Sm100BlockScaledDenseGemmKernel:
     def __init__(self):
         self.threads_per_cta = 128
-        self.smem_capacity = utils.get_smem_capacity_in_bytes("sm_100")
+        self.smem_capacity = cutlass.memory.get_smem_capacity_in_bytes("sm_100")
         self.num_tmem_alloc_cols = 512
 
         # set stages for ab_pipeline and acc_pipeline
@@ -439,7 +439,7 @@ class Sm100BlockScaledDenseGemmKernel:
             tmem_dealloc_mbar: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
 
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(SharedStorage)
         # (MMA, MMA_M, MMA_K, STAGE)
         sA = smem.allocate_tensor(
@@ -637,7 +637,7 @@ class Sm100BlockScaledDenseGemmKernel:
             barrier_id=1,
             num_threads=self.threads_per_cta,
         )
-        tmem = utils.TmemAllocator(
+        tmem = cutlass.memory.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
             is_two_cta=cute.size(cta_layout_vmnk, mode=[0]) > 1,

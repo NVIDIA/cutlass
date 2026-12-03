@@ -211,7 +211,7 @@ class DenseGemmKernel:
 
         self.occupancy = 1
         self.threads_per_cta = 128
-        self.smem_capacity = utils.get_smem_capacity_in_bytes("sm_100")
+        self.smem_capacity = cutlass.memory.get_smem_capacity_in_bytes("sm_100")
 
     def _setup_attributes(self):
         """Set up configurations that are dependent on GEMM inputs
@@ -517,7 +517,7 @@ class DenseGemmKernel:
             tmem_dealloc_mbar: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
 
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(SharedStorage)
 
         # Initialize mainloop ab_pipeline (barrier) and states
@@ -561,7 +561,7 @@ class DenseGemmKernel:
             barrier_id=0, num_threads=self.threads_per_cta
         )
         # Tensor memory dealloc barrier init
-        tmem = utils.TmemAllocator(
+        tmem = cutlass.memory.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
             is_two_cta=use_2cta_instrs,
@@ -1222,7 +1222,7 @@ class DenseGemmKernel:
         """
         acc_shape = tiled_mma.partition_shape_C(mma_tiler[:2])
         tCtAcc_fake = tiled_mma.make_fragment_C(acc_shape)
-        return utils.get_num_tmem_alloc_cols(tCtAcc_fake)
+        return cutlass.memory.get_num_tmem_alloc_cols(tCtAcc_fake)
 
     def is_valid_dtypes(
         self, ab_dtype: Type[cutlass.Numeric], c_dtype: Type[cutlass.Numeric]

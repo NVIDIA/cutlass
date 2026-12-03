@@ -254,7 +254,7 @@ class DenseGemmEFC:
         self.epilogue_sync_bar_id = 2
         self.tmem_alloc_sync_bar_id = 3
         # Amount of available shared memory.
-        self.smem_capacity = utils.get_smem_capacity_in_bytes(self.arch)
+        self.smem_capacity = cutlass.memory.get_smem_capacity_in_bytes(self.arch)
 
         # Setup the EFC from the given function representing the epilogue
         # configuration.
@@ -592,7 +592,7 @@ class DenseGemmEFC:
 
         self.shared_storage = SharedStorage
 
-        self.smem = utils.SmemAllocator()
+        self.smem = cutlass.memory.SmemAllocator()
         storage = self.smem.allocate(self.shared_storage)
 
         # Allocate the shared memory for all the supplemental tensors.
@@ -650,7 +650,7 @@ class DenseGemmEFC:
             num_threads=32 * len((self.mma_warp_id, *self.epilogue_warp_id)),
         )
         # Tensor memory dealloc barrier init
-        tmem = utils.TmemAllocator(
+        tmem = cutlass.memory.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
             allocator_warp_id=self.epilogue_warp_id[0],
@@ -1507,7 +1507,7 @@ class DenseGemmEFC:
             cute.append(acc_shape, self.num_acc_stage)
         )
         log(f"compute_num_tmem_alloc_cols: {tCtAcc_fake = !s}")
-        self.num_tmem_alloc_cols = utils.get_num_tmem_alloc_cols(tCtAcc_fake)
+        self.num_tmem_alloc_cols = cutlass.memory.get_num_tmem_alloc_cols(tCtAcc_fake)
         log(f"compute_num_tmem_alloc_cols: {self.num_tmem_alloc_cols = }")
 
     def check_valid_dtypes(

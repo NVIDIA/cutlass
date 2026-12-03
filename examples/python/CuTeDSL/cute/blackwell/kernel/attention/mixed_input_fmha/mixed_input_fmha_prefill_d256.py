@@ -501,7 +501,7 @@ class MixedInputFusedMultiHeadAttentionPrefillD256:
             cta_rank_in_cluster
         )
         # Alloc
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
         load_q_producer, load_q_consumer = pipeline.PipelineTmaUmma.create(
@@ -653,7 +653,7 @@ class MixedInputFusedMultiHeadAttentionPrefillD256:
             ),
         )
         # Tensor memory dealloc barrier init
-        tmem = utils.TmemAllocator(
+        tmem = cutlass.memory.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
             allocator_warp_id=self.correction_warp_ids[0],

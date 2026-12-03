@@ -41,7 +41,6 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.cute.testing as testing
 import cutlass.torch as cutlass_torch
-import cutlass.utils as utils
 from cutlass import Boolean, Float32, Int32, Int64
 from cutlass.cute.runtime import make_ptr
 
@@ -379,7 +378,7 @@ class RMSNormKernel:
         # =====================================================================
         # Allocate shared memory
         # =====================================================================
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
 
         sX = smem.allocate_tensor(
             mX.element_type,

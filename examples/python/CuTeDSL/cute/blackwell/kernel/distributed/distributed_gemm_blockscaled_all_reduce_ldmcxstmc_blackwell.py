@@ -445,7 +445,7 @@ class Sm100PersistentBlockScaleDenseGemmAllReduceLDMCxSTMCKernel:
             num_threads=self.threads_per_warp
             * len((self.mma_warp_id, *self.epilogue_warp_id)),
         )
-        self.smem_capacity = utils.get_smem_capacity_in_bytes(self.arch)
+        self.smem_capacity = cutlass.memory.get_smem_capacity_in_bytes(self.arch)
         self.num_tmem_alloc_cols = cute.arch.get_max_tmem_alloc_cols(self.arch)
 
     def _pick_num_comm_warp_for_128b(self, c_dtype):
@@ -995,7 +995,7 @@ class Sm100PersistentBlockScaleDenseGemmAllReduceLDMCxSTMCKernel:
         #
         # Alloc and init: a+b full/empty, accumulator full/empty, tensor memory dealloc barrier
         #
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
         # Initialize mainloop ab_pipeline (barrier) and states
@@ -1032,7 +1032,7 @@ class Sm100PersistentBlockScaleDenseGemmAllReduceLDMCxSTMCKernel:
         )
 
         # Tensor memory dealloc barrier init
-        tmem = utils.TmemAllocator(
+        tmem = cutlass.memory.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=self.tmem_alloc_barrier,
             allocator_warp_id=self.epilogue_warp_id[0],

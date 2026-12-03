@@ -233,7 +233,7 @@ class SM100PersistentDenseGemmAlphaBetaKernel:
         # Set barrier id for cta sync, epilogue sync and tmem ptr sync
         self.epilog_sync_bar_id = 1
         self.tmem_alloc_sync_bar_id = 2
-        self.num_smem_capacity = utils.get_smem_capacity_in_bytes("sm_100")
+        self.num_smem_capacity = cutlass.memory.get_smem_capacity_in_bytes("sm_100")
 
     def _setup_attributes(self):
         """Set up configurations that are dependent on GEMM inputs
@@ -617,7 +617,7 @@ class SM100PersistentDenseGemmAlphaBetaKernel:
         #
         # Alloc and init: a+b full/empty, accumulator full/empty, tensor memory dealloc barrier
         #
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
         # Initialize mainloop ab_pipeline (barrier) and states
@@ -673,7 +673,7 @@ class SM100PersistentDenseGemmAlphaBetaKernel:
             num_threads=32 * len((self.mma_warp_id, *self.epilog_warp_ids)),
         )
         # Tensor memory dealloc barrier init
-        tmem = utils.TmemAllocator(
+        tmem = cutlass.memory.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
             allocator_warp_id=self.epilog_warp_ids[0],
@@ -1653,7 +1653,7 @@ class SM100PersistentDenseGemmAlphaBetaKernel:
         """
         acc_shape = tiled_mma.partition_shape_C(mma_tiler[:2])
         tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, num_acc_stage))
-        num_tmem_alloc_cols = utils.get_num_tmem_alloc_cols(tCtAcc_fake)
+        num_tmem_alloc_cols = cutlass.memory.get_num_tmem_alloc_cols(tCtAcc_fake)
 
         return num_tmem_alloc_cols
 

@@ -62,7 +62,7 @@ def kernel_static():
     if tidx == 0:
         cute.printf("Running kernel_static")
 
-    allocator = cutlass.utils.SmemAllocator()
+    allocator = cutlass.memory.SmemAllocator()
 
     # Allocate various types of shared memory
     shared_data = allocator.allocate(SharedData)

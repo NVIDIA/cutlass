@@ -679,7 +679,7 @@ class HopperFusedMultiHeadAttentionForward:
         tidx, _, _ = cute.arch.thread_idx()
 
         # Alloc
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
         load_q_producer, load_q_consumer = self.make_and_init_load_q_pipeline(

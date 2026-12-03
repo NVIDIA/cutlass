@@ -168,7 +168,7 @@ class Sm120BlockScaledGemmKernel:
         self.threads_per_cta = (
             self.num_mma_warps + 1  # 1 warp for DMA
         ) * self.num_threads_per_warp
-        self.smem_capacity = utils.get_smem_capacity_in_bytes("sm_120")
+        self.smem_capacity = cutlass.memory.get_smem_capacity_in_bytes("sm_120")
 
         self.ab_stage = None
         self.epi_stage = None
@@ -526,7 +526,7 @@ class Sm120BlockScaledGemmKernel:
         # /////////////////////////////////////////////////////////////////////////////
         #  Alloc and init AB full/empty + ACC full mbar (pipeline)
         # /////////////////////////////////////////////////////////////////////////////
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
         # mbar arrays

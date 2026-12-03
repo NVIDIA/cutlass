@@ -881,7 +881,7 @@ class BlackwellFusedMultiHeadAttentionBackward:
             cpasync.prefetch_descriptor(tma_atom_V)
             cpasync.prefetch_descriptor(tma_atom_dO)
 
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
         load_mma_Q_pipeline = self.make_and_init_load_mma_Q_pipeline(

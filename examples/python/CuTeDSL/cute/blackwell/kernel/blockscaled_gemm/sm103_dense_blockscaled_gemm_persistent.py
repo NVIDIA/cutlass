@@ -221,7 +221,7 @@ class Sm103BlockScaledPersistentDenseGemmKernel:
         self.epilog_sync_bar_id = 1
         self.tmem_alloc_sync_bar_id = 2
         self.tmem_dealloc_sync_bar_id = 3
-        self.smem_capacity = utils.get_smem_capacity_in_bytes("sm_103")
+        self.smem_capacity = cutlass.memory.get_smem_capacity_in_bytes("sm_103")
         self.num_tmem_alloc_cols = cute.arch.get_max_tmem_alloc_cols("sm_103")
         self.sf_buffers_per_tile_k = 4 if self.sf_vec_size == 16 else 2
 
@@ -736,7 +736,7 @@ class Sm103BlockScaledPersistentDenseGemmKernel:
         #
         # Alloc and init: a+b full/empty, sfa+sfb full/empty, accumulator full/empty, tensor memory dealloc barrier
         #
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
         # Initialize mainloop ab_producer and ab_consumer
@@ -799,7 +799,7 @@ class Sm103BlockScaledPersistentDenseGemmKernel:
                 num_threads=32 * len(self.epilogue_warp_id),
             )
         # Tensor memory dealloc barrier init
-        tmem = utils.TmemAllocator(
+        tmem = cutlass.memory.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
             allocator_warp_id=self.epilogue_warp_id[0],

@@ -114,7 +114,7 @@ class Sm103GroupedBlockScaledGemmKernel:
             num_threads=96,  # MMA + TMA_AB + TMA_SF * 32
         )
         self.tmem_dealloc_sync_bar_id = 3
-        self.smem_capacity = utils.get_smem_capacity_in_bytes("sm_103")
+        self.smem_capacity = cutlass.memory.get_smem_capacity_in_bytes("sm_103")
         self.num_tmem_alloc_cols = cute.arch.get_max_tmem_alloc_cols("sm_103")
         self.sf_buffers_per_tile_k = 4 if self.sf_vec_size == 16 else 2
 
@@ -582,7 +582,7 @@ class Sm103GroupedBlockScaledGemmKernel:
         tidx, _, _ = cute.arch.thread_idx()
 
         # Alloc and init shared memory storage
-        smem = utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
         tensormap_smem_ptr = storage.tensormap_buffer.data_ptr()

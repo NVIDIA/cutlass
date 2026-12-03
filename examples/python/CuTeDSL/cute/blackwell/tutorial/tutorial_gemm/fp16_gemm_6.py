@@ -218,7 +218,7 @@ def gemm(
     )
 
     # Allocate SMEM
-    smem = cutlass.utils.SmemAllocator()
+    smem = cutlass.memory.SmemAllocator()
     storage = smem.allocate(SharedStorage)
 
     # Barrier 1 for epilogue synchronization
@@ -234,7 +234,7 @@ def gemm(
         num_threads=32
         * len((mma_warp_id, *epilogue_warp_ids)),  # 5 warps = 160 threads
     )
-    tmem = utils.TmemAllocator(
+    tmem = cutlass.memory.TmemAllocator(
         storage.tmem_holding_buffer.ptr,
         barrier_for_retrieve=tmem_alloc_barrier,
         allocator_warp_id=epilogue_warp_ids[0],
