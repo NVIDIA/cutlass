@@ -32,12 +32,20 @@ from cutlass.memory import SmemAllocator
 
 class TestMemRangeSubbyteSize(unittest.TestCase):
     def test_size_in_bytes_rounds_up(self):
-        for n, expected in [(1, 1), (2, 1), (3, 2), (4, 2), (5, 3), (128, 64)]:
+        for n, expected in [(0, 0), (1, 1), (2, 1), (3, 2), (4, 2), (5, 3), (128, 64)]:
             with self.subTest(n=n):
                 self.assertEqual(
                     cute.struct.MemRange[Float4E2M1FN, n].size_in_bytes, expected
                 )
                 self.assertEqual(cute.struct.MemRange[Int4, n].size_in_bytes, expected)
+
+    def test_six_bit_elements_round_up(self):
+        for n, expected in [(0, 0), (1, 1), (3, 3), (4, 3), (5, 4)]:
+            with self.subTest(n=n):
+                self.assertEqual(
+                    cute.struct.MemRange[cutlass.Float6E2M3FN, n].size_in_bytes,
+                    expected,
+                )
 
     def test_byte_sized_elements_unchanged(self):
         self.assertEqual(cute.struct.MemRange[Int8, 3].size_in_bytes, 3)
