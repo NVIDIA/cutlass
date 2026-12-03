@@ -17,6 +17,7 @@ from cutlass._mlir import ir
 from ...core import _pack_shape
 from ...typing import Numeric, Optional
 from ...atom import CopyOp, Trait, make_atom
+from cutlass.base_dsl.pyir_runtime import _WatchedM
 from cutlass.cutlass_dsl import DSLUserCodeError
 
 
@@ -33,6 +34,11 @@ class BaseOp(CopyOp):
     unpack_bits: Optional[int] = None
 
     def __post_init__(self) -> None:
+        if isinstance(self.transpose, _WatchedM):
+            # FrontendNext passes a bool read inside staged control flow as a watched
+            # value, which is an int. python_value gives the bool and records the use,
+            # so changing the option later in the trace is still refused.
+            object.__setattr__(self, "transpose", self.transpose.python_value)
         if not isinstance(self.transpose, bool):
             raise DSLUserCodeError(
                 "expects the 'transpose' Op parameter to be a bool instance",
