@@ -1027,6 +1027,8 @@ struct CollectiveMma<
       int read_stage_cpasync = mainloop_pipe_cpasync_consumer_state.index();
 
       if (is_mma_leader_cta && cute::elect_one_sync()) {
+        // Order the refill of the TMEM scale factors after the MMAs that read the previous ones
+        cutlass::arch::fence_tmem_before_thread_sync();
         copy(tiled_copy_s2t_SFA, thr_tCsSFA_s2t(_,_,_,_,read_stage_tma), thr_tCtSFA_s2t);
         copy(tiled_copy_s2t_SFB, thr_tCsSFB_s2t(_,_,_,_,read_stage_tma), thr_tCtSFB_s2t);
       }
