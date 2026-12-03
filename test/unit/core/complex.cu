@@ -114,13 +114,13 @@ TEST(complex, exp_f32) {
 
   double tolerance = 0.00001;
 
-  for (int i = 0; cutlass::real(Z[i]) != 0.0f; ++i) {
+  for (int i = 0; i < int(sizeof(Z) / sizeof(Z[0])); ++i) {
     double e_r = cutlass::real(Expected[i]);
-    double e_i = cutlass::real(Expected[i]);
+    double e_i = cutlass::imag(Expected[i]);
 
     cutlass::complex<float> got = cutlass::exp(Z[i]);
     float g_r = cutlass::real(got);
-    float g_i = cutlass::real(got);
+    float g_i = cutlass::imag(got);
 
     EXPECT_TRUE(
       std::abs(g_r - e_r) < tolerance && std::abs(g_i - e_i) < tolerance
