@@ -3710,6 +3710,30 @@ class TaskManager:
                     task_info = ", ".join(
                         f"'{t.name}' ({t.num_warps} warps)" for t in cons_tasks
                     )
+                    # TS sizes the empty barrier from the group in threads
+                    # (BarrierAllocation.from_group), so only a Thread group's
+                    # size equals the arrivals the release makes.  A Warp group
+                    # of n would be initialised to n * 32 while n warps arrive.
+                    if cfg.consumer_group.agent is not pipeline.Agent.Thread:
+                        per_warp = (
+                            f"{default_expected}"
+                            if default_expected is not None
+                            else "<consumer warps>"
+                        )
+                        raise ValueError(
+                            f"Resource '{resource.name}' "
+                            f"(pipeline={ptype.value}): consumer_group is "
+                            f"CooperativeGroup({cfg.consumer_group.agent}, "
+                            f"{group_size}); TS counts TmaAsync consumer "
+                            f"arrivals in threads, so the empty barrier would "
+                            f"expect {group_size} x the agent's threads while "
+                            f"the release arrives once per consumer warp. Use "
+                            f"CooperativeGroup(Agent.Thread, {per_warp}) for one "
+                            f"arrival per consumer warp, or "
+                            f"CooperativeGroup(Agent.Thread, "
+                            f"{all_thread_expected}) for every thread. "
+                            f"Task(s): [{task_info}]."
+                        )
                     if (
                         group_size == all_thread_expected
                         and group_size != default_expected
