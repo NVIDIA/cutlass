@@ -36,7 +36,7 @@ _ensure_mlir_type_compat()
 del _ensure_mlir_type_compat
 
 __version__ = "@CUTLASS_IR_WHEEL_RELEASE_VERSION@"
-# Monkey patch CUDA version query function
+# Monkey patch CUDA/DSL version query functions
 from ._mlir._mlir_libs._cutlass_ir._base_dsl import (
     NumericCast as _NumericCast,
     get_cuda_version as _get_cuda_version,
@@ -47,9 +47,31 @@ from .base_dsl import typing as _base_dsl_typing
 _common._get_cuda_version = _get_cuda_version
 _base_dsl_typing._native_numeric_cast = _NumericCast
 
-# Import CUDA version from base_dsl
-from .base_dsl.version_info import CUDA_VERSION
+
+def _get_dsl_version() -> str:
+    # In source trees where the wheel release version has not been substituted
+    # yet (e.g. when the package is imported straight from a source checkout,
+    # as the docs build does), fall back to a dev-style version so the package
+    # stays importable; DSL-version gates like target_version(kind="dsl", ...)
+    # then evaluate to False.
+    if __version__.startswith("@"):
+        return "0.0.0"
+    return __version__
+
+
+_common._get_dsl_version = _get_dsl_version
+
+# Import CUDA/DSL versions from base_dsl
+from .base_dsl.version_info import CUDA_VERSION, DSL_VERSION
 from .base_dsl import AddressSpace, Arch
+from .base_dsl.common import (
+    DSLDeprecationWarning,
+    DSLUserCodeIndexError,
+    DSLUserCodeRuntimeError,
+    DSLUserCodeTypeError,
+    DSLUserCodeValueError,
+    DSLWarning,
+)
 
 from .cutlass_dsl import (
     Constexpr,
@@ -65,6 +87,7 @@ from .cutlass_dsl import (
     select_,
     # Control-flow without AST pre-processor
     if_generate,
+    weighted_condition,
     for_generate,
     LoopUnroll,
     while_generate,
@@ -84,10 +107,12 @@ from .cutlass_dsl import (
     extract_mlir_values,
     new_from_mlir_values,
     DSLCudaVersion,
+    DSLVersion,
     target_version,
 )
 
 from .cute.typing import *
+
 from .base_dsl.typing import Pointer as Pointer  # type: ignore[assignment]
 from .base_dsl.typing import (
     TypedPointer,
@@ -117,8 +142,38 @@ from . import runtime as runtime
 from . import block as block
 from . import memory as memory
 from . import tensor_utils as tensor_utils
-from . import utils as utils
-from . import pipeline as pipeline
+
+import importlib as _importlib
+import types as _types
+import typing as _typing
+
+if _typing.TYPE_CHECKING:
+    from . import pipeline as pipeline
+    from . import utils as utils
+    from . import experimental as experimental
+_LAZY_SUBMODULES: tuple[str, ...] = ("pipeline", "utils", "experimental")
+
+if not _typing.TYPE_CHECKING:
+
+    def __getattr__(name: str) -> _types.ModuleType:
+        """Import the optional subpackages on first attribute access.
+
+        ``cutlass.pipeline`` and ``cutlass.utils`` are not needed to import
+        ``cutlass`` or ``cutlass.cute``, and together they pull in every pipeline
+        class, tile scheduler and GEMM helper. ``cutlass.experimental`` is opt-in
+        by convention.
+
+        Defined only at run time: type checkers would otherwise treat every
+        unknown attribute of this package as a module, hiding real errors.
+        """
+        if name in _LAZY_SUBMODULES:
+            return _importlib.import_module(f"{__name__}.{name}")
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+    def __dir__() -> list[str]:
+        return sorted({*globals(), *_LAZY_SUBMODULES})
+
+
 from . import testing as testing
 # Package-private symbol used by exported aliases below.
 from . import cutlass_dsl as _dsl
@@ -138,6 +193,93 @@ del _sys
 from . import jax as jax
 
 CACHE_FILE = "compiled_cache.db"
+
+__all__ = [
+    "Int4",
+    "Int8",
+    "Int16",
+    "Int32",
+    "Int64",
+    "Int128",
+    "Uint8",
+    "Uint16",
+    "Uint32",
+    "Uint64",
+    "Float16",
+    "BFloat16",
+    "TFloat32",
+    "Float32",
+    "Float64",
+    "Float8E5M2",
+    "Float8E4M3FN",
+    "Float8E4M3B11FNUZ",
+    "Float8E4M3",
+    "Float8E8M0FNU",
+    "Float4E2M1FN",
+    "Float6E2M3FN",
+    "Float6E3M2FN",
+    "Boolean",
+    "Integer",
+    "Float",
+    "Numeric",
+    "NumericMeta",
+    "SymInt",
+    "sym_int",
+    "sym_int32",
+    "sym_int64",
+    "IntTuple",
+    "Shape",
+    "Stride",
+    "Coord",
+    "Tile",
+    "XTuple",
+    "Tiler",
+    "Layout",
+    "ComposedLayout",
+    "Tensor",
+    "TypedTensor",
+    "AddressSpace",
+    "as_numeric",
+    "is_integer",
+    "is_int_tuple",
+    "dtype",
+    "Constexpr",
+    "LaunchConfig",
+    "Arch",
+    "DSLCudaVersion",
+    "target_version",
+    "DSLRuntimeError",
+    "DSLUserCodeError",
+    "DSLUserCodeTypeError",
+    "DSLUserCodeValueError",
+    "DSLUserCodeIndexError",
+    "DSLUserCodeRuntimeError",
+    "DSLWarning",
+    "DSLDeprecationWarning",
+    "if_generate",
+    "for_generate",
+    "while_generate",
+    "LoopUnroll",
+    "yield_out",
+    "range",
+    "range_constexpr",
+    "const_expr",
+    "range_dynamic",
+    "dynamic_expr",
+    "min",
+    "max",
+    "and_",
+    "or_",
+    "not_",
+    "all_",
+    "any_",
+    "select_",
+    "register_jit_arg_adapter",
+    "JitArgAdapterRegistry",
+    "extract_mlir_values",
+    "new_from_mlir_values",
+    "dsl_user_op",
+]
 
 # --- cutlass namespace extension gate ----------------------------------------
 # `cutlass` is shipped as a regular package (this __init__.py)

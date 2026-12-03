@@ -433,7 +433,7 @@ gives the parameter its name; the integer-only cases used earlier are
 just the identity permutation.
 
 The canonical illustration is the SM70 example from
-`0t_mma_atom.md <../../../cpp/cute/0t_mma_atom.md>`_. Take a 2x2 tiled MMA
+`0t_mma_atom.md <../../../cpp/cute/0t_mma_atom.html>`_. Take a 2x2 tiled MMA
 of ``SM70_8x8x4_F32F16F16F32_NT`` atoms with a ``32x32x4`` footprint.
 Without any M-mode permutation, thread ``T0``'s 8 A-values land at the
 following ``(m, k)`` coordinates::

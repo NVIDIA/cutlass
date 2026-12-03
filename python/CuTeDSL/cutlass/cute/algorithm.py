@@ -11,11 +11,12 @@
 
 
 import math
-from typing import Optional, Dict, Any, List, Tuple, Type, Union
+from typing import Optional, Dict, Any, List, Tuple, Type, Union, cast
 
 from cutlass._mlir import ir
 from cutlass.cutlass_dsl import (
-    DSLUserCodeError, BaseDSL,
+    DSLUserCodeError,
+    BaseDSL,
     for_generate,
     yield_out,
     if_generate,
@@ -60,7 +61,8 @@ from .nvgpu.common import (
     CopyG2ROp,
     CopyR2GOp,
     CopyS2ROp,
-    CopyR2SOp)
+    CopyR2SOp,
+)
 
 
 @dsl_user_op
@@ -300,7 +302,12 @@ def basic_copy_if(
     s = size(dst, loc=loc, ip=ip)
     # Always generate an scf.for Op when one of the tensors is dynamic
     for i in for_generate(0, s, loc=loc, ip=ip):
-        if_generate(pred[i], lambda: dst.__setitem__(i, src[i]), loc=loc, ip=ip)
+        if_generate(
+            cast(Boolean, pred[i]),
+            lambda: dst.__setitem__(i, src[i]),
+            loc=loc,
+            ip=ip,
+        )
         yield_out()
 
 
@@ -322,7 +329,12 @@ def _basic_copy_if_static(
         )
     # Fully unrolled loop in the static case for now
     for i in range(size(dst, loc=loc, ip=ip)):
-        if_generate(pred[i], lambda: dst.__setitem__(i, src[i]), loc=loc, ip=ip)
+        if_generate(
+            cast(Boolean, pred[i]),
+            lambda: dst.__setitem__(i, src[i]),
+            loc=loc,
+            ip=ip,
+        )
 
 
 @dsl_user_op
@@ -654,6 +666,7 @@ def copy(
             op.attributes[name] = attr
 
 
+
 @dsl_user_op
 def prefetch(
     atom: CopyAtom,
@@ -668,8 +681,7 @@ def prefetch(
     The "prefetch" expects source tensors to be partitioned according to the provided Copy Atom.
     Prefetch is used for loading tensors from global memory to L2.
 
-    Prefetch accepts Copy Atom but not all are allowed. Currently, only supports TMA prefetch.
-
+    Prefetch accepts Copy Atom but not all are allowed; the TMA load atoms are supported.
     For standard TMA modes (tiled, im2col), pass a single GMEM tensor:
 
     .. code-block:: python
@@ -689,12 +701,23 @@ def prefetch(
     any per-stage loop.
 
     Non-tensor bulk copy prefetch requires explicit thread election.
+
     """
     src_list = _normalize_variadic_tensor_operand(src, "src")
 
-    dummy_tma_bar_ptr = make_ptr(Int64, 0, AddressSpace.smem, loc=loc, ip=ip)
+    # The prefetch lowering never reads the barrier or the multicast mask, but the traits
+    # require them, so hand them placeholders.
+    dummy_bar_ptr = make_ptr(Int64, 0, AddressSpace.smem, loc=loc, ip=ip)
     dummy_mcast_mask = Int16(0)
     value = atom._unpack(
-        loc=loc, ip=ip, tma_bar_ptr=dummy_tma_bar_ptr, mcast_mask=dummy_mcast_mask
+        loc=loc,
+        ip=ip,
+        tma_bar_ptr=dummy_bar_ptr,
+        mcast_mask=dummy_mcast_mask,
     )
-    return _cute_ir.prefetch(value, [t.value for t in src_list], loc=loc, ip=ip)
+    return _cute_ir.prefetch(
+        value,
+        [t.value for t in src_list],
+        loc=loc,
+        ip=ip,
+    )

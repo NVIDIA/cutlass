@@ -165,3 +165,49 @@ def test_all_unique_operator_names():
                 f"--- Duplicate operator ---\n{duplicate}"
             )
         operator_map[k.metadata.operator_name] = k
+
+
+@pytest.mark.parametrize(
+    "data_driven_sync",
+    [
+        pytest.param(
+            ops.DataDrivenSyncControls(producer=ops.DataDrivenSyncProducer()),
+            id="producer",
+        ),
+        pytest.param(
+            ops.DataDrivenSyncControls(
+                consumer=ops.DataDrivenSyncConsumer(consumed_operands=("B",))
+            ),
+            id="consumer_B",
+        ),
+    ],
+)
+@pytest.mark.parametrize("target_sm", ["80", "90a", "100a", "100f", "103a", "107a"])
+def test_data_driven_sync_request_returns_only_data_driven_sync_operators(
+    data_driven_sync: ops.DataDrivenSyncControls, target_sm: str
+):
+    """A data-driven sync request never returns an Operator without data-driven sync."""
+    A = torch.empty((256, 512), dtype=torch.float16)
+    B = torch.empty((512, 256), dtype=torch.float16)
+    out = torch.empty((256, 256), dtype=torch.float16)
+    args = ops.GemmArguments(
+        A=A,
+        B=B,
+        out=out,
+        accumulator_type=torch.float32,
+        performance=ops.GemmPerformanceControls(data_driven_sync=data_driven_sync),
+    )
+
+    operators = ops.get_operators(args=args, target_sm=target_sm)
+
+    offenders = sorted(
+        {
+            type(k).__name__
+            for k in operators
+            if getattr(k.metadata.design, "data_driven_sync", None) is None
+            or not k.metadata.design.data_driven_sync.is_enabled()
+        }
+    )
+    assert not offenders, (
+        f"Operators without data-driven sync returned for {target_sm}: {offenders}"
+    )
