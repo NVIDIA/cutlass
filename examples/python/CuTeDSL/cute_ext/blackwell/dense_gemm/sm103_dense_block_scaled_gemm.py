@@ -674,7 +674,6 @@ class SM103BlockScaledDenseGemmKernel:
                 mD,
                 cta_d_tile_coord,
                 tma_store_pipe,
-                self.tma_store_warp_id,
                 self.epilogue_op,
             )
             # Single output tile: drain the TMA store pipeline here since the

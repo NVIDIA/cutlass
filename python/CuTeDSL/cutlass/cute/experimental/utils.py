@@ -253,7 +253,6 @@ def epilogue_tma_store(
     gmem_d: cute.Tensor,
     cta_d_tile_coord: cute.Coord,
     tma_store_pipeline: TMAStorePipeline,
-    tma_store_warp_id: int,
     epilogue_op: Callable[[cute.Tensor], cute.Tensor],
     d_major_mode: Optional["LayoutEnum"] = None,  # type: ignore[name-defined]
     tid_x_in_group: Optional[int] = None,
@@ -272,7 +271,7 @@ def epilogue_tma_store(
         TMEM --copy--> RMEM --epilogue op--> RMEM --copy--> SMEM --TMA--> GMEM
 
     The TMA store pipeline coordinates multiple warps writing to SMEM before a single
-    warp (tma_store_warp_id) issues the TMA store. Pipeline protocol per sub-tile:
+    warp configured by the pipeline issues the TMA store. Pipeline protocol per sub-tile:
     acquire_sync() -> RMEM->SMEM copy -> commit_sync() -> TMA store (TMA warp only)
     -> release_advance(). This helper does NOT drain the pipeline: stage reuse
     within and across calls is already protected by ``acquire_sync()``, so
@@ -290,7 +289,6 @@ def epilogue_tma_store(
         gmem_d: Global output tensor D
         cta_d_tile_coord: Coordinate of this CTA's output tile, e.g. (cta_m, cta_n, cta_l)
         tma_store_pipeline: TMAStorePipeline instance
-        tma_store_warp_id: Warp index that issues TMA stores
         epilogue_op: Callable applied in registers to accumulator values before store
         d_major_mode: LayoutEnum for d_tensor, the function will automatically detect
             the d_major_mode from gmem_d if not provided
@@ -470,7 +468,7 @@ def epilogue_tma_store(
         tma_store_pipeline.commit_sync()
 
         # SMEM -> GMEM
-        if warp_idx == tma_store_warp_id:
+        if warp_idx == tma_store_pipeline.tma_warp_id:
             tma_store(
                 smem_d_buffer[None, None, store_idx],
                 gmem_d_epi_tma[None, None, 0, real_subtile_idx],

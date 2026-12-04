@@ -1251,7 +1251,6 @@ class GroupedBlockScaledGemmKernel:
                         mD,
                         cta_d_tile_coord,
                         tma_store_pipe,
-                        tma_store_warp_id,
                         self.epilogue_op,
                         d_major_mode=self.d_layout,
                         accumulator_drain=accumulator_drain,
