@@ -1331,43 +1331,27 @@ class DSLPreprocessor(ast.NodeTransformer):
                 snippet=ast.unparse(node),
             )
 
-        def short_circuit_eval(
-            value: ast.expr, short_circuit_value: ast.Constant
-        ) -> ast.BoolOp:
-            return ast.copy_location(
-                ast.BoolOp(
-                    op=ast.And(),
-                    values=[
-                        ast.Compare(
-                            left=ast.Call(
-                                func=ast.Name(id="type", ctx=ast.Load()),
-                                args=[value],
-                                keywords=[],
-                            ),
-                            ops=[ast.Eq()],
-                            comparators=[ast.Name(id="bool", ctx=ast.Load())],
-                        ),
-                        ast.Compare(
-                            left=value,
-                            ops=[ast.Eq()],
-                            comparators=[short_circuit_value],
-                        ),
-                    ],
-                ),
-                node,
+        def lhs_helper(name: str, args: list[ast.expr]) -> ast.Call:
+            func = _create_module_attribute(
+                name, lineno=node.lineno, col_offset=node.col_offset
             )
+            return ast.Call(func=func, args=args, keywords=[])
 
+        # The lhs is needed three times: in the test, as the short-circuit
+        # result and as the helper's argument. bool_op_hold_lhs evaluates it
+        # once and bool_op_take_lhs hands that value back, so no operand is
+        # repeated and no name is bound in the user's scope:
+        #     take() if hold(lhs, False) else and_(take(), rhs)
         lhs = node.values[0]
 
-        for i in range(1, len(node.values)):
-            test = short_circuit_eval(lhs, short_circuit_value)
+        for rhs in node.values[1:]:
             lhs = ast.copy_location(
                 ast.IfExp(
-                    test=test,
-                    body=lhs,
+                    test=lhs_helper("bool_op_hold_lhs", [lhs, short_circuit_value]),
+                    body=lhs_helper("bool_op_take_lhs", []),
                     orelse=ast.Call(
                         func=helper_func,
-                        args=[lhs, node.values[i]],
+                        args=[lhs_helper("bool_op_take_lhs", []), rhs],
                         keywords=[],
                     ),
                 ),
