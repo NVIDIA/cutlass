@@ -166,3 +166,100 @@ TEST(Quaternion, as_rotation_matrix4x4) {
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+
+TEST(Quaternion, log_exp_round_trip) {
+
+  float const s = std::sqrt(0.5f);
+  float const h = std::sqrt(0.75f);
+  cutlass::Quaternion<float> qs[] = {
+    cutlass::Quaternion<float>(0, 0, s, s),        // 90 degree rotation
+    cutlass::Quaternion<float>(0, 0, 1, 0),        // 180 degrees: w == 0
+    cutlass::Quaternion<float>(0, 0, h, -0.5f),    // 240 degrees: w < 0
+    cutlass::Quaternion<float>(0, 0, 3, 4),        // |q| == 5
+    cutlass::Quaternion<float>(0, 0, 0, 1),        // identity: no imaginary part
+    cutlass::Quaternion<float>(0, 0, 0, 2),        // positive real
+  };
+
+  float epsilon = 0.001f;
+
+  for (auto const &q : qs) {
+    cutlass::Quaternion<float> r = cutlass::exp(cutlass::log(q));
+    for (int i = 0; i < 4; ++i) {
+      EXPECT_NEAR(r[i], q[i], epsilon) << "component " << i << " of exp(log(" << q << "))";
+    }
+  }
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+TEST(Quaternion, log_real_part_is_log_norm) {
+
+  // log(q) = ln|q| + (v / |v|) acos(w / |q|)
+  cutlass::Quaternion<float> l = cutlass::log(cutlass::Quaternion<float>(0, 0, 3, 4));
+
+  float epsilon = 0.001f;
+
+  EXPECT_NEAR(l.w(), std::log(5.0f), epsilon);
+  EXPECT_NEAR(l.z(), std::acos(0.8f), epsilon);
+  EXPECT_NEAR(l.x(), 0.0f, epsilon);
+  EXPECT_NEAR(l.y(), 0.0f, epsilon);
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+TEST(Quaternion, log_exp_of_real) {
+
+  cutlass::Quaternion<float> l = cutlass::log(cutlass::Quaternion<float>(0, 0, 0, 1));
+  cutlass::Quaternion<float> e = cutlass::exp(cutlass::Quaternion<float>(0, 0, 0, 1));
+
+  float epsilon = 0.001f;
+
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_NEAR(l[i], 0.0f, epsilon);
+  }
+  EXPECT_NEAR(e.x(), 0.0f, epsilon);
+  EXPECT_NEAR(e.y(), 0.0f, epsilon);
+  EXPECT_NEAR(e.z(), 0.0f, epsilon);
+  EXPECT_NEAR(e.w(), std::exp(1.0f), epsilon);
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+TEST(Quaternion, compound_assignment) {
+
+  cutlass::Quaternion<float> q0(1, 2, 3, 4);
+  cutlass::Quaternion<float> q1(0, 0, 1, 1);
+
+  cutlass::Quaternion<float> a = q0;
+  a *= q1;
+  cutlass::Quaternion<float> b = q0 * q1;
+
+  cutlass::Quaternion<float> c = q0;
+  c *= 2.0f;
+  c /= 2.0f;
+
+  cutlass::Quaternion<float> d = a;
+  d /= q1;
+
+  float epsilon = 0.001f;
+
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_NEAR(a[i], b[i], epsilon);
+    EXPECT_NEAR(c[i], q0[i], epsilon);
+    EXPECT_NEAR(d[i], q0[i], epsilon);
+  }
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+TEST(Quaternion, less_is_a_strict_weak_order) {
+
+  cutlass::Quaternion<float> a(0, 0, 0, 1);
+  cutlass::Quaternion<float> b(0, 0, 1, 0);
+
+  EXPECT_FALSE(a < a);
+  EXPECT_TRUE(a < b);
+  EXPECT_FALSE(b < a);
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
