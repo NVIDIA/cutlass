@@ -81,7 +81,7 @@ __global__ void __launch_bounds__(kNumThreads, 2)
 generic_read_tma_refill_kernel(
     uint32_t const* __restrict__ gmem_bank,
     uint32_t* __restrict__ error_count,
-    uint32_t* __restrict__ sink) {
+    uint32_t* __restrict__ executed) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   extern __shared__ char smem_raw[];
   SharedStorage<Stages>& smem = *reinterpret_cast<SharedStorage<Stages>*>(smem_raw);
@@ -125,9 +125,7 @@ generic_read_tma_refill_kernel(
     pipeline.producer_tail(write_state);
   }
   else {
-    uint32_t const ctid = tid - 32u;
     auto read_state = cutlass::PipelineState<Stages>{};
-    uint32_t acc = 0u;
 
     for (uint32_t k = 0; k < kNumKTiles; ++k) {
       pipeline.consumer_wait(read_state);
@@ -139,7 +137,7 @@ generic_read_tma_refill_kernel(
         CUTLASS_PRAGMA_UNROLL
         for (uint32_t u = 0; u < 8u; ++u) {
           // Stride-32-word rows keep generic-proxy ldmatrix loads queued across barrier release
-          // if the read-only generic->async proxy fence is omitted.
+          // if the generic-to-async proxy fence is omitted.
           uint32_t const widx =
               (lane_idx * 32u + u * 128u + (warp_idx - 1u) * 32u) & (kStageWords - 1u);
           uint32_t const addr =
@@ -161,7 +159,6 @@ generic_read_tma_refill_kernel(
           CUTLASS_PRAGMA_UNROLL
           for (uint32_t j = 0; j < 4u; ++j) {
             uint32_t const val = r[u][j];
-            acc ^= val;
             if ((val & 0xFFFF0000u) != expected_tag) {
               atomicAdd(error_count, 1u);
             }
@@ -188,22 +185,20 @@ generic_read_tma_refill_kernel(
         CUTLASS_PRAGMA_UNROLL
         for (uint32_t u = 0; u < 16u; ++u) {
           uint32_t const val = v[u];
-          acc ^= val;
           if ((val & 0xFFFF0000u) != expected_tag) {
             atomicAdd(error_count, 1u);
           }
         }
       }
     }
-
-    if (acc == 0xdeadbeefu) {
-      sink[blockIdx.x * kNumConsumers + ctid] = acc;
-    }
+  }
+  if (blockIdx.x == 0 && tid == 0) {
+    *executed = 1;
   }
 #else
   CUTLASS_UNUSED(gmem_bank);
   CUTLASS_UNUSED(error_count);
-  CUTLASS_UNUSED(sink);
+  CUTLASS_UNUSED(executed);
 #endif
 }
 
@@ -227,7 +222,7 @@ void run_generic_read_fence_test() {
 
   thrust::device_vector<uint32_t> d_gmem(h_gmem.begin(), h_gmem.end());
   thrust::device_vector<uint32_t> d_errs(1, 0u);
-  thrust::device_vector<uint32_t> d_sink(static_cast<size_t>(kNumBlocks) * kNumConsumers, 0u);
+  thrust::device_vector<uint32_t> d_executed(1, 0u);
 
   size_t const smem_bytes = sizeof(SharedStorage<Stages>);
   ASSERT_EQ(
@@ -243,9 +238,12 @@ void run_generic_read_fence_test() {
     generic_read_tma_refill_kernel<Stages, Kind><<<kNumBlocks, kNumThreads, smem_bytes>>>(
         thrust::raw_pointer_cast(d_gmem.data()),
         thrust::raw_pointer_cast(d_errs.data()),
-        thrust::raw_pointer_cast(d_sink.data()));
+        thrust::raw_pointer_cast(d_executed.data()));
     ASSERT_EQ(cudaGetLastError(), cudaSuccess);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    if (it == 0 && d_executed[0] == 0u) {
+      GTEST_SKIP() << "Kernel was compiled without the SM90+ TMA test body.";
+    }
     uint32_t const h_errs = d_errs[0];
     total_corrupted_words += h_errs;
   }

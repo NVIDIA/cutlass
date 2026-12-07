@@ -804,9 +804,9 @@ void fence_view_async_shared() {
 // a barrier / mbarrier release.
 CUTLASS_DEVICE
 void fence_view_async_shared_read() {
-#if CUDA_BARRIER_ENABLED
+#if CUDA_BARRIER_ENABLED && !defined(CUTLASS_CLANG_CUDA) && \
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
     cutlass::arch::synclog_emit_fence_view_async_shared_read(__LINE__);
-#if !defined(CUTLASS_CLANG_CUDA) && (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
     asm volatile (
         "{\n\t"
         "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster; \n"
@@ -814,15 +814,7 @@ void fence_view_async_shared_read() {
         ::
         : "memory");
 #else
-    asm volatile (
-        "{\n\t"
-        "fence.proxy.async.shared::cta; \n"
-        "}"
-        ::
-        : "memory");
-#endif
-#else
-    CUTLASS_NOT_IMPLEMENTED();
+    cutlass::arch::fence_view_async_shared();
 #endif
 }
 
