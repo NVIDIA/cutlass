@@ -155,7 +155,9 @@ def kernel(
     # Main loop: drain stage drain_s then issue fill for fill_k.
     #
     # Issue fill BEFORE waiting for drain — safe because fill_s != drain_s
-    # as long as NUM_PREFETCH < NUM_STAGES.
+    # as long as NUM_PREFETCH < NUM_STAGES, and because the CTA barrier at
+    # the tail of the previous iteration guarantees every warp finished
+    # reading fill_s before it is overwritten.
     # ------------------------------------------------------------------
     for k in cutlass.range(k_tiles):
         drain_s = k % NUM_STAGES
@@ -180,15 +182,13 @@ def kernel(
                         full_bar.subview(fill_s),
                     )
 
-        # Wait for stage drain_s to be full.
+        # Wait for stage drain_s to be full. Every thread waits on the
+        # mbarrier itself, so each thread acquires the TMA writes directly and
+        # no CTA barrier is needed before reading shared memory.
         while not prims.mbarrier_try_wait_parity(
             full_bar.subview(drain_s), drain_p, time_limit=10_000_000
         ):
             pass
-
-        prims.barrier_cta_sync(
-            0
-        )  # all threads see TMA writes before reading shared memory
 
         # ------------------------------------------------------------------
         # Store: all threads cooperatively copy shared-memory tile → dst.
@@ -212,6 +212,10 @@ def kernel(
             smem_idx = smem_base + row * TILE_K + phys_col
             dst_idx = (coord_m + row) * (k_tiles * TILE_K) + k_offset + col
             (dst_ptr + dst_idx).store((smem_ptr + smem_idx).load())
+
+        # The next iteration can refill this stage before its wait/barrier.
+        # Hold the producer until every consumer warp finishes its reads.
+        prims.barrier_cta_sync(0)
 
 
 # ---------------------------------------------------------------------------
