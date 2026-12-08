@@ -27,16 +27,29 @@ EFC is reachable in two ways:
   transports and accumulator splitting, together with the kernel's design
   parameters. This guide covers that path.
 
-Installation
-------------
+Getting the Package
+-------------------
 
-The EFC framework and its dense GEMM operations form the
-``cutlass.kernels.efc`` package of the ``nvidia-cutlass-operators`` wheel,
-which contributes to the ``cutlass`` namespace next to ``nvidia-cutlass-dsl``:
+The EFC framework and its dense GEMM operations form the ``helpers/efc``
+package of the |DSL| examples, next to the ``efc/`` examples under
+``cute/blackwell/``. It is imported as ``helpers.efc`` once the examples root
+is on the module search path, either from the environment:
 
 .. code-block:: bash
 
-   pip install nvidia-cutlass-dsl nvidia-cutlass-operators
+   export PYTHONPATH=<path to examples/python/CuTeDSL>:$PYTHONPATH
+
+or from the program itself, as the examples do for direct ``python <file>.py``
+runs:
+
+.. code-block:: python
+
+   import sys
+
+   sys.path.insert(0, "<path to examples/python/CuTeDSL>")
+   from helpers.efc.dense_gemm.sm100 import DenseGemmEFC
+
+The package needs ``nvidia-cutlass-dsl`` only.
 
 One subpackage per architecture provides the operations:
 
@@ -46,10 +59,10 @@ One subpackage per architecture provides the operations:
    * - Subpackage
      - Dense operation
      - Block-scaled (MXFP8) operation
-   * - ``cutlass.kernels.efc.dense_gemm.sm100`` (Blackwell)
+   * - ``helpers.efc.dense_gemm.sm100`` (Blackwell)
      - ``DenseGemmEFC``
      - ``DenseGemmEFCBlockScaled``
-   * - ``cutlass.kernels.efc.dense_gemm.sm107`` (Rubin)
+   * - ``helpers.efc.dense_gemm.sm107`` (Rubin)
      - ``DenseGemmEFCSm107``
      - ``DenseGemmEFCBlockScaledSm107``
 
@@ -106,7 +119,7 @@ and compiles against the actual tensors:
 .. code-block:: python
 
    import cutlass
-   from cutlass.kernels.efc.dense_gemm.sm100 import DenseGemmEFC
+   from helpers.efc.dense_gemm.sm100 import DenseGemmEFC
 
    cluster_shape_mn = (2, 1)
    gemm = DenseGemmEFC(
@@ -273,7 +286,7 @@ width and layout constraints that some tensors cannot meet, so ``load`` and
 
 .. code-block:: python
 
-   from cutlass.kernels.efc import Transport
+   from helpers.efc import Transport
 
    def epilogue(efc_config, bias, D):
        v = efc_config.accum() + bias.load(via=Transport.SYNC_GMEM_LOAD)
@@ -330,7 +343,7 @@ each with a CPU reference check:
   ``create_named_epilogue``.
 
 The framework's design notes,
-`DESIGN.md <https://github.com/NVIDIA/cutlass/blob/main/operators/cutlass/kernels/efc/DESIGN.md>`__,
+`DESIGN.md <https://github.com/NVIDIA/cutlass/blob/main/examples/python/CuTeDSL/helpers/efc/DESIGN.md>`__,
 describe the three-phase execution model, the warp-specialized pipeline the
 epilogue plugs into, and the device mechanisms behind ``remap_modes``,
 ``reduce`` and ``accum_split``.

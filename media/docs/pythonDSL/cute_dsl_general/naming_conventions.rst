@@ -189,7 +189,7 @@ Open these files in the repository to see each pattern in context:
 - Global → Shared (TMA load) block partition ``bGS_*``:
 
   - ``bGS_gC``, ``bGS_sC``
-  - ``CuTeDSL/cute/blackwell/efc/common_efc.py`` (row/column broadcast prologue building the C-like input for EVT)
+  - ``CuTeDSL/helpers/efc/dense_gemm/_operation.py`` (supplemental epilogue tensors staged through shared memory by TMA)
 
 - Attention Q/K/V/P/O families and ``_qdl`` / ``_kdl`` / ``_dkl`` axis suffixes:
 
