@@ -7231,7 +7231,22 @@ def movmatrix_trans(
     loc: ir.Location | None = None,
     ip: ir.InsertionPoint | None = None,
 ) -> Int32:
-    """Wrapper over ``nvvm.movmatrix`` for ``movmatrix.sync.aligned.m8n8.trans.b16``."""
+    """Wrapper over ``nvvm.movmatrix`` for ``movmatrix.sync.aligned.m8n8.trans.b16``.
+
+    Transposes an 8x8 matrix of 16-bit elements held across a warp.
+
+    Before and after, lane ``4 * g + t`` holds row ``g``, columns ``2 * t`` (low
+    16 bits) and ``2 * t + 1`` (high 16 bits). This is the layout of an 8x8 tile
+    of an ``mma.sync`` fragment, so the result is the transposed tile's fragment
+    with no trip through shared memory. Every lane of the warp must execute it.
+
+    See https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-movmatrix-instruction
+
+    :param src: this lane's two elements, packed in an Int32
+    :type src: int | Int32 | Uint32
+    :return: this lane's two elements of the transposed matrix
+    :rtype: Int32
+    """
     return _cutlass.Int32(
         _nvvm.movmatrix(
             _cutlass.Int32(src),

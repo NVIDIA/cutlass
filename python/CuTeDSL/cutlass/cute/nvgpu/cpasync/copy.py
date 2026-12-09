@@ -183,6 +183,11 @@ class CopyG2SOp(CopyOp):
     def __init__(
         self, cache_mode: LoadCacheMode_ | LoadCacheMode = LoadCacheMode_.ALWAYS
     ):
+        if isinstance(cache_mode, LoadCacheMode):
+            _warn_deprecated(
+                "cute.nvgpu.cpasync.LoadCacheMode is deprecated, use cute.nvgpu.LoadCacheMode instead",
+                user_input=True,
+            )
         super().__init__()
         object.__setattr__(
             self,

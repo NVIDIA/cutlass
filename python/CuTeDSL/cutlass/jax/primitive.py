@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 import logging
 import operator
 from typing import Any, Callable, Literal, Sequence
+from cutlass.base_dsl.common import _warn_deprecated
 
 import jax
 import jax.extend
@@ -297,12 +298,20 @@ def cutlass_call(
         raise ValueError(
             "input_spec and input_mode can not both be set. Use input_spec only as input_mode is deprecated."
         )
+    if input_mode is not None:
+        _warn_deprecated(
+            "cutlass.jax.cutlass_call(input_mode=) is deprecated; use input_spec= instead."
+        )
     if input_mode:
         input_spec = input_mode
 
     if output_spec and output_mode:
         raise ValueError(
-            "input_spec and input_mode can not both be set. Use input_spec only as input_mode is deprecated."
+            "output_spec and output_mode can not both be set. Use output_spec only as output_mode is deprecated."
+        )
+    if output_mode is not None:
+        _warn_deprecated(
+            "cutlass.jax.cutlass_call(output_mode=) is deprecated; use output_spec= instead."
         )
     if output_mode:
         output_spec = output_mode

@@ -1021,6 +1021,7 @@ class TVMFFIJitCompiledFunctionBase(CudaDialectJitCompiledFunction):
         enable_pic: bool,
         export_only_tvm_ffi_symbols: bool,
         preserve_module_initializer: bool,
+        host_cpu: Optional[str] = None,
     ) -> bytes:
         if self.host_target.value:
             raise DSLUserCodeError(DiagId.CONFIG_INCOMPATIBLE_FLAGS)
@@ -1043,6 +1044,17 @@ class TVMFFIJitCompiledFunctionBase(CudaDialectJitCompiledFunction):
         rename_tvm_ffi_function(mod, self.function_name, function_name)
         if export_only_tvm_ffi_symbols:
             _inplace_hide_symbols(mod, lambda x: not x.startswith("__tvm_ffi"))
+
+        if host_cpu is not None:
+            if not host_cpu.strip():
+                raise ValueError("host_cpu must be a non-empty LLVM CPU name")
+            with mod.context:
+                for op in mod.body.operations:
+                    if op.name == "llvm.func":
+                        op.attributes["target_cpu"] = ir.StringAttr.get(host_cpu)
+                        op.attributes["target_features"] = ir.Attribute.parse(
+                            "#llvm.target_features<[]>"
+                        )
 
         return _aot_support.export_module_to_bytes(
             mod, format=object_format, opt_level=3, enable_pic=enable_pic
@@ -1073,6 +1085,7 @@ class TVMFFIJitCompiledFunctionBase(CudaDialectJitCompiledFunction):
         *,
         enable_pic: bool = True,
         export_only_tvm_ffi_symbols: bool = False,
+        host_cpu: Optional[str] = None,
     ) -> None:
         """Export the TVM FFI function to an object file.
 
@@ -1080,6 +1093,9 @@ class TVMFFIJitCompiledFunctionBase(CudaDialectJitCompiledFunction):
         :param function_name: The name of the function to export.
         :param enable_pic: Whether to enable PIC relocation needed for shared library loading.
         :param export_only_tvm_ffi_symbols: Only export TVM FFI symbols (hide all others).
+        :param host_cpu: LLVM CPU name within the current host architecture,
+            e.g. "x86-64" for portable exports. Clears inherited CPU features;
+            the GPU target is unchanged. None preserves build-host specialization.
         """
         assert function_name is not None
         out_bytes = self._export_to_bytes(
@@ -1088,6 +1104,7 @@ class TVMFFIJitCompiledFunctionBase(CudaDialectJitCompiledFunction):
             enable_pic=enable_pic,
             export_only_tvm_ffi_symbols=export_only_tvm_ffi_symbols,
             preserve_module_initializer=False,
+            host_cpu=host_cpu,
         )
 
         with open(object_file_path, "wb") as f:

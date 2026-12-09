@@ -14,6 +14,7 @@ from typing import Type, Optional, Union
 from cutlass._mlir.dialects import cute_nvgpu as _cute_nvgpu_ir
 from cutlass._mlir import ir
 from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.base_dsl.common import _deprecated
 from cutlass._mlir.dialects import (
     lir as cutlass_lir,
     cute as _cute_ir,
@@ -284,6 +285,10 @@ def tma_load(
 
 
 @dsl_user_op
+@_deprecated(
+    "tma_load_multicast is deprecated; use tma_load with a multicast "
+    "tma_operation_type, vmnk_layout and multicast_mode instead."
+)
 def tma_load_multicast(
     src: cute.Tensor,
     dst: cute.Tensor,

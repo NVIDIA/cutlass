@@ -3473,14 +3473,13 @@ class DiagId(_DiagMixin, enum.Enum):
         ),
     )
     TYPE_DYNAMIC_EXPR_UNSUPPORTED = (
-        "A value carried through this `{body_name}` is a plain {meta} (a `{py_type}`) "
-        "that cannot be turned into a {staged}, so the `{body_name}` cannot run at "
-        "run time.",
+        "The compiler cannot use {value} as a {staged} in this `{body_name}`.",
         (
-            "Make it a {staged} before the `{body_name}`, e.g. Int32(...), "
-            "Float32(...), or Boolean(...).",
-            "Or keep the `{body_name}` fully compile-time with `range_constexpr(...)` "
-            "/ `const_expr(...)` so the value can stay a {meta}.",
+            "To use `{py_type}` in runtime control flow (for/while/if), "
+            "implement the `DynamicExpression` protocol (`__extract_mlir_values__` and "
+            "`__new_from_mlir_values__`).",
+            "If the for/while/if only works on compile-time data, make it compile-time "
+            "with `range_constexpr(...)` / `const_expr(...)`.",
         ),
     )
     TYPE_ITER_ARGS_INVALID = (

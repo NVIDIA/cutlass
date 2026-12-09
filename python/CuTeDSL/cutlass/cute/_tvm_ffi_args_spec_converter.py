@@ -18,7 +18,7 @@ from cutlass.base_dsl.common import DSLRuntimeError
 from cutlass.base_dsl.typing import TypedPointer
 from cutlass.base_dsl.utils.tree_utils import is_constexpr_field
 from cutlass.cutlass_dsl import is_cute_algebra_type
-from cutlass.experimental.cuda.graph.runtime import _FakeGraph, _FakeGraphNode
+from cutlass.runtime import _FakeGraph, _FakeGraphNode
 from .runtime import _FakeStream
 from .typing import Tensor, Pointer, SymInt, SymBool
 from .typing import (

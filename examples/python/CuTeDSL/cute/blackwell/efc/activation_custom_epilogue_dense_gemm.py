@@ -36,11 +36,18 @@ from typing_extensions import override
 import torch
 
 import cutlass
-import cutlass.cute.testing as testing
-import cutlass.torch as cutlass_torch
 
-from common_dense_gemm_efc import DenseGemmEFC
-from common_efc import ACTIVATION_FUNCTIONS
+# Make the `helpers.*` package resolvable for direct `python <file>.py`
+# invocation; under pytest the test conftest already extends sys.path.
+import os
+import sys
+
+if __name__ == "__main__":
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    sys.path.insert(0, os.path.join(current_dir, "../../.."))
+
+from helpers.efc.dense_gemm.sm100 import DenseGemmEFC
+from helpers.efc import ACTIVATION_FUNCTIONS
 
 """
 A high-performance persistent batched dense GEMM with activation functions in custom epilogue fusion
@@ -65,10 +72,10 @@ Tensor dimensions:
 
 This GEMM kernel supports the following features:
     - Utilizes Tensor Memory Access (TMA) for efficient memory operations
-    - Utilizes Blackwell's tcgen05.mma for matrix multiply-accumulate (MMA) operations (including 2cta mma instructions)
+    - Utilizes Blackwell's tcgen05.mma for matrix multiply-accumulate (MMA) operations (including 2CTA MMA instructions)
     - Implements TMA multicast with cluster to reduce L2 memory traffic
-    - Supports persistent tile scheduling to better overlap memory load/store with mma between tiles
-    - Supports warp specialization to avoid explicit pipelining between mainloop load and mma
+    - Supports persistent tile scheduling to better overlap memory load/store with MMA across tiles
+    - Supports warp specialization to avoid explicit pipelining between mainloop load and MMA
     - Uses Epilogue Fusion Configuration (EFC) to define custom epilogue operations with activation functions
 
 Supported activation functions:
@@ -134,7 +141,7 @@ Constraints:
 * Cluster shape M/N must be positive and power of 2, total cluster size <= 16
 * Cluster shape M must be multiple of 2 if use_2cta_instrs=True
 * The contiguous dimension of all tensors must be at least 16 bytes aligned,
-  i.e, number of elements is a multiple of 4, 8, and 16 for TFloat32,
+  i.e., number of elements is a multiple of 4, 8, and 16 for TFloat32,
   Float16/BFloat16, and Int8/Uint8/Float8, respectively.
 * OOB tiles are not allowed when TMA store is disabled
 """
@@ -147,7 +154,7 @@ class DenseGemmActivation(DenseGemmEFC):
     Ada FP8 GEMM that:
     - Reads from input tensor C (source)
     - Writes to output tensors Aux (auxiliary, pre-activation) and D (final, post-activation)
-    - Performs: Aux = alpha * accumulator + beta * C + bias
+    - Performs: Aux = (alpha * scale_a * scale_b) * accumulator + (beta * scale_c) * C + bias
                 D = activation(Aux)
 
     The class provides CLI argument parsing and tensor creation for the
@@ -164,6 +171,7 @@ class DenseGemmActivation(DenseGemmEFC):
         cluster_shape_mn,
         epilogue_fn,
         activation_name,
+        **kwargs,
     ):
         """Initialize the GEMM with activation epilogue.
 
@@ -174,6 +182,7 @@ class DenseGemmActivation(DenseGemmEFC):
         :param cluster_shape_mn: Cluster shape (M, N)
         :param epilogue_fn: Epilogue function to use
         :param activation_name: Name of the activation function
+        :param kwargs: Forwarded to :class:`DenseGemmEFC`
         """
         super().__init__(
             acc_dtype,
@@ -182,6 +191,7 @@ class DenseGemmActivation(DenseGemmEFC):
             mma_tiler_mn,
             cluster_shape_mn,
             epilogue_fn,
+            **kwargs,
         )
         self.activation_name = activation_name
 
@@ -271,6 +281,9 @@ class DenseGemmActivation(DenseGemmEFC):
         std_args = super().create_arguments(
             l, m, n, k, a_major, b_major, cd_major, ab_dtype
         )
+
+        # Import lazily to avoid a strong dependency on PyTorch.
+        import cutlass.torch as cutlass_torch
 
         # Create C tensor (source for epilogue)
         c_torch_cpu = cutlass_torch.matrix(l, m, n, cd_major == "m", c_dtype)
@@ -375,15 +388,15 @@ class DenseGemmActivation(DenseGemmEFC):
 
     @staticmethod
     def format_as_cli_args(
-        mnkl: typing.Tuple[int, int, int, int],
+        mnkl: tuple[int, int, int, int],
         ab_dtype: typing.Type[cutlass.Numeric],
         acc_dtype: typing.Type[cutlass.Numeric],
         epi_dtype: typing.Type[cutlass.Numeric],
         a_major: str,
         b_major: str,
         cd_major: str,
-        mma_tiler_mn: typing.Tuple[int, int],
-        cluster_shape_mn: typing.Tuple[int, int],
+        mma_tiler_mn: tuple[int, int],
+        cluster_shape_mn: tuple[int, int],
         use_2cta_instrs: bool,
         c_dtype: typing.Type[cutlass.Numeric],
         aux_dtype: typing.Type[cutlass.Numeric],
@@ -397,6 +410,10 @@ class DenseGemmActivation(DenseGemmEFC):
         activation: str,
         leaky_relu_alpha: float,
         tolerance: float,
+        warmup_iterations: int = 0,
+        iterations: int = 1,
+        skip_ref_check: bool = False,
+        use_cold_l2: bool = False,
     ) -> str:
         """Format test parameters as CLI arguments for activation_custom_epilogue_dense_gemm.py
 
@@ -421,6 +438,10 @@ class DenseGemmActivation(DenseGemmEFC):
             cluster_shape_mn,
             use_2cta_instrs,
             tolerance,
+            warmup_iterations=warmup_iterations,
+            iterations=iterations,
+            skip_ref_check=skip_ref_check,
+            use_cold_l2=use_cold_l2,
         )
 
         # Add epilogue-specific arguments
@@ -484,7 +505,7 @@ def create_epilogue_function(activation_name: str):
 
 
 def run(
-    mnkl: typing.Tuple[int, int, int, int],
+    mnkl: tuple[int, int, int, int],
     ab_dtype: typing.Type[cutlass.Numeric],
     acc_dtype: typing.Type[cutlass.Numeric],
     epi_dtype: typing.Type[cutlass.Numeric],
@@ -502,13 +523,16 @@ def run(
     scale_c: float,
     activation: str,
     leaky_relu_alpha: float,
-    mma_tiler_mn: typing.Tuple[int, int],
-    cluster_shape_mn: typing.Tuple[int, int],
+    mma_tiler_mn: tuple[int, int],
+    cluster_shape_mn: tuple[int, int],
     use_2cta_instrs: bool,
     tolerance: float,
-    warmup_iterations: int = 3,
-    iterations: int = 100,
+    warmup_iterations: int = 0,
+    iterations: int = 1,
     skip_ref_check: bool = False,
+    use_cold_l2: bool = False,
+    swizzle_size: int = 1,
+    raster_along: str = "m",
 ):
     """Run GEMM with activation function in epilogue.
 
@@ -537,6 +561,7 @@ def run(
     :param warmup_iterations: Number of warmup iterations
     :param iterations: Number of benchmark iterations
     :param skip_ref_check: Whether to skip reference check
+    :param use_cold_l2: Use circular buffer tensor sets to ensure L2 cold cache
     """
     print("Running Blackwell Persistent Dense GEMM test with:")
     print(f"mnkl: {mnkl}")
@@ -550,6 +575,7 @@ def run(
     print(f"Warmup iterations: {warmup_iterations}")
     print(f"Iterations: {iterations}")
     print(f"Skip reference checking: {skip_ref_check}")
+    print(f"Use cold L2: {use_cold_l2}")
     print("Epilogue:")
     print(f"\t{c_dtype = !s}, {aux_dtype = !s}, {d_dtype = !s}")
     print(f"\t{alpha = }, {beta = }, {bias = }")
@@ -581,6 +607,8 @@ def run(
         cluster_shape_mn,
         epilogue_fn,
         activation,
+        swizzle_size=swizzle_size,
+        raster_along=raster_along,
     )
 
     (
@@ -658,26 +686,62 @@ def run(
         leaky_relu_alpha,
     )
 
-    # TODO: unify with modern way to do benchmarking.
-    exec_time = testing.benchmark(
-        compiled_gemm,
-        kernel_arguments=testing.JitArguments(
-            a_tensor,
-            b_tensor,
+    # Generate fresh tensors for benchmarking to avoid overwriting the
+    # original results validated by the reference check.
+    workspace_count = 1
+    if use_cold_l2:
+        one_workspace_bytes = (
+            a_torch_cpu.numel() * a_torch_cpu.element_size()
+            + b_torch_cpu.numel() * b_torch_cpu.element_size()
+            + c_torch_gpu.numel() * c_torch_gpu.element_size()
+            + aux_torch_gpu.numel() * aux_torch_gpu.element_size()
+            + d_torch_gpu.numel() * d_torch_gpu.element_size()
+        )
+        workspace_count = cutlass.testing.get_workspace_count(
+            one_workspace_bytes, warmup_iterations, iterations
+        )
+
+    def generate_tensors():
+        tensors = gemm.create_arguments(
+            l,
+            m,
+            n,
+            k,
+            a_major,
+            b_major,
+            cd_major,
+            ab_dtype,
+            c_dtype,
+            aux_dtype,
+            d_dtype,
+        )
+        # Extract only the CuTe tensors.
+        a, b = tensors[0], tensors[1]
+        c, aux, d = tensors[4], tensors[7], tensors[10]
+        args = cutlass.testing.JitArguments(
+            a,
+            b,
             current_stream,
-            # Here are the supplemental arguments in the same order as for the
-            # epilogue configuration function.
-            c_tensor,
-            aux_tensor,
+            # Here are the supplemental arguments in the same order as for
+            # the epilogue configuration function.
+            c,
+            aux,
             alpha,
             beta,
             bias,
             scale_a,
             scale_b,
             scale_c,
-            d_tensor,
+            d,
             leaky_relu_alpha,
-        ),
+        )
+        args.add_to_scope(list(tensors))
+        return args
+
+    exec_time = cutlass.testing.benchmark(
+        compiled_gemm,
+        workspace_generator=generate_tensors,
+        workspace_count=workspace_count,
         stream=current_stream,
         warmup_iterations=warmup_iterations,
         iterations=iterations,
@@ -743,12 +807,11 @@ if __name__ == "__main__":
             args.warmup_iterations,
             args.iterations,
             args.skip_ref_check,
+            args.use_cold_l2,
+            swizzle_size=args.swizzle_size,
+            raster_along=args.raster_order,
         )
-        print("\n" + "=" * 80)
-        print(
-            f"PASS - {args.activation.upper()} activation test completed successfully!"
-        )
-        print("=" * 80 + "\n")
+        print("PASS")
     except Exception as exc:
         traceback.print_exception(exc)
         raise

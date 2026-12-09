@@ -3,7 +3,7 @@
 
 # CUTLASS 4.9.0
 
-_CUTLASS 4.9.0 - Nov. 2026_
+_CUTLASS 4.9.0 - Dec. 2026_
 
 CUTLASS is a collection of abstractions for implementing high-performance matrix-matrix multiplication (GEMM)
 and related computations at all levels and scales within CUDA. It incorporates strategies for
@@ -46,6 +46,7 @@ To get started quickly - please refer :
 # What's New in CUTLASS 4.9
 ## CuTe DSL
 * New features:
+  - CuTe DSL now supports Windows ARM64
   - Additional Rubin support focused on low-latency kernels and FP6 throughput.
     - C++ adds support for TMA load with validity reporting.
     - CuTe DSL/CuTe DSL extensions adds support for TMA loads with validity reporting and 2:4 structured sparsity for FP4 MMA.
@@ -69,6 +70,9 @@ To get started quickly - please refer :
     - Tensors using direct global-memory transport no longer require the problem size to be a multiple of the tile shape.
     - Shared-memory and tensor-memory capacities are queried for the compilation target.
     - Not listed in earlier release notes: per-tensor transport selection for `tensor.load()` / `tensor.store()` (TMA, direct global-memory access since 4.6, `cp.async` load since 4.7) and reductions with `tensor.reduce(value, op=...)` (scalar since 4.6, per-row and per-column since 4.7).
+  - Experimental support for LTOIR based linking in CuTeDSL
+    - LTOIR linking in CuTeDSL is supported in both 12.9 and 13.4 versions of the wheel for Linux.
+    - LTOIR linking in CuTeDSL is not currently supported on Windows.
 
 * New example kernels added:
  - CuTe DSL:
@@ -91,6 +95,7 @@ To get started quickly - please refer :
   - CUTLASS Primitives' `tensormap_replace` now keeps device-side TMA descriptor updates safe when a descriptor is shrunk below its original extent (e.g. grouped GEMM) and fixes a possible illegal memory access on Blackwell/Rubin.  This behavior can be opted out by specifying `keep_oob_fetch_window=True`. See https://docs.nvidia.com/datacenter/tesla/tesla-release-notes-595-91-07/index.html#known-issues for more details on the known `cuTensorMapEncodeTiled` bug.
   - EFC `gelu` now uses the erf form and matches `torch.nn.functional.gelu`; it previously used the tanh approximation. `silu` and `gelu` evaluate narrow inputs in Float32 and round once, which fixes inaccurate float16 results.
   - EFC reductions now fold and accumulate in the destination tensor's data type, which must be 32-bit wide.
+  - TMA descriptor prefetches on CuTe atoms are no longer hoisted the CuTe extensions compiler. The dynamic stride folding issue is still a known issue.
 
 * Documentation updates:
     - Updated the CUTLASS Python [deprecation policy](https://docs.nvidia.com/cutlass/latest/media/docs/pythonDSL/deprecation.html). A deprecated API is now removed no earlier than four minor releases after the release that deprecated it, instead of the following minor release. Breaking changes (e.g. removing an API without an alternative) will only occur at a major version change.
@@ -121,18 +126,19 @@ To get started quickly - please refer :
    x = prims.mul_packed_f16x2_f16x2_bf16x2(2.0, b)  # x is wrong
    ```
   - `cute.tile_to_shape` and similar layout algebra may have dynamic strides folded to 0 when the shape is 1 within device code and not within host code. Previously this kind of folding behaviour was default in the CuTe extensions compiler, but did not occur in CuTe programs. Users should avoid relying on strides of modes whos extents could fold in this way or opt out of the CuTe extension compiler for effected programs with `compiled = cute.compile[cute.DisableCuteExtCompile](launch_fn, *args)` or `CUTE_DSL_USE_EXTENSION_COMPILER=0 python your_program.py` see the known issues document for more information.
-  - TMA descriptor prefetches on CuTe atoms will be hoisted to warp 0. To opt out use `compiled = cute.compile[cute.DisableCuteExtCompile](launch_fn, *args)` or `CUTE_DSL_USE_EXTENSION_COMPILER=0 python your_program.py`. The team is actively working towards a fix by 4.9.0.
 
 * This release has been tested against the following packages:
-  - FlashAttention: [main (2ed4a1f)](https://github.com/Dao-AILab/flash-attention/commit/2ed4a1f0fc0e36a6ca7b861bfbf86ebb82c4c592)
-  - Quack: [main (bb0e6b22)](https://github.com/Dao-AILab/quack/commit/bb0e6b220f6b9ee6b36a638d3d6c6150d52db8d8)
-  - FlashInfer: [main (7e88829)](https://github.com/flashinfer-ai/flashinfer/commit/7e8882906592c1fba598b5683e8e257dff72a21f)
-  - cuDNN-Frontend: [develop (a45daec)](https://github.com/NVIDIA/cudnn-frontend/commit/a45daecfc36bf4de6b470e251ab8120f60cff1cd)
+  - FlashAttention: [main (b038b49)](https://github.com/Dao-AILab/flash-attention/commit/b038b4974f26ba3bc8ab3c8b840c60b0432ce39b)
+  - Quack: [main (f1ce94e3)](https://github.com/Dao-AILab/quack/commit/f1ce94e35573eac6bce742c0f1562ab1db15079c)
+  - FlashInfer: [main (51e5803)](https://github.com/flashinfer-ai/flashinfer/commit/51e580305928e2cceee6798125232b01f39d7382)
+  - cuDNN-Frontend: [develop (8ffa689)](https://github.com/NVIDIA/cudnn-frontend/commit/8ffa6899154f737bcb7dec6fe077062ad6583d25)
   - PyTorch: [main (ca883d5)](https://github.com/pytorch/pytorch/commit/ca883d596dd5c0ce182976ed979d69d167ad706c)
-  - TensorRT-LLM: [main (43f8f70)](https://github.com/NVIDIA/TensorRT-LLM/commit/43f8f70da6415a3b06f91f9ebaa4fb7611ab62cc)
+  - TensorRT-LLM: [main (ab2dfeb)](https://github.com/NVIDIA/TensorRT-LLM/commit/ab2dfeba8e694fecaf34931c552442e4497a75dd)
+  - vLLM: [main (97245ef)](https://github.com/vllm-project/vllm/commit/97245ef4e5764a99ab2933bffe71f907fcedaadb)
 
 ## CUTLASS Operator API
 - **CUTLASS Operator API v0.4.0**
+
 
 * **cutlass_profiler is now available for CUTLASS Python.**
 
@@ -186,14 +192,11 @@ To get started quickly - please refer :
     universal tile scheduling, mixed cluster shapes, and other optimizations.
   - MXFP8 Blackwell GEMMs also support custom epilogues through a baseline
     persistent operator.
-  - A gated activation pairs two accumulator elements into one result: ``B``
-    interleaves the gate (even N indices) and up (odd N indices) projections,
-    and ``out`` has half of B's N.
   - Reduction destinations must be 32-bit wide (e.g. ``torch.float32``); no
     operator is offered for a narrower destination.
   - ``gelu`` now uses the erf form, matching ``torch.nn.functional.gelu``, and
     ``silu`` and ``gelu`` evaluate narrow inputs in FP32 and round once, so
-    results can differ slightly from 0.3.0.
+    results can have rounding differences from 0.3.0.
 
 * **Compile without a GPU and control occupancy.** Operators now defer compile-time GPU
   queries, allowing GPU-free compilation with fake tensors. At

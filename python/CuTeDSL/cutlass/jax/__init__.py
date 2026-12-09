@@ -15,6 +15,7 @@ import logging
 import sys
 import warnings
 
+from cutlass.base_dsl.common import _warn_deprecated
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +173,11 @@ def __getattr__(name: str):
     module_name, attribute = target
     module = importlib.import_module(module_name, __name__)
     value = module if attribute is None else getattr(module, attribute)
+    if name == "TensorMode":
+        _warn_deprecated(
+            "cutlass.jax.TensorMode is deprecated; use cutlass.jax.TensorSpec instead."
+        )
+        return value
     globals()[name] = value
     return value
 

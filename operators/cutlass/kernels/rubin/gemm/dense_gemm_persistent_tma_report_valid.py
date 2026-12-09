@@ -29,6 +29,7 @@
 from typing import Optional, Tuple, Type, Union, Literal
 
 import cuda.bindings.driver as cuda
+import cuda.bindings.runtime as cuda_runtime
 
 import cutlass
 import cutlass.cute as cute
@@ -58,6 +59,9 @@ def bmm(
     pdl_early_start: cutlass.Constexpr,
     check_b_valid: cutlass.Constexpr,
     eager_launch_next: cutlass.Constexpr,
+    programmatic_event: Union[cuda_runtime.cudaEvent_t, cuda.CUevent, None] = None,
+    programmatic_event_flags: cutlass.Constexpr[int] = 0,
+    programmatic_event_trigger_at_block_start: cutlass.Constexpr[bool] = False,
     epilogue_op: cutlass.Constexpr = lambda x: x,
 ):
     def add_batch_mode(tensor: cute.Tensor) -> cute.Tensor:
@@ -89,6 +93,9 @@ def bmm(
         pdl_early_start,
         check_b_valid,
         eager_launch_next,
+        programmatic_event,
+        programmatic_event_flags,
+        programmatic_event_trigger_at_block_start,
         epilogue_op,
     )
 
@@ -314,6 +321,9 @@ class SM107ReportValidGemmKernel(BlackwellPersistentDenseGemmKernel):
         pdl_early_start: cutlass.Constexpr,
         check_b_valid: cutlass.Constexpr,
         eager_launch_next: cutlass.Constexpr,
+        programmatic_event: Union[cuda_runtime.cudaEvent_t, cuda.CUevent, None] = None,
+        programmatic_event_flags: cutlass.Constexpr[int] = 0,
+        programmatic_event_trigger_at_block_start: cutlass.Constexpr[bool] = False,
         epilogue_op: cutlass.Constexpr = lambda x: x,
     ):
         # Setup static attributes before smem/grid/tma computation
@@ -453,6 +463,9 @@ class SM107ReportValidGemmKernel(BlackwellPersistentDenseGemmKernel):
             cluster=(*self.cluster_shape_mn, 1),
             stream=stream,
             use_pdl=pdl_early_start,
+            programmatic_event=programmatic_event,
+            programmatic_event_flags=programmatic_event_flags,
+            programmatic_event_trigger_at_block_start=programmatic_event_trigger_at_block_start,
         )
         return
 
@@ -1075,7 +1088,10 @@ class SM107ReportValidGemmKernel(BlackwellPersistentDenseGemmKernel):
                     full_phase = cutlass.Int32(0)
 
                     retry_stage_idx = 0
-                    while retry_stage_idx != -1:
+                    # The protocol sends nonnegative stage indices or -1 to exit.
+                    # Use >= 0 for both guards: with != -1, NVVM/PTXAS can produce
+                    # extra divergence handling in this 2CTA kernel.
+                    while retry_stage_idx >= 0:
                         cute.arch.mbarrier_wait(full_mbar_ptr, full_phase)
                         full_phase ^= 1
                         retry_stage_idx = local_coord_ptr[0]
@@ -1092,7 +1108,7 @@ class SM107ReportValidGemmKernel(BlackwellPersistentDenseGemmKernel):
                             relaxed=True,
                         )
 
-                        if retry_stage_idx != -1:
+                        if retry_stage_idx >= 0:
                             retry_gX_slice = tBgB[
                                 (None, retry_coord_n, None, retry_coord_l)
                             ]

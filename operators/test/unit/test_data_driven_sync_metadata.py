@@ -28,8 +28,18 @@
 
 
 import pytest
+import torch
+from cuda.bindings import runtime as cuda_runtime
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from cutlass.operators.arch import TargetSm
+from cutlass.operators.arguments import (
+    EarlyLaunchDependent,
+    GemmArguments,
+    GemmPerformanceControls,
+    PDLProgrammaticEvent,
+    ProgrammaticDependentLaunchControl,
+)
 from cutlass.operators.arguments.data_driven_sync import (
     DataDrivenSyncConsumer,
     DataDrivenSyncControls,
@@ -39,6 +49,9 @@ from cutlass.operators.metadata.design.data_driven_sync import (
     DataDrivenSyncConsumerMetadata,
     DataDrivenSyncMetadata,
     DataDrivenSyncProducerMetadata,
+)
+from cutlass.operators.providers.cutedsl.gemm.sm107_dense_gemm_data_driven_sync import (
+    Sm107DenseGemmDataDrivenSyncOperator,
 )
 
 # ---------------------------------------------------------------------------
@@ -309,3 +322,94 @@ def test_consumer_mismatched_consumed_operands_fails():
     status = metadata.supports(controls, _ANY_SM)
 
     assert not status, f"Expected False, got {status}"
+
+
+# ---------------------------------------------------------------------------
+# Sm107DenseGemmDataDrivenSyncOperator programmatic-event tests
+# ---------------------------------------------------------------------------
+
+
+def _producer_args_with_event(
+    assert_user_will_prefill: bool, trigger_at_block_start: bool
+) -> GemmArguments:
+    """Return f16 producer arguments over fake tensors that request a programmatic event."""
+    with FakeTensorMode():
+        A = torch.empty((1, 256, 256), device="cuda", dtype=torch.float16)
+        B = torch.empty((1, 16, 256), device="cuda", dtype=torch.float16)
+        out = torch.empty((1, 16, 256), device="cuda", dtype=torch.float16)
+    return GemmArguments(
+        A=A,
+        B=B.transpose(-1, -2),
+        out=out.transpose(-1, -2),
+        accumulator_type=torch.float32,
+        performance=GemmPerformanceControls(
+            data_driven_sync=DataDrivenSyncControls(
+                producer=DataDrivenSyncProducer(
+                    assert_user_will_prefill=assert_user_will_prefill
+                )
+            ),
+            pdl=ProgrammaticDependentLaunchControl(
+                early_launch_dependent=EarlyLaunchDependent(
+                    pdl_programmatic_event=PDLProgrammaticEvent(
+                        programmatic_event=cuda_runtime.cudaEvent_t(1),
+                        programmatic_event_trigger_at_block_start=trigger_at_block_start,
+                    )
+                )
+            ),
+        ),
+    )
+
+
+def _matching_producers(args: GemmArguments) -> list:
+    """Return the data-driven sync Operators that discovery would return for ``args`` on sm107a."""
+    target_sm = TargetSm("107a")
+    operators = Sm107DenseGemmDataDrivenSyncOperator.generate_operators(
+        metadata_filter=lambda metadata: bool(
+            metadata.supports(args, target_sm=target_sm)
+        ),
+        target_sm=target_sm,
+        args=args,
+    )
+    return [operator for operator in operators if operator.supports(args, target_sm)]
+
+
+def test_block_start_event_rejected_for_sentinel_prefilling_producer():
+    """A block-start programmatic event fires before the producer writes its sentinel prefill.
+
+    Generation must not offer a sentinel-prefilling producer for it, and ``supports``
+    must reject one that was selected for a kernel-triggered event.
+    """
+    block_start = _producer_args_with_event(
+        assert_user_will_prefill=False, trigger_at_block_start=True
+    )
+    assert _matching_producers(block_start) == []
+
+    kernel_trigger = _producer_args_with_event(
+        assert_user_will_prefill=False, trigger_at_block_start=False
+    )
+    producers = _matching_producers(kernel_trigger)
+    assert producers
+    assert all(
+        operator.metadata.design.data_driven_sync.producer.output_sentinel_prefill
+        for operator in producers
+    )
+    status = producers[0].supports(block_start, TargetSm("107a"))
+    assert not status
+    assert "block start" in str(status.error)
+
+
+def test_block_start_event_allowed_when_user_prefills():
+    """A block-start event still matches producers that leave the prefill to the caller.
+
+    The intermediate already holds the sentinel before the launch, so producers that do
+    not write it themselves stay valid; sentinel-prefilling producers are still rejected.
+    """
+    args = _producer_args_with_event(
+        assert_user_will_prefill=True, trigger_at_block_start=True
+    )
+    producers = _matching_producers(args)
+    assert producers
+    assert not any(
+        operator.metadata.design.data_driven_sync.producer.output_sentinel_prefill
+        for operator in producers
+    )

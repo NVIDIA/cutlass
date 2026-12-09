@@ -39,6 +39,9 @@ class DataDrivenSyncControls:
     outputs before the producer operator has completed. The controls may request a
     producer role, a consumer role, or both.
 
+    Data-driven synchronization is also known as fine-grained synchronization:
+        https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/fine-grained-synchronization.html
+
     Using data-driven synchronization requires additional launch configuration by the user.
     See the data-driven synchronization example notebook for more details.
 

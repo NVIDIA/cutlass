@@ -3077,7 +3077,8 @@ class SM107MmaMXF4NVF4BlockScaledSparseOp(BlockScaledSparseMmaOp):
             FloatNV8E5M3FNU,
         ]:
             raise DSLUserCodeError(
-                "expects the 'sf_dtype' Op parameter to be one of Float8E8M0FNU, Float8E4M3FN"
+                "expects the 'sf_dtype' Op parameter to be one of Float8E8M0FNU, Float8E4M3FN, "
+                "or FloatNV8E5M3FNU",
             )
         if self.sf_vec_size not in [32, 64]:
             raise DSLUserCodeError(

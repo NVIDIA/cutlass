@@ -80,6 +80,7 @@ from typing import Any, List, Optional, Tuple, Union, cast
 import cutlass
 import cutlass.cute as cute
 from cutlass import base_dsl
+from cutlass.base_dsl.common import _deprecated
 from cutlass.cute.arch.constants import WARP_SIZE
 from cutlass.cutlass_dsl import CuTeDSL, Int32, if_generate
 from cutlass.pipeline import CooperativeGroup, MbarrierLayout
@@ -604,6 +605,9 @@ class SmemAllocator(_LayoutAllocator):
             addrspace=3,
         )
 
+    @_deprecated(
+        "SmemAllocator.get_typed_ptr is deprecated; use get() or get_as_type() instead."
+    )
     def get_typed_ptr(self, alloc: SmemAllocation, dtype: Any, count: int = 1) -> Any:
         """Deprecated: use ``get()`` or ``get_as_type()`` instead."""
         return self.get_as_type(alloc, dtype, count)

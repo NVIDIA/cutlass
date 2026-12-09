@@ -14,3 +14,4 @@ Guides
   Autotuning with the DSL <guides/autotuning_gemm.rst>
   Ahead-of-Time (AOT) Compilation <guides/ahead_of_time_compilation.rst>
   TVM FFI Compilation <guides/tvm_ffi_compilation.rst>
+  Epilogue Fusion Configuration (EFC) <guides/epilogue_fusion_configuration.rst>

@@ -2291,25 +2291,27 @@ class _ArrayImpl(Generic[DSLGenericType]):
             return idx_without_align, alignment
         return idx, None
 
-    @staticmethod
     def _accumulate_offset(
+        self,
         linear_offset: Union[int, "Int32", "Int64"],
         term: Union[int, "Int32", "Int64"],
-        dim_stride: int,
+        dim_stride: Union[int, "Int32", "Int64"],
     ) -> Union[int, "Int32", "Int64"]:
         """Add ``term * dim_stride`` to ``linear_offset``, widening as needed.
 
-        Mirrors the int / Int64 / Int32 promotion ladder previously inlined in both
-        the slice and integer-index branches of ``_subpointer_from_index``: a
-        Python-int term adds in place; an Int64 term widens the running offset to
-        Int64; an Int32 term widens a plain-int running offset to Int32.
+        Match _gep's 64-bit global/generic address arithmetic before multiplying.
+        Keep static terms folded in Python and existing shared/local promotion rules.
         """
-        if isinstance(term, int):
+        is_64bit_addrspace = self._addrspace in (
+            AddressSpace.generic.value,
+            AddressSpace.gmem.value,
+        )
+        if isinstance(term, int) and (
+            isinstance(dim_stride, int) or not is_64bit_addrspace
+        ):
             return linear_offset + term * dim_stride
-        elif isinstance(term, Int64):
-            if isinstance(linear_offset, (int, Int32)):
-                linear_offset = Int64(linear_offset)
-            return linear_offset + term * Int64(dim_stride)
+        elif is_64bit_addrspace or isinstance(term, Int64):
+            return Int64(linear_offset) + Int64(term) * Int64(dim_stride)
         else:  # Int32
             if isinstance(linear_offset, int):
                 linear_offset = Int32(linear_offset)
@@ -3725,7 +3727,8 @@ class Array(Generic[DSLGenericType]):
             syncscope: Synchronization scope for atomic operations.
 
         Returns:
-            Single value if vector_size is None, otherwise a Vector.
+            Single value if vector_size is None, otherwise a Vector. Both
+            forms retain the array element dtype, including signedness.
 
             arr = cutlass.Array(cutlass.Float32, 8)
 
@@ -3757,7 +3760,8 @@ class Array(Generic[DSLGenericType]):
             loc=loc,
             ip=ip,
         )
-        # Result is already Vector (= Vector) for vector loads
+        if vector_size is not None and self.dtype is not None:
+            return Vector(result, dtype=self.dtype, loc=loc, ip=ip)
         return result
 
     @dsl_user_op

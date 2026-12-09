@@ -27,6 +27,7 @@ from cutlass.base_dsl.common import DSLRuntimeError
 
 # Compatibility re-exports for existing `cutlass.cute.runtime.*` users.
 from cutlass.runtime import (
+    FakeStream as FakeStream,
     _FakeStream as _FakeStream,
     find_runtime_libraries as find_runtime_libraries,
     load_module as load_module,
@@ -50,6 +51,19 @@ from .typing import (
 )
 from . import core
 from .tensor import _Tensor as CoreTensor
+
+__all__ = [
+    "from_dlpack",
+    "make_ptr",
+    "nullptr",
+    "make_fake_tensor",
+    "make_fake_compact_tensor",
+    "make_fake_stream",
+    "FakeStream",
+    "load_module",
+    "find_runtime_libraries",
+    "TensorAdapter",
+]
 
 
 class _Pointer(Pointer):
@@ -950,3 +964,8 @@ JitArgAdapterRegistry.register_jit_arg_adapter("numpy.ndarray", lazy=True)(
 )
 JitArgAdapterRegistry.register_jit_arg_adapter("torch.Tensor", lazy=True)(TensorAdapter)
 JitArgAdapterRegistry.register_jit_arg_adapter("jax.Array", lazy=True)(TensorAdapter)
+# JAX 0.8.2 introduced a Python 3.11 path retaining the native module in
+# Array.__qualname__ after changing Array.__module__ to "jax".
+JitArgAdapterRegistry.register_jit_arg_adapter("jax.jaxlib._jax.Array", lazy=True)(
+    TensorAdapter
+)

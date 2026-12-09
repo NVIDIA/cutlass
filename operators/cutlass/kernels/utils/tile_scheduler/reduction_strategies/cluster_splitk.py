@@ -505,7 +505,7 @@ class ClusterSplitKReductionStrategy(BaseReductionStrategy):
         physical cluster complete the final scatter/read/ack sequence;
         releasing a CTA early races its SMEM against in-flight peer accesses.
         """
-        cute.arch.cluster_arrive_relaxed()
+        cute.arch.cluster_arrive()
         cute.arch.cluster_wait()
 
     @staticmethod

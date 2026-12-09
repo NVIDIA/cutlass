@@ -100,7 +100,7 @@ class RoundingMode(str, Enum):
 # =============================================================================
 
 
-def _coerce_operand(x: MathOperand) -> MathOperand:
+def _coerce_operand(x: Union[MathOperand, ir.Value]) -> MathOperand:
     """Promote Python numeric literals to Numeric scalars.
 
     Python ``bool``/``int`` -> :class:`Int32`, ``float`` -> :class:`Float32`.

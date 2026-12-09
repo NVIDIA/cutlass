@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+schema_version: 1
+harbor:
+  timeout_multiplier: 6
+grading:
+  mode: default_plus_custom
+  custom_metrics:
+    - migration_match
+    - migration_applicable

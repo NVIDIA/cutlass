@@ -44,9 +44,8 @@ Complete Check List
 - **Exhaustive interleaving** - A separate checker simulates every legal
   ordering of the tasks' steps to catch problems no single task's schedule
   reveals, including deadlocks, physical SMEM/TMEM aliasing races, and PDL
-  launches that can run before a PDL wait.  Opaque ``when_true`` /
-  ``when_false`` guards are grouped into observationally equivalent
-  control-flow classes.  A
+  launches that can run before a PDL wait. Runtime boolean leaves are grouped
+  into observationally equivalent control-flow classes before simulation. A
   ``while_true_loop`` is expanded as ``retry^(N-1) + break`` sequences for
   each modeled ``N`` in ``verify_num_iters`` (see `While-Loop Iteration
   Modeling`_).
@@ -563,6 +562,23 @@ those particular windows -- it still flags the race.  Safety requires that no
 valid interleaving lets the aliased stages overlap, not merely that a dependency
 path exists.
 
+Boolean Guard Equivalence
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The checker validates every distinct control-flow outcome of opaque runtime
+conditions, rather than blindly validating all ``2**K`` assignments to ``K``
+leaf values. Two assignments are equivalent when every guard expression in
+every task has the same value at the same domain-loop iterations. The checker
+keeps one representative of each such class.
+
+For example, a schedule that observes only ``a & b`` has two classes:
+both-true and not-both-true. A schedule that also observes ``a`` independently
+keeps additional classes because those assignments can now execute different
+blocks. Iteration predicates such as ``FIRST_ITER`` are evaluated at their
+actual loop iterations while classes are formed; they are not opaque keys.
+Warnings use the collapsed class count, not the raw number of leaf
+assignments.
+
 While-Loop Iteration Modeling
 -----------------------------
 
@@ -605,23 +621,6 @@ When a while-loop consumer is paired with a ``domain_loop`` producer, choose
 producer's representative trip count.  A typical TMA load with an unfoldable
 ``num_rows`` bound expands to one iteration, so the matching store loop uses
 ``verify_num_iters=2`` (one retry consume, then break).
-
-Boolean Guard Equivalence
--------------------------
-
-The checker validates every distinct control-flow outcome of opaque runtime
-conditions, rather than blindly validating all ``2**K`` assignments to ``K``
-leaf values. Two assignments are equivalent when every guard expression in
-every task has the same value at the same domain-loop iterations. The checker
-keeps one representative of each such class.
-
-For example, a schedule that observes only ``a & b`` has two classes:
-both-true and not-both-true. A schedule that also observes ``a`` independently
-keeps additional classes because those assignments can now execute different
-blocks. Iteration predicates such as ``FIRST_ITER`` are evaluated at their
-actual loop iterations while classes are formed; they are not opaque keys.
-Warnings use the collapsed class count, not the raw number of leaf
-assignments.
 
 Verification Gaps
 -----------------
