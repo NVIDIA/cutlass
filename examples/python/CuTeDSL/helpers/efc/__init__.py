@@ -26,7 +26,7 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-"""Epilogue Fusion Codegen (EFC) kernel-agnostic core.
+"""Epilogue Fusion Configuration (EFC) kernel-agnostic core.
 
 EFC lets a user write a single Python function describing the fused
 epilogue of a kernel; the framework re-executes that function under
