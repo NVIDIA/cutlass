@@ -325,11 +325,16 @@ public:
 
       problem_visitor = typename ProblemVisitor::Params(args.problem_sizes, args.problem_count, workspace, tile_count);
       threadblock_count = args.threadblock_count;
-      output_op = args.output_op;
+      output_op = args.epilogue;
       ptr_A = args.ptr_A;
       ptr_B = args.ptr_B;
       ptr_C = args.ptr_C;
       ptr_D = args.ptr_D;
+      lda = args.lda;
+      ldb = args.ldb;
+      ldc = args.ldc;
+      ldd = args.ldd;
+      allow_early_exit = args.allow_early_exit;
     }
   };
 
