@@ -357,6 +357,12 @@ cutlass_test_unit_gemm_device_add_executable(
   sm90_gemm_f16_f16_f16_tensor_op_f32_group_gemm_pingpong.cu
 )
 
+# Group Mixed-Input Gemm test
+cutlass_test_unit_gemm_device_add_executable(
+  cutlass_test_unit_gemm_device_mixed_input_tensorop_sm90_group_gemm
+  sm90_gemm_mixed_input_group_gemm.cu
+)
+
 # Blockwise Gemm test
 cutlass_test_unit_gemm_device_add_executable(
   cutlass_test_unit_gemm_device_tensorop_sm90_blockwise
