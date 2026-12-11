@@ -38,7 +38,7 @@ swizzle, and parsing the example command line.
 """
 
 import argparse
-from typing import Literal, Tuple, Type
+from typing import Literal, Optional, Tuple, Type
 
 import torch
 
@@ -100,31 +100,24 @@ def make_fake_conv_tensor(
     dtype: Type[cutlass.Numeric],
     rank: int,
     leading_dim: int,
-    zero_stride_modes: Tuple[int, ...] = (),
 ) -> cute.Tensor:
     """Build the compile-time stand-in for one of the conv tensors.
 
     Every tensor a conv ``run()`` launches with carries dynamic extents and dynamic
     strides apart from the unit stride on ``leading_dim``, so a compile takes
-    nothing from a tensor but its element type, its rank, that mode, and any mode a
-    broadcast view pins to a literal zero. Compiling against the stand-in is what
-    lets a compile be keyed on scalars: a ``cute.Tensor`` hashes by identity, and
-    ``run()`` builds a fresh one every call.
+    nothing from a tensor but its element type, its rank, and that mode. Compiling
+    against the stand-in is what lets a compile be keyed on scalars: a
+    ``cute.Tensor`` hashes by identity, and ``run()`` builds a fresh one every call.
 
     The extents are 32-bit symbolic values.
 
     :param dtype: Element type
     :param rank: Number of modes
     :param leading_dim: The one mode at unit stride
-    :param zero_stride_modes: Modes a broadcast view pins to stride 0. The compiled
-        module carries those as literals, so the stand-in has to carry them too
     :return: A fake tensor the compile can trace against
     """
     stride = tuple(
-        1
-        if mode == leading_dim
-        else (0 if mode in zero_stride_modes else cute.sym_int64())
-        for mode in range(rank)
+        1 if mode == leading_dim else cute.sym_int64() for mode in range(rank)
     )
     return make_fake_tensor(
         dtype,
@@ -137,7 +130,7 @@ def make_fake_conv_tensor(
 def create_cute_tensor(
     source_f32_tensor: torch.Tensor,
     dtype: Type[cutlass.Numeric],
-    leading_dim: int = None,
+    leading_dim: Optional[int] = None,
 ) -> Tuple[cute.Tensor, torch.Tensor]:
     """Create a dynamic-layout cute tensor of ``dtype`` holding the source values.
 
@@ -147,7 +140,9 @@ def create_cute_tensor(
 
     :param source_f32_tensor: Source f32 tensor whose values the result carries
     :param dtype: Element type of the tensor to build
-    :param leading_dim: Mode the dynamic layout keeps at stride 1
+    :param leading_dim: Mode the source holds at stride 1, checked against its
+        strides; the dynamic layout keeps the source's first stride-1 mode at
+        stride 1
     :return: Tuple of cute tensor and the torch tensor backing its storage
     :raises ValueError: If ``leading_dim`` is not a stride-1 mode of the source, or
         if FP4 packed storage cannot hold the source's trailing extent
@@ -201,7 +196,7 @@ def check_conv_geometry(
     """Reject a malformed convolution geometry.
 
     Only the lower bounds are checked here; check_im2col_descriptor_limits covers
-    the upper bounds a tensor map can encode.
+    the ranges the im2col tensor map and the TMA im2col load offsets can hold.
 
     :param ncdhw: Input tensor shape (N, C, D, H, W)
     :param ktrs: Filter tensor shape components (K, T, R, S)
@@ -311,20 +306,12 @@ def prepare_fprop_tensors(
         input_range = (0, 2)
     else:
         input_range = (-1, 2)
-    input_tensor = torch.randint(
-        input_range[0],
-        input_range[1],
-        (N, D, H, W, C),
-        dtype=torch.float32,
-        device="cuda",
-    )
-    filter_tensor = torch.randint(
-        input_range[0],
-        input_range[1],
-        (K, T, R, S, C),
-        dtype=torch.float32,
-        device="cuda",
-    )
+    input_tensor = torch.empty(
+        (N, D, H, W, C), dtype=torch.float32, device="cuda"
+    ).random_(input_range[0], input_range[1])
+    filter_tensor = torch.empty(
+        (K, T, R, S, C), dtype=torch.float32, device="cuda"
+    ).random_(input_range[0], input_range[1])
     output_tensor = torch.empty((N, Z, P, Q, K), dtype=torch.float32, device="cuda")
 
     return input_tensor, filter_tensor, output_tensor
@@ -443,7 +430,7 @@ def check_im2col_descriptor_limits(
                 f"{dim} lower im2col corner is -lower_pad = "
                 f"{lower_corner}, outside the [{corner_lo}, {corner_hi}] the "
                 f"im2col descriptor allows; lower_pad_"
-                f"{dim.lower()} must be at most {-corner_lo}"
+                f"{dim.lower()} must be in [{-corner_hi}, {-corner_lo}]"
             )
         if not corner_lo <= upper_corner <= corner_hi:
             raise testing.CantImplementError(
@@ -458,15 +445,16 @@ def check_im2col_descriptor_limits(
                 f"{max_element_stride} a tensor map allows"
             )
         # A filter offset is dilation * tap index, so the largest one a dimension
-        # reaches is (filter - 1) * dilation. The descriptor bounds it separately,
-        # so it is checked even when both corners are in range.
+        # reaches is (filter - 1) * dilation. The TMA load passes it as a 5D
+        # im2col offset, which holds [0, 31], so it is checked even when both
+        # corners are in range.
         max_filter_offset = 31
         filter_offset = (flt - 1) * dil
         if filter_offset > max_filter_offset:
             raise testing.CantImplementError(
                 f"{dim} filter offset is (filter - 1) * dilation = ({flt} - 1) * "
                 f"{dil} = {filter_offset}, past the {max_filter_offset} the "
-                f"im2col descriptor allows for {dim}"
+                f"5D im2col load offset allows for {dim}"
             )
 
 
@@ -610,17 +598,15 @@ def check_cluster_shape(
     them as they are. The legal tiler M/N sets do vary per instruction and are
     checked by each kernel.
     """
-    # Skip illegal cluster shape
+    # Reject an illegal cluster shape
     if fallback_cluster_shape_mn[0] % (2 if use_2cta_instrs else 1) != 0:
         raise testing.CantImplementError(
             f"Invalid cluster shape M: {fallback_cluster_shape_mn[0]}"
         )
-    # Skip invalid cluster shape (total cluster size must be <= 16)
+    # Reject an invalid cluster shape (total cluster size must be <= 16)
     is_power_of_2 = lambda x: x > 0 and (x & (x - 1)) == 0
     if (
         fallback_cluster_shape_mn[0] * fallback_cluster_shape_mn[1] > 16
-        or fallback_cluster_shape_mn[0] <= 0
-        or fallback_cluster_shape_mn[1] <= 0
         or not is_power_of_2(fallback_cluster_shape_mn[0])
         or not is_power_of_2(fallback_cluster_shape_mn[1])
     ):
@@ -636,8 +622,6 @@ def check_cluster_shape(
 
     if (
         preferred_cluster_shape_mn[0] * preferred_cluster_shape_mn[1] > 16
-        or preferred_cluster_shape_mn[0] <= 0
-        or preferred_cluster_shape_mn[1] <= 0
         or not is_power_of_2(preferred_cluster_shape_mn[0])
         or not is_power_of_2(preferred_cluster_shape_mn[1])
     ):
@@ -729,7 +713,11 @@ def check_swizzle_size(
     :param swizzle_size: Swizzle size to validate
     :param raster_along: Rasterization order ("m" or "n")
     """
-    if swizzle_size <= 1:
+    if swizzle_size < 1:
+        raise testing.CantImplementError(
+            f"swizzle_size must be >= 1, got {swizzle_size}"
+        )
+    if swizzle_size == 1:
         return
 
     cta_v = 2 if use_2cta_instrs else 1
@@ -770,8 +758,7 @@ def compute_grid(
     :type cluster_shape_mn: tuple[int, int]
     :param swizzle_size: Swizzling size in the unit of cluster. 1 means no swizzle
     :type swizzle_size: int
-    :param raster_along: Rasterization order of clusters, "m" or "n". Only used when
-        swizzle_size > 1
+    :param raster_along: Rasterization order of clusters, "m" or "n".
     :type raster_along: str
 
     :return: A tuple containing:
@@ -798,7 +785,7 @@ def cvt_sf_MKL_to_M32x4xrm_K4xrk_L(
     sf_mma_tensor: cute.Tensor,
 ) -> None:
     """Convert a scale factor tensor from MKL to MMA M(32x4xrest_m)xK(4xrest_k)xL."""
-    # sf_mma_tensor has flatten shape (32, 4, rest_m, 4, rest_k, l)
+    # sf_mma_tensor has flattened shape (32, 4, rest_m, 4, rest_k, l)
     # group to ((32, 4, rest_m), (4, rest_k), l)
     sf_mma_tensor = cute.group_modes(sf_mma_tensor, 0, 3)
     sf_mma_tensor = cute.group_modes(sf_mma_tensor, 1, 3)
@@ -842,9 +829,12 @@ def create_scale_factor_tensor_swizzled(
     k: int,
     sf_vec_size: int,
     dtype: Type[cutlass.Numeric],
-) -> Tuple[torch.Tensor, cute.Tensor, torch.Tensor]:
+    *,
+    return_ref: bool = True,
+) -> Tuple[Optional[torch.Tensor], cute.Tensor, torch.Tensor]:
     """SFB gmem tensor in the swizzled BlockScaledBasicChunk MMA layout (TMA
-    load). Returns (f32 reference in MKL layout, cute tensor, backing storage)."""
+    load). Returns (f32 reference in MKL layout or None, cute tensor, backing
+    storage)."""
 
     def ceil_div(a, b):
         return (a + b - 1) // b
@@ -888,26 +878,28 @@ def create_scale_factor_tensor_swizzled(
         from_dlpack(cute_f32_cpu),
     )
 
-    # Round-trip the reference scale factors through the storage dtype so the
-    # reference dequant uses the exact values the kernel reads. E8M0 (MXFP8)
-    # snaps every scale to a power of two, so an un-rounded f32 reference would
-    # disagree with the kernel on every non-pow2 block. The cast is elementwise,
-    # so it runs on the small per-block tensor ahead of the expansion.
-    ref_f32_cpu = ref_f32_cpu.to(cutlass_torch.dtype(dtype)).to(torch.float32)
+    if return_ref:
+        # Round-trip the reference scale factors through the storage dtype so the
+        # reference dequant uses the exact values the kernel reads. E8M0 (MXFP8)
+        # snaps every scale to a power of two, so an un-rounded f32 reference would
+        # disagree with the kernel on every non-pow2 block. The cast is elementwise,
+        # so it runs on the small per-block tensor ahead of the expansion.
+        ref_f32_cpu = ref_f32_cpu.to(cutlass_torch.dtype(dtype)).to(torch.float32)
 
-    # Expand to the dense, operand-sized reference on the device, where the
-    # reference convolution runs. reshape makes memory contiguous.
-    ref_f32_cpu = (
-        ref_f32_cpu.cuda()
-        .permute(2, 0, 1)
-        .unsqueeze(-1)
-        .expand(l, mn, sf_k, sf_vec_size)
-        .reshape(l, mn, sf_k * sf_vec_size)
-        .permute(*ref_permute_order)
-    )
-    ref_f32_cpu = ref_f32_cpu[:, :k, :]
-
-    cute_f32 = cute_f32_cpu.cuda()
+        # Expand to the dense, operand-sized reference on the device, where the
+        # reference convolution runs. reshape makes memory contiguous.
+        ref_f32: Optional[torch.Tensor] = (
+            ref_f32_cpu.cuda()
+            .permute(2, 0, 1)
+            .unsqueeze(-1)
+            .expand(l, mn, sf_k, sf_vec_size)
+            .reshape(l, mn, sf_k * sf_vec_size)
+            .permute(*ref_permute_order)
+        )
+        ref_f32 = ref_f32[:, :k, :]
+    else:
+        ref_f32 = None
+    del ref_f32_cpu
 
     cute_tensor, torch_tensor = cutlass_torch.cute_tensor_like(
         cute_f32_cpu,
@@ -915,13 +907,7 @@ def create_scale_factor_tensor_swizzled(
         is_dynamic_layout=True,
         assumed_align=16,
     )
-    cute_tensor = cutlass_torch.convert_cute_tensor(
-        cute_f32,
-        cute_tensor,
-        dtype,
-        is_dynamic_layout=True,
-    )
-    return ref_f32_cpu, cute_tensor, torch_tensor
+    return ref_f32, cute_tensor, torch_tensor
 
 
 def create_scale_factor_tensor_unswizzled(
@@ -930,10 +916,12 @@ def create_scale_factor_tensor_unswizzled(
     k: int,
     sf_vec_size: int,
     dtype: Type[cutlass.Numeric],
-) -> Tuple[torch.Tensor, cute.Tensor, torch.Tensor]:
+    *,
+    return_ref: bool = True,
+) -> Tuple[Optional[torch.Tensor], cute.Tensor, torch.Tensor]:
     """SFA gmem tensor in natural (M, ceil(C/vec), L) unswizzled layout, read by
-    the cp.async producer. Returns (f32 reference in MKL layout, cute tensor,
-    backing storage)."""
+    the cp.async producer. Returns (f32 reference in MKL layout or None, cute
+    tensor, backing storage)."""
 
     def ceil_div(a, b):
         return (a + b - 1) // b
@@ -956,23 +944,27 @@ def create_scale_factor_tensor_unswizzled(
     # with this stride).
     cute_tensor = cute_tensor.mark_layout_dynamic(leading_dim=1)
 
-    # Decode the scale factors through the storage dtype so the reference matches
-    # the values the kernel reads: E8M0 (MXFP8) has no exact zero (0 stores as the
-    # smallest exponent, ~5.9e-39) and only represents powers of two, so the raw
-    # uint8 -> f32 cast would disagree with the kernel on those blocks. E4M3 decodes
-    # the small integers losslessly.
-    ref_f32_cpu = (
-        sf_raw.to(dtype=cutlass_torch.dtype(dtype))
-        .float()
-        .permute(2, 0, 1)
-        .unsqueeze(-1)
-        .expand(l, mn, sf_k, sf_vec_size)
-        .reshape(l, mn, sf_k * sf_vec_size)
-        .permute(1, 2, 0)
-    )
-    ref_f32_cpu = ref_f32_cpu[:, :k, :]
+    if return_ref:
+        # Decode the scale factors through the storage dtype so the reference matches
+        # the values the kernel reads: E8M0 (MXFP8) has no exact zero (0 stores as the
+        # smallest exponent, ~5.9e-39) and only represents powers of two, so the raw
+        # uint8 -> f32 cast would disagree with the kernel on those blocks. E4M3 decodes
+        # the small integers losslessly. The decode works on the small per-block tensor;
+        # the expansion to the dense, operand-sized reference is done on the device,
+        # where the reference convolution runs.
+        ref_f32: Optional[torch.Tensor] = (
+            torch_tensor.float()
+            .permute(2, 0, 1)
+            .unsqueeze(-1)
+            .expand(l, mn, sf_k, sf_vec_size)
+            .reshape(l, mn, sf_k * sf_vec_size)
+            .permute(1, 2, 0)
+        )
+        ref_f32 = ref_f32[:, :k, :]
+    else:
+        ref_f32 = None
 
-    return ref_f32_cpu, cute_tensor, torch_tensor
+    return ref_f32, cute_tensor, torch_tensor
 
 
 def parse_comma_separated_ints(s: str) -> Tuple[int, ...]:

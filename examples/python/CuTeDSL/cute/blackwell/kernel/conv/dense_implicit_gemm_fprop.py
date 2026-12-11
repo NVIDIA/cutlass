@@ -26,9 +26,10 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+from types import SimpleNamespace
 import argparse
 from typing import Optional, Tuple, Type, Union, Literal
-from functools import lru_cache
+from functools import lru_cache, partial
 import cuda.bindings.driver as cuda
 import sys
 
@@ -54,7 +55,7 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from pathlib import Path
 
 if __name__ == "__main__":
-    # `helpers` sits at the examples/CuTeDSL root; running this file as a
+    # `helpers` sits at the CuTeDSL examples root; running this file as a
     # script only puts its own directory on sys.path.
     cutedsl_dir = str(Path(__file__).resolve().parents[4])
     if cutedsl_dir not in sys.path:
@@ -96,18 +97,15 @@ Blackwell SM100 architecture using CUTE DSL.
 - Output tensor D is NxZxPxQxK, must be K major.
 
 This kernel supports the following features:
-    - Operand loads: the input tensor A by Tensor Memory Access (TMA) im2col, which
-      performs the
-      im2col transformation on the fly, and the filter tensor B by TMA tiled
+    - Operand loads: the input tensor A by Tensor Memory Accelerator (TMA) im2col,
+      which performs the im2col transformation on the fly, and the filter tensor B
+      by TMA tiled
     - Utilizes Blackwell's tcgen05 MMA for matrix multiply-accumulate (MMA) operations
       (including 2cta mma instructions)
     - Implements TMA multicast with cluster to reduce L2 memory traffic
     - CLC-based dynamic persistent tile scheduling
-    - Fused epilogue computing in FP32, D = activation(alpha * acc + bias + beta *
-      residual),
-      with an optional per-output-channel bias and a compile-time activation; this
-      kernel
-      currently supports only alpha = 1 and beta = 0
+    - Fused epilogue computing in FP32, D = activation(acc + bias), with an optional
+      per-output-channel bias and a compile-time activation
 
 This implicit-GEMM based convolution works by converting the convolution into a GEMM
 problem with the following mapping:
@@ -122,11 +120,11 @@ Filter tensor can be loaded to SMEM without any transformation.
 The output tensor D is then stored to GMEM via the im2col TMA store (no transformation
 necessary).
 
-To run this example:
+To run this example (from the CuTeDSL examples directory):
 
 .. code-block:: bash
 
-    python examples/CuTeDSL/cute/blackwell/kernel/conv/dense_implicit_gemm_fprop.py            \
+    python cute/blackwell/kernel/conv/dense_implicit_gemm_fprop.py \
       --ncdhw 1,128,32,32,32 --ktrs 256,3,3,3                         \
       --ab_dtype Float16 --d_dtype Float16 --acc_dtype Float32        \
       --use_2cta_instrs --mma_tiler_mn 256,128                        \
@@ -138,7 +136,7 @@ To collect performance with NCU profiler:
 
 .. code-block:: bash
 
-    ncu python examples/CuTeDSL/cute/blackwell/kernel/conv/dense_implicit_gemm_fprop.py        \
+    ncu python cute/blackwell/kernel/conv/dense_implicit_gemm_fprop.py \
       --ncdhw 1,128,32,32,32 --ktrs 256,3,3,3                         \
       --ab_dtype Float16 --d_dtype Float16 --acc_dtype Float32        \
       --use_2cta_instrs --mma_tiler_mn 256,128                        \
@@ -160,8 +158,9 @@ Constraints:
 * Preferred cluster shape M must be multiple of 2 if use_2cta_instrs=True
 * Preferred cluster shape M/N must be multiple of fallback cluster shape M/N
 * The contiguous dimension of A/B/D tensors must be at least 16 bytes aligned,
-  i.e, number of elements is a multiple of 4, 8, and 16 for TFloat32,
-  Float16/BFloat16, and Int8/Uint8/Float8, respectively.
+  i.e., number of elements is a multiple of 4, 8, and 16 for 32-bit
+  (TFloat32/Float32/Int32), 16-bit (Float16/BFloat16), and 8-bit
+  (Int8/Uint8/Float8) types, respectively.
 """
 
 
@@ -192,8 +191,7 @@ class Sm100DenseImplicitGemmFpropKernel:
     :type fallback_cluster_shape_mn: Tuple[int, int]
     :param swizzle_size: Swizzling size in the unit of cluster. 1 means no swizzle
     :type swizzle_size: int
-    :param raster_along: Rasterization order of clusters. Only used when swizzle_size >
-        1.
+    :param raster_along: Rasterization order of clusters, "m" or "n".
     :type raster_along: Literal["m", "n"]
 
     :note: The convolution geometry (filter T/R/S, padding, stride, dilation) is not a
@@ -235,8 +233,9 @@ class Sm100DenseImplicitGemmFpropKernel:
           size <= 16
         - Preferred cluster shape M/N must be multiple of fallback cluster shape M/N
         - The contiguous dimension of A/B/D tensors must be at least 16 bytes aligned,
-          i.e, number of elements is a multiple of 4, 8, and 16 for TFloat32,
-          Float16/BFloat16, and Int8/Uint8/Float8, respectively
+          i.e., number of elements is a multiple of 4, 8, and 16 for 32-bit
+          (TFloat32/Float32/Int32), 16-bit (Float16/BFloat16), and 8-bit
+          (Int8/Uint8/Float8) types, respectively
 
     **Example:**
 
@@ -312,6 +311,14 @@ class Sm100DenseImplicitGemmFpropKernel:
         )
         # Set barrier ids for the epilogue sync and the tmem ptr sync
         self.epilog_sync_bar_id = 1
+        # Named barrier over the epilogue warps only. Per tile it publishes the
+        # sBias row (when bias is enabled) to all epilogue threads; per subtile
+        # it publishes sD writes to the TMA store and holds the epilogue warps
+        # until the next sD buffer is free.
+        self.epilog_sync_barrier = pipeline.NamedBarrier(
+            barrier_id=self.epilog_sync_bar_id,
+            num_threads=32 * len(self.epilogue_warp_id),
+        )
         self.tmem_alloc_sync_bar_id = 2
 
         # Both shapes are kept: the kernel dispatches on which one the launch
@@ -875,7 +882,7 @@ class Sm100DenseImplicitGemmFpropKernel:
         )
 
         thr_copy_t2r = tiled_copy_t2r.get_slice(tidx)
-        # (T2R, T2R_M, T2R_N, EPI_M, EPI_M, STAGE)
+        # (T2R, T2R_M, T2R_N, EPI_M, EPI_N, STAGE)
         tTR_tAcc = thr_copy_t2r.partition_S(tAcc_epi)
 
         # (EPI_TILE_M, EPI_TILE_N, EPI_M, EPI_N, RestM, RestN, RestL)
@@ -929,7 +936,7 @@ class Sm100DenseImplicitGemmFpropKernel:
         """Partition the TMA store's shared-memory source and global-memory destination.
 
         :param atom: The TMA copy atom for D
-        :type atom: cute.CopyAtom or cute.TiledCopy
+        :type atom: cute.CopyAtom
         :param gD: The global tensor D, already in the epilogue's partitioned layout
         :type gD: cute.Tensor
         :param epi_tile: The epilogue tiler
@@ -944,7 +951,8 @@ class Sm100DenseImplicitGemmFpropKernel:
         """
         # (EPI_TILE_M, EPI_TILE_N, EPI_M, EPI_N, RestM, RestN, RestL)
         gD_epi = cute.flat_divide(gD, epi_tile)
-        # ((ATOM_V, REST_V), EPI_M, EPI_N[, RestM, RestN, RestL])
+        # bSG_sD: ((ATOM_V, REST_V), STAGE)
+        # bSG_gD: ((ATOM_V, REST_V), EPI_M, EPI_N[, RestM, RestN, RestL])
         return cpasync.tma_partition(
             atom,
             0,
@@ -1107,7 +1115,7 @@ class Sm100DenseImplicitGemmFpropKernel:
             self, num_ab_stage=self.num_ab_stage, num_d_stage=self.num_d_stage
         )
 
-        # Launch the kernel synchronously
+        # Launch the kernel asynchronously on stream
         self.kernel(
             tma_atom_a_preferred,
             tma_tensor_a_preferred,
@@ -1167,9 +1175,10 @@ class Sm100DenseImplicitGemmFpropKernel:
         epilogue_op: cutlass.Constexpr,
     ) -> None:
         """
-        GPU device kernel entry point for kernel with preferred cluster shape.
+        GPU device kernel entry point: dispatches to preferred or fallback cluster path.
         """
-        # Get cluster coordinates to determine if this is a preferred cluster
+        # Read the cluster dimensions to tell whether this launch formed the
+        # preferred cluster.
         cbdim_x, cbdim_y, cbdim_z = cute.arch.block_in_cluster_dim()
         is_preferred_cluster = (
             cbdim_x == self.preferred_cluster_shape_mn[0]
@@ -1360,7 +1369,7 @@ class Sm100DenseImplicitGemmFpropKernel:
         )
 
         #
-        # Setup smem tensor A/B/C
+        # Setup smem tensor A and B
         #
         # (MMA, MMA_M, MMA_K, STAGE)
         sA = storage.sA.get_tensor(
@@ -1435,7 +1444,7 @@ class Sm100DenseImplicitGemmFpropKernel:
             cute.slice_(cluster_layout_vmnk, (0, None, 0, 0)).shape
         )
         # ((atom_v, rest_v), STAGE)
-        # ((atom_v, rest_v), RestM, RestK, RestL)
+        # ((atom_v, rest_v), RestN, RestK, RestL)
         tBsB, tBgB = cpasync.tma_partition(
             tma_atom_b,
             block_in_cluster_coord_vmnk[1],
@@ -1503,7 +1512,7 @@ class Sm100DenseImplicitGemmFpropKernel:
                     (None, mma_tile_coord_mnl[1], None, mma_tile_coord_mnl[2])
                 ]
 
-                # Peek (try_wait) AB buffer empty for k_tile = prefetch_k_tile_cnt
+                # Peek (try_wait) AB buffer empty for k_tile = 0
                 ab_producer.reset()
                 peek_ab_empty_status = ab_producer.try_acquire()
 
@@ -1552,8 +1561,7 @@ class Sm100DenseImplicitGemmFpropKernel:
                         mcast_mask=b_full_mcast_mask,
                     )
 
-                    # Peek (try_wait) AB buffer empty for k_tile = prefetch_k_tile_cnt +
-                    # k_tile + 1
+                    # Peek (try_wait) AB buffer empty for k_tile = k_tile + 1
                     peek_ab_empty_status = cutlass.Boolean(1)
                     if handle.count + 1 < k_tile_cnt:
                         peek_ab_empty_status = ab_producer.try_acquire()
@@ -1618,14 +1626,6 @@ class Sm100DenseImplicitGemmFpropKernel:
             )
 
             while work_tile.is_valid_tile:
-                # Get tile coord from tile scheduler
-                cur_tile_coord = work_tile.tile_idx
-                mma_tile_coord_mnl = (
-                    cur_tile_coord[0] // cute.size(tiled_mma.thr_id.shape),
-                    cur_tile_coord[1],
-                    cur_tile_coord[2],
-                )
-
                 # Set tensor memory buffer for current tile
                 # (MMA, MMA_M, MMA_N)
                 tCtAcc = tCtAcc_base[(None, None, None, acc_producer_state.index)]
@@ -1699,13 +1699,6 @@ class Sm100DenseImplicitGemmFpropKernel:
         else:
             sBias = None
 
-        # Bias staging is a CTA-wide handoff: one warp's cp.async fills sBias and
-        # every epilogue thread reads its own columns back, so they meet here.
-        bias_sync_barrier = pipeline.NamedBarrier(
-            barrier_id=self.epilog_sync_bar_id,
-            num_threads=32 * len(self.epilogue_warp_id),
-        )
-
         #
         # Specialized epilogue warps
         #
@@ -1737,6 +1730,12 @@ class Sm100DenseImplicitGemmFpropKernel:
             )
             d_pipeline = pipeline.PipelineTmaStore.create(
                 num_stages=self.num_d_stage, producer_group=d_producer_group
+            )
+            # Only the scheduler warp advances the CLC tile scheduler, so the
+            # epilogue keeps the D-store ring position in its own pipeline state:
+            # one stage per TMA store, carried from each tile into the next.
+            d_producer_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Producer, self.num_d_stage
             )
             # Epilogue partitions, hoisted out of the tile loop: the tmem->rmem
             # and rmem->smem tilings and the TMA store partition depend only on
@@ -1794,8 +1793,6 @@ class Sm100DenseImplicitGemmFpropKernel:
                     cur_tile_coord[2],
                 )
 
-                num_tiles_executed = tile_sched.num_tiles_executed
-
                 # ((ATOM_V, REST_V), EPI_M, EPI_N)
                 bSG_gD = bSG_gD_partitioned[(None, None, None, *mma_tile_coord_mnl)]
 
@@ -1826,8 +1823,9 @@ class Sm100DenseImplicitGemmFpropKernel:
                     # Tail lanes of a rounded-up N-tile address columns with no
                     # backing storage, so each lane is predicated; a false
                     # predicate writes zero and 16-byte channel alignment keeps
-                    # every vector wholly in or out of bounds. One pass covers as
-                    # many columns as the epilogue has threads, hence the loop.
+                    # every vector wholly in or out of bounds. One pass moves one
+                    # 32-bit vector (bias_elems_per_copy columns) per epilogue
+                    # thread, hence the loop.
                     num_bias_threads = 32 * len(self.epilogue_warp_id)
                     for lane_base in cutlass.range_constexpr(
                         0, n_active, num_bias_threads
@@ -1848,7 +1846,7 @@ class Sm100DenseImplicitGemmFpropKernel:
                             )
                     cute.arch.cp_async_commit_group()
                     cute.arch.cp_async_wait_group(0)
-                    bias_sync_barrier.arrive_and_wait()
+                    self.epilog_sync_barrier.arrive_and_wait()
 
                 # (T2R, T2R_M, T2R_N, EPI_M, EPI_N)
                 tTR_tAcc = tTR_tAcc_base[
@@ -1861,7 +1859,6 @@ class Sm100DenseImplicitGemmFpropKernel:
                 bSG_gD = cute.group_modes(bSG_gD, 1, cute.rank(bSG_gD))
 
                 subtile_cnt = cute.size(tTR_tAcc.shape, mode=[3])
-                num_prev_subtiles = num_tiles_executed * subtile_cnt
                 for subtile_idx in cutlass.range_constexpr(subtile_cnt):
                     # Load the accumulator subtile from tensor memory
                     tTR_tAcc_mn = tTR_tAcc[(None, None, None, subtile_idx)]
@@ -1885,12 +1882,12 @@ class Sm100DenseImplicitGemmFpropKernel:
                     tRS_rD.store(acc_vec)
 
                     # Store the subtile to shared memory
-                    d_buffer = (num_prev_subtiles + subtile_idx) % self.num_d_stage
+                    d_buffer = d_producer_state.index
                     cute.copy(
                         tiled_copy_r2s, tRS_rD, tRS_sD[(None, None, None, d_buffer)]
                     )
                     cute.arch.fence_proxy("async.shared", space="cta")
-                    bias_sync_barrier.arrive_and_wait()
+                    self.epilog_sync_barrier.arrive_and_wait()
 
                     # TMA store the subtile to global memory
                     if warp_idx == self.epilogue_warp_id[0]:
@@ -1901,9 +1898,8 @@ class Sm100DenseImplicitGemmFpropKernel:
                         )
                         d_pipeline.producer_commit()
                         d_pipeline.producer_acquire()
-                    bias_sync_barrier.arrive_and_wait()
-
-                bias_sync_barrier.arrive_and_wait()
+                    self.epilog_sync_barrier.arrive_and_wait()
+                    d_producer_state.advance()
 
                 with cute.arch.elect_one():
                     acc_pipeline.consumer_release(acc_consumer_state)
@@ -2165,8 +2161,7 @@ def compile_conv(
     :param preferred_cluster_shape_mn: Preferred cluster shape (M, N)
     :param fallback_cluster_shape_mn: Fallback cluster shape (M, N)
     :param swizzle_size: Swizzling size in the unit of cluster. 1 means no swizzle
-    :param raster_along: Rasterization order of clusters. Only used when swizzle_size >
-        1
+    :param raster_along: Rasterization order of clusters, "m" or "n".
     :param use_2cta_instrs: Whether to use 2CTA instructions
     :param bias_dtype: Element type of the per-output-channel bias, or None for a
         cubin without the bias path
@@ -2212,7 +2207,70 @@ def compile_conv(
     )
 
 
-def run(
+def _create_benchmark_args(
+    *,
+    P,
+    Q,
+    Z,
+    ab_dtype,
+    bias_dtype,
+    current_stream,
+    d_dtype,
+    dil_dhw,
+    ktrs,
+    lower_pad_dhw,
+    ncdhw,
+    stride_dhw,
+    upper_pad_dhw,
+    use_bias,
+):
+    input_tensor, filter_tensor, output_tensor = prepare_fprop_tensors(
+        ncdhw, ktrs, (Z, P, Q), ab_dtype
+    )
+    ws_input_, _ = create_cute_tensor(
+        input_tensor,
+        ab_dtype,
+        leading_dim=4,
+    )
+    ws_filter_, _ = create_cute_tensor(
+        filter_tensor,
+        ab_dtype,
+        leading_dim=4,
+    )
+    ws_output_, _ = create_cute_tensor(
+        output_tensor,
+        d_dtype,
+        leading_dim=4,
+    )
+    # The bias is one of the tensors the kernel reads every iteration, so it
+    # rotates with the rest of the workspace and counts toward its bytes.
+    if use_bias:
+        ws_bias_, _ = create_cute_tensor(
+            torch.randn(ktrs[0], dtype=torch.float32, device="cuda"),
+            bias_dtype,
+            leading_dim=0,
+        )
+    else:
+        ws_bias_ = None
+    # The workspace initializes on other streams; drain them so the
+    # benchmark stream never reads a tensor mid-initialization.
+    torch.cuda.synchronize()
+    return testing.JitArguments(
+        ws_input_,
+        ws_filter_,
+        ws_output_,
+        ws_bias_,
+        *rt_conv_scalars(
+            upper_pad=upper_pad_dhw,
+            lower_pad=lower_pad_dhw,
+            stride=stride_dhw,
+            dil=dil_dhw,
+        ),
+        current_stream,
+    )
+
+
+def _resolve_config(
     ncdhw: Tuple[int, int, int, int, int],
     ktrs: Tuple[int, int, int, int],
     stride_dhw: Tuple[int, int, int] = (1, 1, 1),
@@ -2238,43 +2296,8 @@ def run(
     activation: str = "identity",
     **kwargs,
 ):
-    """Run 3D convolution and compare against PyTorch reference.
-
-    The filter tensor uses native KTRSC layout (K, T, R, S, C) with C contiguous.
-
-    :param ncdhw: Input tensor shape (N, C, D, H, W)
-    :param ktrs: Filter tensor shape components (K, T, R, S)
-    :param stride_dhw: Stride (Sd, Sh, Sw)
-    :param upper_pad_dhw: Upper padding (PadD, PadH, PadW)
-    :param lower_pad_dhw: Lower padding (PadD, PadH, PadW)
-    :param dil_dhw: Dilation (DilD, DilH, DilW)
-    :param ab_dtype: Data type for A/B input tensors
-    :param d_dtype: Data type for output tensor D
-    :param acc_dtype: Accumulator data type
-    :param mma_tiler_mn: MMA tiler shape
-    :param preferred_cluster_shape_mn: Preferred cluster shape (M, N)
-    :param fallback_cluster_shape_mn: Fallback cluster shape (M, N)
-    :param swizzle_size: Swizzling size in the unit of cluster. 1 means no swizzle
-    :param raster_along: Rasterization order of clusters. Only used when swizzle_size >
-        1
-    :param use_2cta_instrs: Whether to use 2CTA instructions
-    :param tolerance: Tolerance for result comparison
-    :param warmup_iterations: Number of warmup iterations
-    :param iterations: Number of benchmark iterations
-    :param use_cold_l2: Whether to flush L2 cache between iterations
-    :param skip_ref_check: Whether to skip reference checking
-    :param use_bias: Add a per-output-channel bias as D = activation(acc + bias);
-        bias and no-bias are separate cubins
-    :param bias_dtype: Bias element type; None derives it from the output type
-    :param activation: Compile-time epilogue activation, one per cubin
-    :param kwargs: Extra keyword arguments, accepted and ignored
-    """
-    if not torch.cuda.is_available():
-        raise RuntimeError("GPU is required to run this example!")
-
     N, C, D, H, W = ncdhw
     K, T, R, S = ktrs
-
     # Settle the bias element type before the configuration is checked, so the check
     # sees the type the bias tensor will actually carry.
     if use_bias and bias_dtype is None:
@@ -2311,144 +2334,223 @@ def run(
             f"bias_dtype={bias_dtype if use_bias else None}, "
             f"activation={activation}"
         )
+    return SimpleNamespace(
+        C=C,
+        K=K,
+        N=N,
+        R=R,
+        S=S,
+        T=T,
+        ab_dtype=ab_dtype,
+        acc_dtype=acc_dtype,
+        activation=activation,
+        bias_dtype=bias_dtype,
+        d_dtype=d_dtype,
+        dil_dhw=dil_dhw,
+        fallback_cluster_shape_mn=fallback_cluster_shape_mn,
+        iterations=iterations,
+        ktrs=ktrs,
+        kwargs=kwargs,
+        lower_pad_dhw=lower_pad_dhw,
+        mma_tiler_mn=mma_tiler_mn,
+        ncdhw=ncdhw,
+        preferred_cluster_shape_mn=preferred_cluster_shape_mn,
+        raster_along=raster_along,
+        skip_ref_check=skip_ref_check,
+        stride_dhw=stride_dhw,
+        swizzle_size=swizzle_size,
+        tolerance=tolerance,
+        upper_pad_dhw=upper_pad_dhw,
+        use_2cta_instrs=use_2cta_instrs,
+        use_bias=use_bias,
+        use_cold_l2=use_cold_l2,
+        warmup_iterations=warmup_iterations,
+    )
+
+
+def _compile_kernel(params):
+    return compile_conv(
+        params.ab_dtype,
+        params.d_dtype,
+        params.acc_dtype,
+        mma_tiler=params.mma_tiler_mn,
+        preferred_cluster_shape_mn=params.preferred_cluster_shape_mn,
+        fallback_cluster_shape_mn=params.fallback_cluster_shape_mn,
+        swizzle_size=params.swizzle_size,
+        raster_along=params.raster_along,
+        use_2cta_instrs=params.use_2cta_instrs,
+        bias_dtype=params.bias_dtype if params.use_bias else None,
+        activation=params.activation,
+        frontendnext=frontend_cache_token(),
+    )
+
+
+def _create_workspace(params):
+    if not torch.cuda.is_available():
+        raise RuntimeError("GPU is required to run this example!")
+
     Z, P, Q = compute_zpq(
-        ncdhw[2:], ktrs[1:], stride_dhw, upper_pad_dhw, lower_pad_dhw, dil_dhw
+        params.ncdhw[2:],
+        params.ktrs[1:],
+        params.stride_dhw,
+        params.upper_pad_dhw,
+        params.lower_pad_dhw,
+        params.dil_dhw,
     )
 
     print("Running Blackwell 3D Convolution test with:")
-    print(f"  Input shape (N, C, D, H, W): {ncdhw}")
-    print(f"  Filter shape (K, C, T, R, S): ({K}, {C}, {T}, {R}, {S})")
-    print(f"  Output shape (N, K, Z, P, Q): ({N}, {K}, {Z}, {P}, {Q})")
-    print(f"  Stride (Sd, Sh, Sw): {stride_dhw}")
-    print(f"  Upper padding (PadD, PadH, PadW): {upper_pad_dhw}")
-    print(f"  Lower padding (PadD, PadH, PadW): {lower_pad_dhw}")
-    print(f"  Dilation (DilD, DilH, DilW): {dil_dhw}")
-    print(f"  A/B data type: {ab_dtype}")
-    print(f"  D data type: {d_dtype}")
-    print(f"  Accumulator type: {acc_dtype}")
-    print(f"  MMA tiler (M, N): {mma_tiler_mn}")
-    print(f"  Preferred cluster shape (M, N): {preferred_cluster_shape_mn}")
-    print(f"  Fallback cluster shape (M, N): {fallback_cluster_shape_mn}")
-    print(f"  Swizzle size: {swizzle_size}")
-    print(f"  Raster along: {raster_along}")
-    print(f"  Use 2CTA instructions: {use_2cta_instrs}\n")
+    print(f"  Input shape (N, C, D, H, W): {params.ncdhw}")
+    print(
+        f"  Filter shape (K, C, T, R, S): ({params.K}, {params.C}, {params.T}, {params.R}, {params.S})"
+    )
+    print(f"  Output shape (N, K, Z, P, Q): ({params.N}, {params.K}, {Z}, {P}, {Q})")
+    print(f"  Stride (Sd, Sh, Sw): {params.stride_dhw}")
+    print(f"  Upper padding (PadD, PadH, PadW): {params.upper_pad_dhw}")
+    print(f"  Lower padding (PadD, PadH, PadW): {params.lower_pad_dhw}")
+    print(f"  Dilation (DilD, DilH, DilW): {params.dil_dhw}")
+    print(f"  A/B data type: {params.ab_dtype}")
+    print(f"  D data type: {params.d_dtype}")
+    print(f"  Accumulator type: {params.acc_dtype}")
+    print(f"  MMA tiler (M, N): {params.mma_tiler_mn}")
+    print(f"  Preferred cluster shape (M, N): {params.preferred_cluster_shape_mn}")
+    print(f"  Fallback cluster shape (M, N): {params.fallback_cluster_shape_mn}")
+    print(f"  Swizzle size: {params.swizzle_size}")
+    print(f"  Raster along: {params.raster_along}")
+    print(f"  Use 2CTA instructions: {params.use_2cta_instrs}\n")
 
     # Create input and filter tensors
     input_tensor, filter_tensor, output_tensor = prepare_fprop_tensors(
-        ncdhw, ktrs, (Z, P, Q), ab_dtype
+        params.ncdhw, params.ktrs, (Z, P, Q), params.ab_dtype
     )
 
     # Prepare cute tensors
-    input_, input_storage = create_cute_tensor(input_tensor, ab_dtype, leading_dim=4)
-    filter_, filter_storage = create_cute_tensor(filter_tensor, ab_dtype, leading_dim=4)
-    output_, output_storage = create_cute_tensor(output_tensor, d_dtype, leading_dim=4)
-    # Free staging buffers once consumed to bound peak memory and avoid OOM.
+    input_, input_storage = create_cute_tensor(
+        input_tensor, params.ab_dtype, leading_dim=4
+    )
+    filter_, filter_storage = create_cute_tensor(
+        filter_tensor, params.ab_dtype, leading_dim=4
+    )
+    output_, output_storage = create_cute_tensor(
+        output_tensor, params.d_dtype, leading_dim=4
+    )
+    # Free the staging tensor after conversion; output_storage owns the launch buffer.
     del output_tensor
+    if params.skip_ref_check:
+        input_tensor = None
+        filter_tensor = None
 
     # One bias value per output channel, in the bias element type: the epilogue's
     # 16-bit floor keeps it wider than a narrow output.
-    if use_bias:
-        bias_f32_src = torch.randn(ktrs[0], dtype=torch.float32, device="cuda")
+    if params.use_bias:
+        bias_f32_src = torch.randn(params.ktrs[0], dtype=torch.float32, device="cuda")
         bias_, bias_storage = create_cute_tensor(
-            bias_f32_src, bias_dtype, leading_dim=0
+            bias_f32_src, params.bias_dtype, leading_dim=0
         )
+        del bias_f32_src
     else:
         bias_storage = None
         bias_ = None
 
-    # Compile convolution kernel
-    print("Compiling kernel with cute.compile ...")
-    compiled_fn = compile_conv(
-        ab_dtype,
-        d_dtype,
-        acc_dtype,
-        mma_tiler=mma_tiler_mn,
-        preferred_cluster_shape_mn=preferred_cluster_shape_mn,
-        fallback_cluster_shape_mn=fallback_cluster_shape_mn,
-        swizzle_size=swizzle_size,
-        raster_along=raster_along,
-        use_2cta_instrs=use_2cta_instrs,
-        bias_dtype=bias_dtype if use_bias else None,
-        activation=activation,
-        frontendnext=frontend_cache_token(),
-    )
-
-    # A fresh non-default stream carries the kernel: CUDA graph capture, which the
-    # benchmark below uses, requires one.
+    # A fresh non-default stream carries the kernel, as required by CUDA graph
+    # capture during benchmarking.
     torch_stream = torch.cuda.Stream()
     current_stream = cuda.CUstream(torch_stream.cuda_stream)
 
-    # Run convolution. Pad / stride / dilation are passed as runtime
-    # cutlass.Int32, which the rt_ prefix marks, so one compiled cubin serves any
-    # geometry.
-    print("Running Blackwell 3D convolution...")
     # The inputs initialize on other streams; drain them so the kernel's
     # stream never reads a tensor mid-initialization.
     torch.cuda.synchronize()
-    compiled_fn(
+    # Pad / stride / dilation are passed as runtime cutlass.Int32, which the
+    # rt_ prefix marks, so one compiled cubin serves any geometry.
+    launch_args = (
         input_,
         filter_,
         output_,
         bias_,
         *rt_conv_scalars(
-            upper_pad=upper_pad_dhw,
-            lower_pad=lower_pad_dhw,
-            stride=stride_dhw,
-            dil=dil_dhw,
+            upper_pad=params.upper_pad_dhw,
+            lower_pad=params.lower_pad_dhw,
+            stride=params.stride_dhw,
+            dil=params.dil_dhw,
         ),
         current_stream,
     )
-    torch_stream.synchronize()
+    return {
+        "launch_args": launch_args,
+        "storage": SimpleNamespace(
+            P=P,
+            Q=Q,
+            Z=Z,
+            bias_storage=bias_storage,
+            current_stream=current_stream,
+            filter_storage=filter_storage,
+            filter_tensor=filter_tensor,
+            input_storage=input_storage,
+            input_tensor=input_tensor,
+            output_storage=output_storage,
+            torch_stream=torch_stream,
+        ),
+        "reference": SimpleNamespace(),
+        "metadata": params,
+    }
+
+
+def _verify_output(executable, tensors, params):
+    storage = tensors["storage"]
+
+    storage.torch_stream.synchronize()
 
     # TF32 off: the cuDNN reference convolution runs in full FP32.
     with torch.backends.cudnn.flags(enabled=True, allow_tf32=False):
-        if not skip_ref_check:
+        if not params.skip_ref_check:
             # Run PyTorch reference convolution
             print("Running PyTorch reference 3D convolution...")
             # Pytorch expects tensors to be in NCDHW format
-            input_ncdhw = input_tensor.permute(0, 4, 1, 2, 3)
-            # Free staging buffers once consumed to bound peak memory and avoid OOM;
-            # the view holds the input from here on.
-            del input_tensor
-            if upper_pad_dhw != lower_pad_dhw:
-                # F.conv3d only supports symmetric padding, so manually pad the input
-                # F.pad takes padding in reverse dimension order: (W_before, W_after,
-                # H_before, H_after, D_before, D_after)
+            input_ncdhw = storage.input_tensor.permute(0, 4, 1, 2, 3)
+            # The view owns the reference input from here on.
+            del storage.input_tensor
+            if params.upper_pad_dhw != params.lower_pad_dhw or any(
+                p < 0 for p in params.upper_pad_dhw
+            ):
+                # F.conv3d takes one non-negative padding per dimension for both
+                # sides, so asymmetric or negative padding pads or crops the input
+                # with F.pad. F.pad takes padding in reverse dimension order:
+                # (W_before, W_after, H_before, H_after, D_before, D_after)
                 pad_arg = (
-                    lower_pad_dhw[2],
-                    upper_pad_dhw[2],
-                    lower_pad_dhw[1],
-                    upper_pad_dhw[1],
-                    lower_pad_dhw[0],
-                    upper_pad_dhw[0],
+                    params.lower_pad_dhw[2],
+                    params.upper_pad_dhw[2],
+                    params.lower_pad_dhw[1],
+                    params.upper_pad_dhw[1],
+                    params.lower_pad_dhw[0],
+                    params.upper_pad_dhw[0],
                 )
                 input_ncdhw = F.pad(input_ncdhw, pad_arg)
                 conv_padding = (0, 0, 0)
             else:
-                conv_padding = upper_pad_dhw
+                conv_padding = params.upper_pad_dhw
             output_ref = F.conv3d(
                 input_ncdhw,
-                filter_tensor.permute(0, 4, 1, 2, 3),
-                stride=stride_dhw,
+                storage.filter_tensor.permute(0, 4, 1, 2, 3),
+                stride=params.stride_dhw,
                 padding=conv_padding,
-                dilation=dil_dhw,
+                dilation=params.dil_dhw,
             ).to(dtype=torch.float32)
-            # Free staging buffers once consumed to bound peak memory and avoid OOM.
             del input_ncdhw
             # bias_storage holds the exact bias-dtype values the kernel loads, so
             # float() reproduces them bit for bit.
-            if use_bias:
-                output_ref = output_ref + bias_storage.float().view(1, -1, 1, 1, 1)
-            output_ref = EPILOGUE_ACTIVATIONS[activation]["ref"](output_ref)
+            if params.use_bias:
+                output_ref = output_ref + storage.bias_storage.float().view(
+                    1, -1, 1, 1, 1
+                )
+            output_ref = EPILOGUE_ACTIVATIONS[params.activation]["ref"](output_ref)
             # The kernel applies the activation on the FP32 sum and narrows once, on
             # the device, so magnitudes past d_dtype's range saturate to its largest
             # finite value. The round trip needs the K-major layout the kernel writes,
             # whose leading extent carries the vectorized copy.
-            ref_narrow_byte_storage = (d_dtype.is_float and d_dtype.width <= 8) or (
-                d_dtype.is_integer and d_dtype.width == 4
-            )
+            ref_narrow_byte_storage = (
+                params.d_dtype.is_float and params.d_dtype.width <= 8
+            ) or (params.d_dtype.is_integer and params.d_dtype.width == 4)
             ref_narrow_storage_dtype = (
-                torch.uint8 if ref_narrow_byte_storage else torch_dtype(d_dtype)
+                torch.uint8 if ref_narrow_byte_storage else torch_dtype(params.d_dtype)
             )
             ref_device = output_ref.permute(0, 2, 3, 4, 1).contiguous().cuda()
             ref_narrow_storage = torch.empty(
@@ -2457,13 +2559,12 @@ def run(
             ref_narrow = from_dlpack(
                 ref_narrow_storage, assumed_align=16
             ).mark_layout_dynamic(leading_dim=4)
-            ref_narrow.element_type = d_dtype
+            ref_narrow.element_type = params.d_dtype
             ref_tensor = from_dlpack(ref_device, assumed_align=16).mark_layout_dynamic(
                 leading_dim=4
             )
             cute.testing.convert(ref_tensor, ref_narrow)
             cute.testing.convert(ref_narrow, ref_tensor)
-            # Free staging buffers once consumed to bound peak memory and avoid OOM.
             del ref_narrow, ref_narrow_storage
             output_ref = ref_device.permute(0, 4, 1, 2, 3)
             # Compare results
@@ -2471,97 +2572,75 @@ def run(
 
             # Convert to float32 for comparison
             # Transform output from (N, Z, P, Q, K) -> (N, K, Z, P, Q)
-            output_f32 = output_storage.permute(0, 4, 1, 2, 3).to(torch.float32)
+            output_f32 = storage.output_storage.permute(0, 4, 1, 2, 3).to(torch.float32)
             output_ref_f32 = output_ref.to(torch.float32)
 
             # Verify results
             torch.testing.assert_close(
                 output_f32,
                 output_ref_f32,
-                atol=tolerance,
+                atol=params.tolerance,
                 rtol=1e-03,
             )
             print("✓ Results match within tolerance!")
 
-    # Benchmark if requested
-    if iterations > 0:
+
+def _benchmark(executable, tensors, params):
+    compiled_fn = executable
+    storage = tensors["storage"]
+
+    if params.iterations > 0:
         print(
-            f"\nBenchmarking with {warmup_iterations} warmup and {iterations} iterations..."
+            f"\nBenchmarking with {params.warmup_iterations} warmup and {params.iterations} iterations..."
         )
 
-        def generate_tensors():
-            input_tensor, filter_tensor, output_tensor = prepare_fprop_tensors(
-                ncdhw, ktrs, (Z, P, Q), ab_dtype
-            )
-            input_, input_storage = create_cute_tensor(
-                input_tensor,
-                ab_dtype,
-                leading_dim=4,
-            )
-            filter_, filter_storage = create_cute_tensor(
-                filter_tensor,
-                ab_dtype,
-                leading_dim=4,
-            )
-            output_, output_storage = create_cute_tensor(
-                output_tensor,
-                d_dtype,
-                leading_dim=4,
-            )
-            # The bias is one of the tensors the kernel reads every iteration, so it
-            # rotates with the rest of the workspace and counts toward its bytes.
-            if use_bias:
-                ws_bias_, _ = create_cute_tensor(
-                    torch.randn(ktrs[0], dtype=torch.float32, device="cuda"),
-                    bias_dtype,
-                    leading_dim=0,
-                )
-            else:
-                ws_bias_ = None
-            # The workspace initializes on other streams; drain them so the
-            # benchmark stream never reads a tensor mid-initialization.
-            torch.cuda.synchronize()
-            return testing.JitArguments(
-                input_,
-                filter_,
-                output_,
-                ws_bias_,
-                *rt_conv_scalars(
-                    upper_pad=upper_pad_dhw,
-                    lower_pad=lower_pad_dhw,
-                    stride=stride_dhw,
-                    dil=dil_dhw,
-                ),
-                current_stream,
-            )
-
         workspace_count = 1
-        if use_cold_l2:
+        if params.use_cold_l2:
             one_workspace_bytes = (
-                input_storage.numel() * input_storage.element_size()
-                + filter_storage.numel() * filter_storage.element_size()
-                + output_storage.numel() * output_storage.element_size()
+                storage.input_storage.numel() * storage.input_storage.element_size()
+                + storage.filter_storage.numel() * storage.filter_storage.element_size()
+                + storage.output_storage.numel() * storage.output_storage.element_size()
             )
-            if bias_storage is not None:
+            if storage.bias_storage is not None:
                 one_workspace_bytes += (
-                    bias_storage.numel() * bias_storage.element_size()
+                    storage.bias_storage.numel() * storage.bias_storage.element_size()
                 )
             workspace_count = testing.get_workspace_count(
-                one_workspace_bytes, warmup_iterations, iterations
+                one_workspace_bytes, params.warmup_iterations, params.iterations
             )
 
         # exec_time is in microseconds
         exec_time = testing.benchmark(
             compiled_fn,
-            workspace_generator=generate_tensors,
+            workspace_generator=partial(
+                _create_benchmark_args,
+                P=storage.P,
+                Q=storage.Q,
+                Z=storage.Z,
+                ab_dtype=params.ab_dtype,
+                bias_dtype=params.bias_dtype,
+                current_stream=storage.current_stream,
+                d_dtype=params.d_dtype,
+                dil_dhw=params.dil_dhw,
+                ktrs=params.ktrs,
+                lower_pad_dhw=params.lower_pad_dhw,
+                ncdhw=params.ncdhw,
+                stride_dhw=params.stride_dhw,
+                upper_pad_dhw=params.upper_pad_dhw,
+                use_bias=params.use_bias,
+            ),
             workspace_count=workspace_count,
-            stream=current_stream,
-            warmup_iterations=warmup_iterations,
-            iterations=iterations,
+            stream=storage.current_stream,
+            warmup_iterations=params.warmup_iterations,
+            iterations=params.iterations,
             use_cuda_graphs=True,
         )
         runtime_s = exec_time / 1.0e6
-        fmas = (N * Z * P * Q) * K * (C * T * R * S)
+        fmas = (
+            (params.N * storage.Z * storage.P * storage.Q)
+            * params.K
+            * (params.C * params.T * params.R * params.S)
+        )
         flop = 2 * fmas
         gflop = flop / 1.0e9
         gflops = gflop / runtime_s
@@ -2570,6 +2649,57 @@ def run(
         print("GFLOPS          : ", gflops)
 
         return exec_time
+
+
+def compile(**cfg):  # noqa: A001
+    return _compile_kernel(_resolve_config(**cfg))
+
+
+def prepare_tensors(**cfg):
+    return _create_workspace(_resolve_config(**cfg))
+
+
+def run(executable, tensors, stream):
+    args = list(tensors["launch_args"])
+    args[-1] = stream
+    return executable(*args)
+
+
+def run_standalone(
+    ncdhw: Tuple[int, int, int, int, int],
+    ktrs: Tuple[int, int, int, int],
+    stride_dhw: Tuple[int, int, int] = (1, 1, 1),
+    upper_pad_dhw: Tuple[int, int, int] = (0, 0, 0),
+    lower_pad_dhw: Tuple[int, int, int] = (0, 0, 0),
+    dil_dhw: Tuple[int, int, int] = (1, 1, 1),
+    ab_dtype: Type[cutlass.Numeric] = cutlass.Float16,
+    d_dtype: Type[cutlass.Numeric] = cutlass.Float16,
+    acc_dtype: Type[cutlass.Numeric] = cutlass.Float32,
+    mma_tiler_mn: Tuple[int, int] = (128, 128),
+    preferred_cluster_shape_mn: Tuple[int, int] = (1, 1),
+    fallback_cluster_shape_mn: Tuple[int, int] = (1, 1),
+    swizzle_size: int = 1,
+    raster_along: Literal["m", "n"] = "m",
+    use_2cta_instrs: bool = False,
+    tolerance: float = 1e-01,
+    warmup_iterations: int = 0,
+    iterations: int = 0,
+    use_cold_l2: bool = False,
+    skip_ref_check: bool = False,
+    use_bias: bool = False,
+    bias_dtype: Optional[Type[cutlass.Numeric]] = None,
+    activation: str = "identity",
+    **kwargs,
+):
+    """Run the shared compile, preparation, launch, validation, and timing path."""
+    cfg = locals()
+    cfg.update(cfg.pop("kwargs"))
+    executable = compile(**cfg)
+    tensors = prepare_tensors(**cfg)
+    print("Running Blackwell 3D convolution...")
+    run(executable, tensors, tensors["launch_args"][-1])
+    _verify_output(executable, tensors, tensors["metadata"])
+    return _benchmark(executable, tensors, tensors["metadata"])
 
 
 if __name__ == "__main__":
@@ -2689,7 +2819,7 @@ if __name__ == "__main__":
         type=str,
         choices=["m", "n"],
         default="m",
-        help="Rasterization order of clusters. Only used when swizzle_size > 1",
+        help="Rasterization order of clusters",
     )
     # Testing parameters
     parser.add_argument(
@@ -2737,8 +2867,9 @@ if __name__ == "__main__":
             cutlass.BFloat16,
         ],
         default=None,
-        help="Bias element type. Left unset it is derived from the output type, "
-        "which has a 16-bit floor.",
+        help="Bias element type, used with --use_bias. Defaults to the output "
+        "type for 16-bit or wider float outputs, BFloat16 for narrower float "
+        "outputs, and Float32 for integer outputs.",
     )
     parser.add_argument(
         "--activation",
@@ -2750,6 +2881,10 @@ if __name__ == "__main__":
     )
 
     args = parser.parse_args()
+    if args.iterations > 0:
+        from helpers.benchmark_notice import print_benchmark_notice
+
+        print_benchmark_notice()
 
     if len(args.ncdhw) != 5:
         parser.error("--ncdhw must contain exactly 5 values (N,C,D,H,W)")
@@ -2758,7 +2893,7 @@ if __name__ == "__main__":
     if len(args.mma_tiler_mn) != 2:
         parser.error("--mma_tiler_mn must contain exactly 2 values (M,N)")
 
-    run(
+    run_standalone(
         args.ncdhw,
         args.ktrs,
         args.stride_dhw,
