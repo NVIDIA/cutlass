@@ -606,16 +606,20 @@ CUTLASS_HOST_DEVICE complex<T> sqrt(complex<T> const &z) {
                     (imag(z) < 0 ? T(-1) : T(1)) * sqrt(sqrt(norm(z)) - real(z)));
 }
 
-/// Computes the cosine of complex z.
+/// Computes the cosine of complex z: cos(z) = (exp(iz) + exp(-iz)) / 2
 template <typename T>
 CUTLASS_HOST_DEVICE complex<T> cos(complex<T> const &z) {
-  return (exp(z) + exp(-z)) / T(2);
+  complex<T> iz(-imag(z), real(z));       // i * z
+  complex<T> neg_iz(imag(z), -real(z));   // -i * z
+  return (exp(iz) + exp(neg_iz)) / T(2);
 }
 
-/// Computes the sin of complex z.
+/// Computes the sine of complex z: sin(z) = (exp(iz) - exp(-iz)) / (2i) = (exp(-iz) - exp(iz)) * i/2
 template <typename T>
 CUTLASS_HOST_DEVICE complex<T> sin(complex<T> const &z) {
-  return (exp(-z) - exp(z)) * complex<T>(T(0), T(1) / T(2));
+  complex<T> iz(-imag(z), real(z));       // i * z
+  complex<T> neg_iz(imag(z), -real(z));   // -i * z
+  return (exp(neg_iz) - exp(iz)) * complex<T>(T(0), T(1) / T(2));
 }
 
 /// Comparison
