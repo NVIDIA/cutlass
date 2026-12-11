@@ -54,6 +54,7 @@ from ..typing import (
     Int32,
     Uint32,
     Int64,
+    Float8E5M2,
     FloatNV8E5M3FNU,
     Float16,
     Float32,
@@ -3397,17 +3398,19 @@ def cvt_i4x8_to_bf16x8(
 def cvt_i4x8_to_mxf8x8_impl(
     src_i32: ir.Value,
     *,
+    fp8_type: Optional[ir.Type] = None,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> ir.Value:
     """Convert eight packed int4 values to two int32 words of FP8 bytes.
 
     ``src_i32`` holds eight signed int4 values, one nibble per element. The
-    inline PTX uses ``prmt.b32`` with positive and negative E4M3 lookup tables
+    inline PTX uses ``prmt.b32`` with positive and negative FP8 lookup tables
     to produce the raw FP8 byte encodings in two 32-bit words.
 
     :param src_i32: Packed int4 source value containing eight 4-bit elements.
     :type src_i32: i32
+    :param fp8_type: FP8 encoding type; defaults to E4M3 when omitted.
     :return: Vector of two i32 values, each containing four packed FP8 bytes.
     :rtype: vector<2xi32>
     """
@@ -3417,10 +3420,13 @@ def cvt_i4x8_to_mxf8x8_impl(
     one = arith.constant(Int32.mlir_type, 1, loc=loc, ip=ip)
     sixteen = arith.constant(Int32.mlir_type, 16, loc=loc, ip=ip)
 
-    POS_E4M3s_REG1 = arith.constant(Int32.mlir_type, 0x44403800, loc=loc, ip=ip)
-    POS_E4M3s_REG2 = arith.constant(Int32.mlir_type, 0x4E4C4A48, loc=loc, ip=ip)
-    NEG_E4M3s_REG1 = arith.constant(Int32.mlir_type, 0xCACCCED0, loc=loc, ip=ip)
-    NEG_E4M3s_REG2 = arith.constant(Int32.mlir_type, 0xB8C0C4C8, loc=loc, ip=ip)
+    if fp8_type == Float8E5M2.mlir_type:
+        lut = (0x42403C00, 0x47464544, 0xC5C6C7C8, 0xBCC0C2C4)
+    else:
+        lut = (0x44403800, 0x4E4C4A48, 0xCACCCED0, 0xB8C0C4C8)
+    pos_lo, pos_hi, neg_lo, neg_hi = (
+        arith.constant(Int32.mlir_type, value, loc=loc, ip=ip) for value in lut
+    )
 
     sign = arith.andi(src_i32, sign_mask, loc=loc, ip=ip)
     sign = arith.shrui(sign, one, loc=loc, ip=ip)
@@ -3433,10 +3439,10 @@ def cvt_i4x8_to_mxf8x8_impl(
         rst = llvm.inline_asm(
             Int32.mlir_type,
             [
-                POS_E4M3s_REG1,
-                POS_E4M3s_REG2,
-                NEG_E4M3s_REG1,
-                NEG_E4M3s_REG2,
+                pos_lo,
+                pos_hi,
+                neg_lo,
+                neg_hi,
                 lut_idx,
                 final_prmt_idx,
             ],
@@ -3462,6 +3468,7 @@ def cvt_i4x8_to_mxf8x8(
     src_vec8: ir.Value,
     *,
     dst_type: ir.Type,
+    fp8_type: Optional[ir.Type] = None,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> ir.Value:
@@ -3478,12 +3485,18 @@ def cvt_i4x8_to_mxf8x8(
     :type src_vec8: vector<8xi4>
     :param dst_type: MLIR element type for the output bytes, usually ``Int8.mlir_type``.
     :type dst_type: ir.Type
+    :param fp8_type: FP8 encoding type when ``dst_type`` is a raw byte type.
     :return: Vector with eight FP8 elements.
     :rtype: vector<8 x dst_type>
     """
     # Pack 8 int4 values into 1 int32 value and fill upper bits with 0.
     src_i32 = llvm.bitcast(Int32.mlir_type, src_vec8, loc=loc, ip=ip)
-    rst_i32x2 = cvt_i4x8_to_mxf8x8_impl(src_i32, loc=loc, ip=ip)
+    rst_i32x2 = cvt_i4x8_to_mxf8x8_impl(
+        src_i32,
+        fp8_type=dst_type if fp8_type is None else fp8_type,
+        loc=loc,
+        ip=ip,
+    )
     vec_mxf8x8_type = ir.VectorType.get([8], dst_type, loc=loc)
     return llvm.bitcast(vec_mxf8x8_type, rst_i32x2, loc=loc, ip=ip)
 
