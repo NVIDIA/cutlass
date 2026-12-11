@@ -64,20 +64,13 @@ namespace detail {
 // with fast paths for lists of size 2 and 4 (Top-2 and Top-4).
 // Generic implementations may result in greater register use and branching,
 // and should be avoided.
-// Fast paths for Top-2 and Top-4 are written in inline PTX directly.
+// Fast paths lower directly to branchless FMNMX instructions.
 
 CUTLASS_DEVICE
 Array<float, 2> top_2_reduce_scalar(Array<float, 2> a, float scalar) {
   Array<float, 2> out;
-  asm volatile(
-      "{\n"
-      "  .reg .f32 mx;\n"
-      "  .reg .pred p;\n"
-      "  max.f32 mx, %3, %4;\n"
-      "  setp.gtu.f32 p, %2, %4;\n"
-      "  selp.f32 %1, mx, %2, p;\n"
-      "  selp.f32 %0, %2, %4, p;\n"
-      "}\n" : "=f"(out[0]), "=f"(out[1]) : "f"(a[0]), "f"(a[1]), "f"(scalar));
+  out[0] = fmaxf(a[0], scalar);
+  out[1] = fmaxf(a[1], fminf(a[0], scalar));
   return out;
 }
 
@@ -101,96 +94,35 @@ Array<float, 2> top_2_reduce(Array<float, 2> a, Array<float, 2> b) {
 CUTLASS_DEVICE
 Array<float, 4> top_4_reduce_scalar(Array<float, 4> a, float scalar) {
   Array<float, 4> out;
-  asm volatile(
-      "{\n"
-      "  .reg .f32 mx;\n"                   // max(a3, b)
-      "  .reg .pred p0;\n"                  // a0 > b
-      "  .reg .pred p1;\n"                  // a1 > b
-      "  .reg .pred p2;\n"                  // a2 > b
-      "  max.f32 mx, %7, %8;\n"             // max(a3, b)
-      "  setp.gtu.f32 p0, %4, %8;\n"        // a0 > b
-      "  setp.gtu.f32 p1, %5, %8;\n"        // a1 > b
-      "  setp.gtu.f32 p2, %6, %8;\n"        // a2 > b
-      "  selp.f32 %3, mx, %6, p2;\n"        // a2 > b ? max(a3, b) : a2
-      "  selp.f32 %2, %6, %8, p2;\n"        // a1 = a2 > b ? a2 : b
-      "  selp.f32 %2, %2, %5, p1;\n"        // a1 > b ? max(a2, b) : a1 == a1 > b ? a1 : old_a1
-      "  selp.f32 %1, %5, %8, p1;\n"        // a0 = a1 > b ? a1 : b
-      "  selp.f32 %1, %1, %4, p0;\n"        // a0 > b ? max(a1, b) : a0 == a0 > b ? a0 : old_a0
-      "  selp.f32 %0, %4, %8, p0;\n"        // a0 = a0 > b ? a0 : b
-      "}\n" :
-      "=f"(out[0]), "=f"(out[1]), "=f"(out[2]), "=f"(out[3]) :
-      "f"(a[0]), "f"(a[1]), "f"(a[2]), "f"(a[3]), "f"(scalar));
+  float r0 = fminf(a[0], scalar);
+  out[0]   = fmaxf(a[0], scalar);
+  float r1 = fminf(a[1], r0);
+  out[1]   = fmaxf(a[1], r0);
+  float r2 = fminf(a[2], r1);
+  out[2]   = fmaxf(a[2], r1);
+  out[3]   = fmaxf(a[3], r2);
   return out;
 }
 
 CUTLASS_DEVICE
 Array<float, 4> top_4_reduce(Array<float, 4> a, Array<float, 4> b) {
+  // Antipodal max produces the 4-element bitonic top-4 sequence;
+  // a 2-stage bitonic merge then restores descending order in 12 FMNMX instructions.
+  float m0 = fmaxf(a[0], b[3]);
+  float m1 = fmaxf(a[1], b[2]);
+  float m2 = fmaxf(a[2], b[1]);
+  float m3 = fmaxf(a[3], b[0]);
+
+  float t0 = fmaxf(m0, m2);
+  float t2 = fminf(m0, m2);
+  float t1 = fmaxf(m1, m3);
+  float t3 = fminf(m1, m3);
+
   Array<float, 4> out;
-  asm volatile(
-      "{\n"
-      "  .reg .f32 mxa0b1;\n"                          // max(a0, b1)
-      "  .reg .f32 mxa1b0;\n"                          // max(a1, b0)
-
-      "  .reg .f32 mxa2b0;\n"                          // max(a2, b0)
-      "  .reg .f32 mxa1b1;\n"                          // max(a1, b1)
-      "  .reg .f32 mxa0b2;\n"                          // max(a1, b1)
-
-      "  .reg .f32 mxa1b2;\n"                          // max(a1, b2)
-      "  .reg .f32 mxa2b1;\n"                          // max(a2, b1)
-      "  max.f32 mxa1b2, %5, %10;\n"
-      "  max.f32 mxa2b1, %6, %9;\n"
-
-      "  .reg .f32 mxa3b0;\n"                          // max(a1, b2)
-      "  .reg .f32 mxa0b3;\n"                          // max(a2, b1)
-      "  max.f32 mxa3b0, %7, %8;\n"
-      "  max.f32 mxa0b3, %4, %11;\n"
-
-      "  .reg .pred pa0b0;\n"                          // a0 > b0
-      "  .reg .pred pa1b0;\n"                          // a1 > b0
-      "  .reg .pred pa2b0;\n"                          // a2 > b0
-      "  .reg .pred pa0b1;\n"                          // a0 > b1
-      "  .reg .pred pa1b1;\n"                          // a1 > b1
-      "  .reg .pred pa0b2;\n"                          // a0 > b2
-      "  .reg .pred pb2a0;\n"                          // b1 > a0
-      "  .reg .pred pb1a0;\n"                          // b1 > a0
-
-      "  setp.gtu.f32 pa0b0, %4, %8;\n"                // a0 > b0
-      "  setp.gtu.f32 pa1b0, %5, %8;\n"                // a1 > b0
-      "  setp.gtu.f32 pa2b0, %6, %8;\n"                // a2 > b0
-      "  setp.gtu.f32 pa0b1, %4, %9;\n"                // a0 > b1
-      "  setp.gtu.f32 pa1b1, %5, %9;\n"                // a1 > b1
-      "  setp.gtu.f32 pa0b2, %4, %10;\n"               // a0 > b2
-
-      "  not.pred pb2a0, pa0b2;\n"
-      "  not.pred pb1a0, pa0b1;\n"
-
-      "  selp.f32 mxa1b0, %5, %8, pa1b0;\n"            // max(a1, b0)
-      "  selp.f32 mxa0b1, %4, %9, pa0b1;\n"            // max(a0, b1)
-
-      "  selp.f32 mxa1b1, %5, %9, pa1b1;\n"            // max(a1, b1)
-      "  selp.f32 mxa2b0, %6, %8, pa2b0;\n"            // max(a2, b0)
-      "  selp.f32 mxa0b2, %4, %10, pa0b2;\n"           // max(a0, b2)
-
-      // a0
-      "  selp.f32 %0, %4, %8, pa0b0;\n"                // a0 = a0 > b0 ? a0 : b0
-
-      // a1
-      "  selp.f32 %1, mxa1b0, mxa0b1, pa0b0;\n"        // a1 = a0 > b0 ? max(a1, b0) : max(a0, b1)
-
-      // a2
-      "  mov.f32 %2, mxa1b1;\n"                        // a2 = max(a1, b1) ** most likely case
-      "  selp.f32 %2, mxa2b0, %2, pa1b0;\n"            // a0 > a1 > b0
-      "  selp.f32 %2, mxa0b2, %2, pb1a0;\n"            // b0 > b1 > a0
-
-      // a3
-      "  mov.f32 %3, mxa1b2;\n"                        // a3 = max(a1, b2) ** one of the most likely cases
-      "  selp.f32 %3, mxa2b1, %3, pa1b1;\n"            // a3 = a1 > b1 ? max(a2, b1) ** second most likely case
-      "  selp.f32 %3, mxa3b0, %3, pa2b0;\n"            // a0 > a1 > a2 > b0
-      "  selp.f32 %3, mxa0b3, %3, pb2a0;\n"            // b0 > b1 > b2 > a0
-      "}\n" :
-      "=f"(out[0]), "=f"(out[1]), "=f"(out[2]), "=f"(out[3]) :
-      "f"(a[0]), "f"(a[1]), "f"(a[2]), "f"(a[3]),
-      "f"(b[0]), "f"(b[1]), "f"(b[2]), "f"(b[3]));
+  out[0] = fmaxf(t0, t1);
+  out[1] = fminf(t0, t1);
+  out[2] = fmaxf(t2, t3);
+  out[3] = fminf(t2, t3);
   return out;
 }
 
