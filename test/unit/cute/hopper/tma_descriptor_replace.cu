@@ -47,31 +47,29 @@ using namespace cute;
 
 namespace cutlass::test {
 
-template <class T, class SmemLayout>
+using Element = uint16_t;
+using SmemLayout = Layout<Shape<_16, _16, _1>, Stride<_1, _16, _256>>;
+
 struct ReplaceSharedStorage {
   alignas(128) TmaDescriptor smem_desc;
-  alignas(128) ArrayEngine<T, cosize_v<SmemLayout>> smem_tile;
+  alignas(128) ArrayEngine<Element, cosize_v<SmemLayout>> smem_tile;
   alignas(16) uint64_t mbar;
 };
 
-template <class T, class TiledCopy, class SmemLayout, class OutGmemLayout, bool BroadcastMode2>
+template <bool BroadcastMode2, class TiledCopy, class OutGmemLayout>
 __global__ void
 tma_descriptor_replace_kernel(
     CUTE_GRID_CONSTANT TiledCopy const tma,
     TmaDescriptor* gmem_desc,
-    T* g_out,
+    Element* g_out,
     OutGmemLayout out_layout,
-    SmemLayout smem_layout,
-    uint32_t dim0,
-    uint32_t dim1,
-    uint32_t dim2,
     uint64_t stride1_bytes,
     uint64_t stride2_bytes,
     int* executed)
 {
 #if defined(CUTE_ARCH_DEVICE_MODIFIABLE_TMA_SM90_ENABLED)
-  using Storage = ReplaceSharedStorage<T, SmemLayout>;
-  __shared__ Storage storage;
+  __shared__ ReplaceSharedStorage storage;
+  SmemLayout smem_layout;
 
   int const tid = threadIdx.x;
   if (tid == 0) {
@@ -83,7 +81,9 @@ tma_descriptor_replace_kernel(
   // tma_descriptor_replace_dims_strides_in_shared_mem writes to a read-only
   // `const uint64_t = 0` inline-asm operand, NVVM can alias that register with
   // the constant 0 stride and write `&smem_desc` into global_stride[1..3].
-  array<uint32_t, 5> prob_shape = {dim0, dim1, dim2, 1u, 1u};
+  array<uint32_t, 5> prob_shape = {
+      uint32_t(size<0>(out_layout)), uint32_t(size<1>(out_layout)),
+      uint32_t(size<2>(out_layout)), 1u, 1u};
   array<uint64_t, 5> prob_stride = {
       0ull,
       stride1_bytes,
@@ -149,10 +149,6 @@ tma_descriptor_replace_kernel(
   (void)gmem_desc;
   (void)g_out;
   (void)out_layout;
-  (void)smem_layout;
-  (void)dim0;
-  (void)dim1;
-  (void)dim2;
   (void)stride1_bytes;
   (void)stride2_bytes;
   if (threadIdx.x == 0) {
@@ -175,10 +171,9 @@ device_supports_modifiable_tma()
   return prop.major >= 9;
 }
 
-template <bool BroadcastMode2, class InitLayout>
+template <bool BroadcastMode2>
 void
 run_tma_descriptor_replace_test(
-    InitLayout const& init_layout,
     uint32_t new_d0,
     uint32_t new_d1,
     uint32_t new_d2,
@@ -189,18 +184,19 @@ run_tma_descriptor_replace_test(
     GTEST_SKIP() << "Requires SM90+ GPU for modifiable TMA descriptors.";
   }
 
-  using T = uint16_t;
   // Allocate 16 KiB backing memory with distinct values per element so any
   // corrupted mode-2 stride (such as &smem_desc) reads visibly wrong data
   // without faulting out of bounds.
   constexpr int kBackingElems = 8192;
-  thrust::host_vector<T> h_in(kBackingElems);
+  thrust::host_vector<Element> h_in(kBackingElems);
   for (int i = 0; i < kBackingElems; ++i) {
-    h_in[i] = static_cast<T>((i * 7 + 1) & 0xFFFF);
+    h_in[i] = static_cast<Element>((i * 7 + 1) & 0xFFFF);
   }
-  thrust::device_vector<T> d_in = h_in;
+  thrust::device_vector<Element> d_in = h_in;
 
-  auto smem_layout = Layout<Shape<_16, _16, _1>, Stride<_1, _16, _256>>{};
+  auto smem_layout = SmemLayout{};
+  auto init_layout = make_layout(make_shape(16, 16, BroadcastMode2 ? 4 : 2),
+                                 make_stride(Int<1>{}, 16, 256));
   Tensor g_init = make_tensor(make_gmem_ptr(raw_pointer_cast(d_in.data())), init_layout);
   auto tma = make_tma_copy(SM90_TMA_LOAD{}, g_init, smem_layout);
 
@@ -209,21 +205,17 @@ run_tma_descriptor_replace_test(
       make_stride(Int<1>{}, int(new_d0), int(new_d0 * new_d1)));
 
   thrust::device_vector<TmaDescriptor> d_desc(1);
-  thrust::device_vector<T> d_out(new_d0 * new_d1 * new_d2, T(0));
+  thrust::device_vector<Element> d_out(new_d0 * new_d1 * new_d2, Element(0));
   thrust::device_vector<int> d_executed(1, 0);
 
-  tma_descriptor_replace_kernel<T, decltype(tma), decltype(smem_layout), decltype(out_layout), BroadcastMode2>
+  tma_descriptor_replace_kernel<BroadcastMode2>
       <<<1, 32>>>(
           tma,
           raw_pointer_cast(d_desc.data()),
           raw_pointer_cast(d_out.data()),
           out_layout,
-          smem_layout,
-          new_d0,
-          new_d1,
-          new_d2,
-          uint64_t(new_s1) * sizeof(T),
-          uint64_t(new_s2) * sizeof(T),
+          uint64_t(new_s1) * sizeof(Element),
+          uint64_t(new_s2) * sizeof(Element),
           raw_pointer_cast(d_executed.data()));
   ASSERT_EQ(cudaGetLastError(), cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
@@ -233,7 +225,7 @@ run_tma_descriptor_replace_test(
     GTEST_SKIP() << "Binary not compiled with CUTE_ARCH_DEVICE_MODIFIABLE_TMA_SM90_ENABLED.";
   }
 
-  thrust::host_vector<T> h_out = d_out;
+  thrust::host_vector<Element> h_out = d_out;
   int const expected_s2 = BroadcastMode2 ? 0 : new_s2;
   for (int slice = 0; slice < int(new_d2); ++slice) {
     for (int j = 0; j < int(new_d1); ++j) {
@@ -255,16 +247,14 @@ TEST(CuTe_TmaDescriptor, ReplaceDimsStrides_BroadcastZeroStride)
 {
   // Initial descriptor has non-zero mode-2 stride (512 bytes); the kernel updates
   // mode-2 stride to compile-time 0 so all 4 slices must read slice 0.
-  auto init_layout = make_layout(make_shape(16, 16, 4), make_stride(Int<1>{}, 16, 256));
-  run_tma_descriptor_replace_test<true>(init_layout, 16u, 16u, 4u, 16, 0);
+  run_tma_descriptor_replace_test<true>(16u, 16u, 4u, 16, 0);
 }
 
 TEST(CuTe_TmaDescriptor, ReplaceDimsStrides_ReshapeAndStride)
 {
   // Initial descriptor covers (16, 16, 2) with strides (1, 16, 256); replace all
   // three active dims and both strides to (32, 32, 3) with padded strides (1, 48, 2048).
-  auto init_layout = make_layout(make_shape(16, 16, 2), make_stride(Int<1>{}, 16, 256));
-  run_tma_descriptor_replace_test<false>(init_layout, 32u, 32u, 3u, 48, 2048);
+  run_tma_descriptor_replace_test<false>(32u, 32u, 3u, 48, 2048);
 }
 
 #endif // CUTLASS_ARCH_MMA_MODIFIABLE_TMA_SM90_SUPPORTED
