@@ -42,6 +42,7 @@ from .common import DSLUserCodeTypeError
 from .diagnostics import DiagId
 from .._mlir_helpers import arith as arith_helper
 from .._mlir_helpers.arith import ArithValue
+from .._mlir_helpers.dominance import value_reaches_current_ip
 from .._mlir_helpers.vector import Vector
 from .._mlir_helpers.op import dsl_user_op
 
@@ -2764,7 +2765,7 @@ class Boolean(Integer, metaclass=IntegerMeta, width=1, signed=True, mlir_type=T.
         :return: The int8 value of this Boolean
         :rtype: ir.Value
         """
-        if self._value_int8 is not None:
+        if self._value_int8 is not None and value_reaches_current_ip(self._value_int8):
             return self._value_int8
         self._value_int8 = Int8(self.value, loc=loc, ip=ip).ir_value()
         return self._value_int8
