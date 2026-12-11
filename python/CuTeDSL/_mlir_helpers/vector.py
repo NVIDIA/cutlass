@@ -761,9 +761,18 @@ class Vector(ArithValue):
         loc: Optional[ir.Location] = None,
         ip: Optional[ir.InsertionPoint] = None,
     ) -> "Vector":
-        other = self._broadcast_scalar_operand(other, loc=loc, ip=ip)
-        result = super().__truediv__(other, loc=loc, ip=ip)
-        return self._wrap_like(result)
+        from ..base_dsl.typing import Float32
+
+        lhs = self
+        if not self._dtype.is_float:
+            # Promote before coercing/broadcasting the other operand so that
+            # floating-point scalars are never narrowed to the integer dtype.
+            lhs = self.to(Float32, loc=loc, ip=ip)
+            if isinstance(other, Vector) and not other._dtype.is_float:
+                other = other.to(Float32, loc=loc, ip=ip)
+        other = lhs._broadcast_scalar_operand(other, loc=loc, ip=ip)
+        result = ArithValue.__truediv__(lhs, other, loc=loc, ip=ip)
+        return self._wrap_result(result, dtype=lhs.dtype, loc=loc, ip=ip)
 
     @dsl_user_op
     def __rtruediv__(
@@ -773,9 +782,16 @@ class Vector(ArithValue):
         loc: Optional[ir.Location] = None,
         ip: Optional[ir.InsertionPoint] = None,
     ) -> "Vector":
-        other = self._broadcast_scalar_operand(other, loc=loc, ip=ip)
-        result = super().__rtruediv__(other, loc=loc, ip=ip)
-        return self._wrap_like(result)
+        from ..base_dsl.typing import Float32
+
+        rhs = self
+        if not self._dtype.is_float:
+            rhs = self.to(Float32, loc=loc, ip=ip)
+            if isinstance(other, Vector) and not other._dtype.is_float:
+                other = other.to(Float32, loc=loc, ip=ip)
+        other = rhs._broadcast_scalar_operand(other, loc=loc, ip=ip)
+        result = ArithValue.__rtruediv__(rhs, other, loc=loc, ip=ip)
+        return self._wrap_result(result, dtype=rhs.dtype, loc=loc, ip=ip)
 
     # =========================================================================
     # Reduction — vector.reduction wrapper
