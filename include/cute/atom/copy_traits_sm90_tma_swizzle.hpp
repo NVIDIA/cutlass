@@ -53,15 +53,15 @@ get_tma_swizzle_bits(Swizzle<B,M,S>)
     if constexpr (B == 2) { return TMA::SmemSwizzleBits::B64; }
     if constexpr (B == 1) { return TMA::SmemSwizzleBits::B32; }
     if constexpr (B == 0) { return TMA::SmemSwizzleBits::DISABLE; }
-  } else
-
-  if constexpr (M == 5 || M == 6) {
-    static_assert(B == 2, "Expected B = 2 when M == 5 or 6. Unsupported layout swizzle.");
-    // S-condition as well?
+  } else if constexpr (M == 5) {
+    static_assert(B == 2, "Expected B = 2 when M == 5. Unsupported layout swizzle.");
+    static_assert(S == 2, "Expected S = 2 when M == 5. Unsupported layout swizzle.");
     return TMA::SmemSwizzleBits::B128;
-  } else
-
-  {
+  } else if constexpr (M == 6) {
+    static_assert(B == 1, "Expected B = 1 when M == 6. Unsupported layout swizzle.");
+    static_assert(S == 1, "Expected S = 1 when M == 6. Unsupported layout swizzle.");
+    return TMA::SmemSwizzleBits::B128;
+  } else {
     static_assert(M < 0, "Unsupported layout swizzle.");
   }
 }
@@ -89,7 +89,8 @@ get_tma_swizzle_base(Swizzle<B,M,S>)
     static_assert(S == 2, "Expected S = 2 when M == 5. Unsupported layout swizzle.");
     return TMA::SmemSwizzleBase::SWIZZLE_BASE_32B;
   } else if constexpr (M == 6) {
-    static_assert(B == 2, "Expected B = 2 when M == 5. Unsupported layout swizzle.");
+    static_assert(B == 1, "Expected B = 1 when M == 6. Unsupported layout swizzle.");
+    static_assert(S == 1, "Expected S = 1 when M == 6. Unsupported layout swizzle.");
     return TMA::SmemSwizzleBase::SWIZZLE_BASE_64B;
   } 
   #if 1
