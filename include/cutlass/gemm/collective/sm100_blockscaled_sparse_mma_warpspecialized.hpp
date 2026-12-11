@@ -1225,6 +1225,8 @@ struct CollectiveMma<
 
         if (cute::elect_one_sync()) {
           copy(tiled_copy_s2t_E,   thr_tCsE_s2t(_,_,_,_,read_stage),   thr_tCtE_s2t);
+          // Order the refill of the TMEM scale factors after the MMAs that read the previous ones
+          cutlass::arch::fence_tmem_before_thread_sync();
           copy(tiled_copy_s2t_SFA, thr_tCsSFA_s2t(_,_,_,_,read_stage), thr_tCtSFA_s2t);
           copy(tiled_copy_s2t_SFB, thr_tCsSFB_s2t(_,_,_,_,read_stage), thr_tCtSFB_s2t);
         }
@@ -1274,6 +1276,8 @@ struct CollectiveMma<
 
       if (cute::elect_one_sync()) {
         copy(tiled_copy_s2t_E,   thr_tCsE_s2t(_,_,_,_,read_stage),   thr_tCtE_s2t);
+        // Order the refill of the TMEM scale factors after the MMAs that read the previous ones
+        cutlass::arch::fence_tmem_before_thread_sync();
         copy(tiled_copy_s2t_SFA, thr_tCsSFA_s2t(_,_,_,_,read_stage), thr_tCtSFA_s2t);
         copy(tiled_copy_s2t_SFB, thr_tCsSFB_s2t(_,_,_,_,read_stage), thr_tCtSFB_s2t);
       }

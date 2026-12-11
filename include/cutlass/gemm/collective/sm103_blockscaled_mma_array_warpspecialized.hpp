@@ -1267,6 +1267,8 @@ struct CollectiveMma<
         pipeline_sf.consumer_wait(mainloop_pipe_sf_consumer_state, barrier_token_sf);
         int read_stage_sf_buffer0 = mainloop_pipe_sf_consumer_state.index();
         if (cute::elect_one_sync()) {
+          // Order the refill of the TMEM scale factors after the MMAs that read the previous ones
+          cutlass::arch::fence_tmem_before_thread_sync();
           copy(tiled_copy_s2t_SFA, tCsSFA_s2t(_,_,_,_,read_stage_sf_buffer0), tCtSFA_s2t);
           copy(tiled_copy_s2t_SFB, tCsSFB_s2t(_,_,_,_,read_stage_sf_buffer0), tCtSFB_s2t);
         }
