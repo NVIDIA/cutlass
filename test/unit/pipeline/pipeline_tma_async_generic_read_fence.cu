@@ -132,62 +132,44 @@ generic_read_tma_refill_kernel(
       uint32_t const s = read_state.index();
       uint32_t const expected_tag = 0xA0000000u | ((k % kBankTiles) << 16u);
 
+      constexpr uint32_t kWordsRead = Kind == ReadKind::kLdMatrix ? 32 : 16;
+      uint32_t words[kWordsRead];
       if constexpr (Kind == ReadKind::kLdMatrix) {
-        uint32_t r[8][4];
         CUTLASS_PRAGMA_UNROLL
         for (uint32_t u = 0; u < 8u; ++u) {
-          // Stride-32-word rows keep generic-proxy ldmatrix loads queued across barrier release
-          // if the generic-to-async proxy fence is omitted.
+          // Strided rows keep generic-proxy loads queued without the fence.
           uint32_t const widx =
               (lane_idx * 32u + u * 128u + (warp_idx - 1u) * 32u) & (kStageWords - 1u);
           uint32_t const addr =
               static_cast<uint32_t>(__cvta_generic_to_shared(&smem.data[s][widx]));
           asm volatile(
               "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-              : "=r"(r[u][0]), "=r"(r[u][1]), "=r"(r[u][2]), "=r"(r[u][3])
+              : "=r"(words[4 * u]), "=r"(words[4 * u + 1]),
+                "=r"(words[4 * u + 2]), "=r"(words[4 * u + 3])
               : "r"(addr));
-        }
-
-        cutlass::arch::fence_view_async_shared_read();
-        cutlass::arch::NamedBarrier::sync(
-            kNumConsumers, cutlass::arch::ReservedNamedBarriers::Sm120MainloopBarrier);
-        pipeline.consumer_release(read_state);
-        ++read_state;
-
-        CUTLASS_PRAGMA_UNROLL
-        for (uint32_t u = 0; u < 8u; ++u) {
-          CUTLASS_PRAGMA_UNROLL
-          for (uint32_t j = 0; j < 4u; ++j) {
-            uint32_t const val = r[u][j];
-            if ((val & 0xFFFF0000u) != expected_tag) {
-              atomicAdd(error_count, 1u);
-            }
-          }
         }
       }
       else {
-        uint32_t v[16];
         CUTLASS_PRAGMA_UNROLL
         for (uint32_t u = 0; u < 16u; ++u) {
           uint32_t const widx =
               (lane_idx * 32u + u * 128u + (warp_idx - 1u) * 32u) & (kStageWords - 1u);
           uint32_t const addr =
               static_cast<uint32_t>(__cvta_generic_to_shared(&smem.data[s][widx]));
-          asm volatile("ld.shared.u32 %0, [%1];\n" : "=r"(v[u]) : "r"(addr));
+          asm volatile("ld.shared.u32 %0, [%1];\n" : "=r"(words[u]) : "r"(addr));
         }
+      }
 
-        cutlass::arch::fence_view_async_shared_read();
-        cutlass::arch::NamedBarrier::sync(
-            kNumConsumers, cutlass::arch::ReservedNamedBarriers::Sm120MainloopBarrier);
-        pipeline.consumer_release(read_state);
-        ++read_state;
+      cutlass::arch::fence_view_async_shared_read();
+      cutlass::arch::NamedBarrier::sync(
+          kNumConsumers, cutlass::arch::ReservedNamedBarriers::Sm120MainloopBarrier);
+      pipeline.consumer_release(read_state);
+      ++read_state;
 
-        CUTLASS_PRAGMA_UNROLL
-        for (uint32_t u = 0; u < 16u; ++u) {
-          uint32_t const val = v[u];
-          if ((val & 0xFFFF0000u) != expected_tag) {
-            atomicAdd(error_count, 1u);
-          }
+      CUTLASS_PRAGMA_UNROLL
+      for (uint32_t u = 0; u < kWordsRead; ++u) {
+        if ((words[u] & 0xFFFF0000u) != expected_tag) {
+          atomicAdd(error_count, 1u);
         }
       }
     }
