@@ -818,6 +818,7 @@ class Sm120BlockScaledGemmKernel:
                         )
 
                         if k_block_idx == num_k_blocks - 1:
+                            cute.arch.fence_proxy("async.shared", space="cta")
                             mainloop_pipeline.consumer_release(mainloop_consumer_state)
                             mainloop_consumer_state.advance()
 
