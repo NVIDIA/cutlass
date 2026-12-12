@@ -31,4 +31,5 @@ cutlass_test_unit_add_executable(
   tensor_reduce.cu
   cutlass_test_levels.cu
   rms_norm.cu
+  reorder_tensor.cu
   )
