@@ -468,10 +468,7 @@ class TmemAllocator:
         # For example, it is possible to allocate up to 576 columns for sm_107
         if const_expr(
             (num_columns & (num_columns - 1) != 0)
-            and not (
-                num_columns > 512
-                and base_dsl.Arch.from_string(self._arch) == base_dsl.Arch.sm_107
-            )
+            and not cute.arch.is_tmem_allocation_exclusive(num_columns, self._arch)
         ):
             return False
         return True
