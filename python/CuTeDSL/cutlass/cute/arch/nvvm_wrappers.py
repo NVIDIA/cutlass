@@ -3670,6 +3670,26 @@ def _redux_sync_f32_const_partial_mask(
     )
 
 
+def _require_redux_f32(entry_point: str) -> None:
+    """Refuse float ``redux.sync`` outside the sm_100f family, at the call.
+
+    ``redux.sync.{min,max}{.abs}{.NaN}.f32`` exists only for sm_100a/f, sm_103a/f and sm_107a/f
+    (``Arch.is_family_of(Arch.sm_100f)``); ptxas rejects ``redux.f32`` for every other target,
+    SM90 and SM120 included, which otherwise surfaces only as a backend failure.
+    """
+    family = base_dsl.Arch.sm_100f
+    arch = cutlass_dsl.BaseDSL._get_dsl().get_arch_enum()
+    if not arch.is_family_of(family):
+        supported = ", ".join(str(a) for a in base_dsl.Arch.filter(lambda a: a.is_family_of(family)))
+        raise ValueError(
+            f"{entry_point}: float redux.sync is not available on the compile target {arch}; "
+            f"redux.sync.{{min,max}}.f32 exists only on the sm_100f family ({supported}). "
+            "Reduce with butterfly shuffles instead: cute.arch.warp_reduction_max(x), or "
+            "cute.arch.warp_reduction(x, op=cute.arch.fmin) for a minimum (for abs=True, "
+            "reduce the absolute values)"
+        )
+
+
 @dsl_user_op
 def _warp_redux_sync_nvvm(
     value: Numeric,
@@ -3710,6 +3730,7 @@ def _warp_redux_sync_nvvm(
                 f"warp_redux_sync: kind {kind!r} is not defined for {value_type.__name__}; "
                 "float reductions are 'fmax' / 'fmin' (or 'max' / 'min')"
             )
+        _require_redux_f32("warp_redux_sync")
     elif kind in ("fmax", "fmin"):
         raise ValueError(
             f"warp_redux_sync: kind {kind!r} needs a Float32 operand, got {value_type.__name__}"

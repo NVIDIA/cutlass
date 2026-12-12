@@ -116,6 +116,7 @@ from cutlass.cute.arch import (  # noqa: F401
     cp_async_bulk_commit_group,
     cp_async_bulk_wait_group,
 )
+from cutlass.cute.arch.nvvm_wrappers import _require_redux_f32
 
 from cutlass.base_dsl.typing import (
     Boolean,
@@ -11096,8 +11097,9 @@ def redux_sync(
     :type nan: bool, optional
     :return: Warp-reduced result broadcast to all participating lanes.
     :rtype: Float32 for FMIN/FMAX; Int32 for all other kinds.
-    :raises ValueError: if a static *mask_and_clamp* does not fit in 32 bits, or
-        if *abs* / *nan* is set for a non-FMIN/FMAX *kind*. A runtime
+    :raises ValueError: if a static *mask_and_clamp* does not fit in 32 bits,
+        if *abs* / *nan* is set for a non-FMIN/FMAX *kind*, or if FMIN/FMAX is
+        requested for a target outside the sm_100f family. A runtime
         (non-``int``) *mask_and_clamp* is not checked at trace time.
 
     .. code-block:: python
@@ -11106,6 +11108,7 @@ def redux_sync(
         amax = nvvm.redux_sync(gv, ReductionKind.FMAX, 0xFFFFFFFF, abs=True)
     """
     if kind in (ReductionKind.FMIN, ReductionKind.FMAX):
+        _require_redux_f32("redux_sync")
         return _cutlass.Float32(
             _nvvm.redux_sync(
                 _cutlass.Float32(val),
