@@ -102,7 +102,7 @@ Technical
     Since CuTe DSL is not native python and an embedded DSL instead, tools like `pdb`
     cannot be used.  However, if you have experience with GPU kernel programming, the debugging
     techniques will be nearly identical. Typically, compile time and runtime printing
-    of types and values are the most expedient. Please see `documentation on printing <https://github.com/NVIDIA/cutlass/tree/main/examples/python/CuTeDSL/notebooks/print.ipynb>`__
+    of types and values are the most expedient. Please see :doc:`documentation on printing <guides/debugging>`
     to learn how to print types and values at both compile time and runtime.
     You can also use ``cuda-gdb`` to set breakpoints in the program and step through the execution
     or use tools such as ``compute-sanitizer`` to detect and triage bugs in your program. As the DSL
@@ -113,7 +113,7 @@ Technical
 
     Exactly the same way you would in C++ but in a Python-native syntax instead.
     Consult our :doc:`cute_dsl_general/dsl_control_flow` and
-    `"Blackwell kernel example" <https://github.com/NVIDIA/cutlass/tree/main/examples/python/CuTeDSL/blackwell/dense_gemm_persistent.py>`__
+    `"Blackwell kernel example" <https://github.com/NVIDIA/cutlass/tree/main/examples/python/CuTeDSL/cute/blackwell/kernel/dense_gemm/dense_gemm_persistent.py>`__
     for a detailed how-to guide.
 
 **Can I call functions from other functions or use OOP?**
