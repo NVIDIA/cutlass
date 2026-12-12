@@ -36,7 +36,8 @@ def _reduce_ir(fastmath=None):
 
 class TestVectorReduceFastmath(unittest.TestCase):
     def test_fastmath_flag(self):
-        self.assertIn("fastmath<reassoc>", _reduce_ir(arith.FastMathFlags.reassoc))
+        # ``fastmath`` is a bool; True expands to reassoc|nsz on a float reduction.
+        self.assertIn("fastmath<reassoc,nsz>", _reduce_ir(True))
         self.assertNotIn("reassoc", _reduce_ir())
 
 
