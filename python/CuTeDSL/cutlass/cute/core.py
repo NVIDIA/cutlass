@@ -5449,7 +5449,7 @@ def local_tile(
         \\text{local_tile}(input, tiler, coord) = \\text{zipped_divide}(input, tiler)[coord]
 
     This function corresponds to the CUTE/C++ `local_tile` utility:
-    https://docs.nvidia.com/cutlass/media/docs/cpp/cute/03_tensor.html#local-tile
+    https://docs.nvidia.com/cutlass/latest/media/docs/cpp/cute/03_tensor.html#local-tile
 
     :param input: The input tensor to partition into tiles.
     :type input: Tensor
