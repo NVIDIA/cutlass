@@ -40,38 +40,54 @@ SM100_TMEM_CAPACITY_COLUMNS = TMEM_MAX_ALLOC_COLUMNS_MAP["sm_100"]
 SM100_TMEM_MIN_ALLOC_COLUMNS = TMEM_MIN_ALLOC_COLUMNS_MAP["sm_100"]
 
 
-def get_max_tmem_alloc_cols(compute_capability: str) -> int:
+def _tmem_capability(compute_capability: Union[str, base_dsl.Arch]) -> str:
+    """Key of the TMEM tables for a target: "sm_100a" or Arch.sm_100f -> "sm_100"."""
+    if (
+        isinstance(compute_capability, str)
+        and compute_capability in base_dsl.Arch.__members__
+    ):
+        compute_capability = base_dsl.Arch[compute_capability]
+    if isinstance(compute_capability, base_dsl.Arch):
+        return f"sm_{compute_capability.major}{compute_capability.minor}"
+    return compute_capability
+
+
+def get_max_tmem_alloc_cols(compute_capability: Union[str, base_dsl.Arch]) -> int:
     """Get the tensor memory capacity in columns for a given compute capability.
 
     Returns the maximum TMEM capacity in columns available for the specified
     GPU compute capability.
 
-    :param compute_capability: The compute capability string (e.g. "sm_100", "sm_103")
-    :type compute_capability: str
+    :param compute_capability: The compute capability string (e.g. "sm_100", "sm_103"),
+                               a target name (e.g. "sm_100a") or an ``Arch``
+    :type compute_capability: Union[str, Arch]
     :return: The TMEM capacity in columns
     :rtype: int
     :raises ValueError: If the compute capability is not supported
     """
-    if compute_capability not in TMEM_MAX_ALLOC_COLUMNS_MAP:
+    key = _tmem_capability(compute_capability)
+    if key not in TMEM_MAX_ALLOC_COLUMNS_MAP:
         raise ValueError(f"Unsupported compute capability: {compute_capability}")
-    return TMEM_MAX_ALLOC_COLUMNS_MAP[compute_capability]
+    return TMEM_MAX_ALLOC_COLUMNS_MAP[key]
 
 
-def get_min_tmem_alloc_cols(compute_capability: str) -> int:
+def get_min_tmem_alloc_cols(compute_capability: Union[str, base_dsl.Arch]) -> int:
     """Get the minimum TMEM allocation columns for a given compute capability.
 
     Returns the minimum TMEM allocation columns available for the specified
     GPU compute capability.
 
-    :param compute_capability: The compute capability string (e.g. "sm_100", "sm_103")
-    :type compute_capability: str
+    :param compute_capability: The compute capability string (e.g. "sm_100", "sm_103"),
+                               a target name (e.g. "sm_100a") or an ``Arch``
+    :type compute_capability: Union[str, Arch]
     :return: The minimum TMEM allocation columns
     :rtype: int
     :raises ValueError: If the compute capability is not supported
     """
-    if compute_capability not in TMEM_MIN_ALLOC_COLUMNS_MAP:
+    key = _tmem_capability(compute_capability)
+    if key not in TMEM_MIN_ALLOC_COLUMNS_MAP:
         raise ValueError(f"Unsupported compute capability: {compute_capability}")
-    return TMEM_MIN_ALLOC_COLUMNS_MAP[compute_capability]
+    return TMEM_MIN_ALLOC_COLUMNS_MAP[key]
 
 
 Arch = base_dsl.Arch
@@ -97,9 +113,8 @@ def get_tmem_allocation_exclusive_threshold(
     """
     if isinstance(arch, str):
         arch = base_dsl.Arch.from_string(arch)
-    if arch in (
-        base_dsl.Arch.sm_107,
-    ):
+    # sm_107, sm_107a and sm_107f
+    if (arch.major, arch.minor) == (10, 7):
         return 512
     return None
 
