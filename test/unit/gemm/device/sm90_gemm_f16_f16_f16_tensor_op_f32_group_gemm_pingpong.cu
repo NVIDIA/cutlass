@@ -57,6 +57,28 @@
 
 using namespace cute;
 
+TEST(SM90_Device_Grouped_Gemm_Pingpong, fp8_fast_accum_4x1_small_sm_count) {
+  using Input = cutlass::float_e4m3_t;
+  using Output = cutlass::bfloat16_t;
+  using Row = cutlass::layout::RowMajor;
+  using Column = cutlass::layout::ColumnMajor;
+  using Tile = Shape<_128, _128, _128>;
+  using Cluster = Shape<_4, _1, _1>;
+  using Epilogue = cutlass::epilogue::collective::CollectiveBuilder<
+    cutlass::arch::Sm90, cutlass::arch::OpClassTensorOp, Tile, Cluster,
+    cutlass::epilogue::collective::EpilogueTileAuto, float, float,
+    Output, Row*, 8, Output, Row*, 8,
+    cutlass::epilogue::PtrArrayTmaWarpSpecializedPingpong>::CollectiveOp;
+  using Mainloop = cutlass::gemm::collective::CollectiveBuilder<
+    cutlass::arch::Sm90, cutlass::arch::OpClassTensorOp,
+    Input, Row*, 16, Input, Column*, 16, float, Tile, Cluster,
+    cutlass::gemm::collective::StageCountAutoCarveout<sizeof(Epilogue::SharedStorage)>,
+    cutlass::gemm::KernelPtrArrayTmaWarpSpecializedPingpongFP8FastAccum>::CollectiveOp;
+  using Kernel = cutlass::gemm::kernel::GemmUniversal<
+    cutlass::gemm::GroupProblemShape<Shape<int, int, int>>, Mainloop, Epilogue>;
+  test::gemm::device::TestGroupedClusterOutput<cutlass::gemm::device::GemmUniversalAdapter<Kernel>>();
+}
+
 TEST(SM90_Device_Gemm_f16t_f16t_f32n_tensor_op_gmma_f32_group_gemm_pingpong, 128x128x64_2x2x1) {
 
 // A matrix configuration
@@ -113,6 +135,7 @@ using GemmKernel = cutlass::gemm::kernel::GemmUniversal<
 
   using namespace test::gemm::device;
   using Gemm = cutlass::gemm::device::GemmUniversalAdapter<GemmKernel>;
+  TestGroupedClusterWorkspace<Gemm>();
   bool result = TestAll<Gemm>(1.0, 1.0);
   EXPECT_TRUE(result);
   result = TestAll<Gemm>(1.0, 0.0);
