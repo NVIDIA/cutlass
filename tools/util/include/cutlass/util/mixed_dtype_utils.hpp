@@ -469,16 +469,83 @@ __global__ void reorder_tensor_kernel(
   Tensor tD = thread_copy.partition_D(gD);
   Tensor tC = thread_copy.partition_D(gC);
 
-  for (int k = 0; k < size<2>(tC); ++k) {
-    CUTE_UNROLL
-    for (int m = 0; m < size<1>(tC); ++m) {
-      if constexpr (sizeof_bits_v<T> < 8) {
-        constexpr int N = shape_div(Int<8>{}, Int<sizeof_bits_v<T>>{});
+  int64_t const tile_m = static_cast<int64_t>(size<0>(TileShape{}));
+  int64_t const tile_k = static_cast<int64_t>(size<1>(typename TiledCopy::Tiler_MN{}));
+  bool const full_m = (static_cast<int64_t>(blockIdx.x) + 1) * tile_m <= static_cast<int64_t>(size<0>(shape_mn));
+  int const full_k_tiles = static_cast<int>(static_cast<int64_t>(size<1>(shape_mn)) / tile_k);
+
+  // Fast path for fully in-bounds interior tiles: keep the vectorized tiled_copy
+  // (or register-packed full-byte store for sub-byte types when only D is byte-contiguous).
+  int k_start = 0;
+  if (full_m && full_k_tiles > 0) {
+    if constexpr (sizeof_bits_v<T> >= 8) {
+      for (; k_start < full_k_tiles; ++k_start) {
+        copy(tiled_copy, tS(_, _, k_start), tD(_, _, k_start));
+      }
+    } else {
+      constexpr int N = shape_div(Int<8>{}, Int<sizeof_bits_v<T>>{});
+      auto all_divisible = [](auto const& strides) {
+        return all_of(flatten(strides), [](auto s) { return static_cast<int64_t>(s) % N == 0; });
+      };
+      auto coord0 = tC(Int<0>{}, Int<0>{}, Int<0>{});
+      if constexpr (CUTE_STATIC_V(max_common_vector(tS(_, 0, 0), tD(_, 0, 0))) >= N &&
+                    is_layout<LayoutSrc>::value && is_layout<LayoutDst>::value) {
+        bool const aligned =
+            (static_cast<int64_t>(D.layout()(get<0>(coord0), get<1>(coord0), blockIdx.z)) % N == 0) &&
+            (static_cast<int64_t>(S.layout()(get<0>(coord0), get<1>(coord0), blockIdx.z)) % N == 0) &&
+            all_divisible(stride<1>(tD)) && all_divisible(stride<2>(tD)) &&
+            all_divisible(stride<1>(tS)) && all_divisible(stride<2>(tS));
+        if (aligned) {
+          for (; k_start < full_k_tiles; ++k_start) {
+            copy(tiled_copy, tS(_, _, k_start), tD(_, _, k_start));
+          }
+        }
+      } else {
         auto r_frag = make_tensor<T>(Int<N>{});
-        if constexpr (CUTE_STATIC_V(max_common_vector(r_frag, tD(_, 0, 0))) >= N) {
-          if (elem_less(tC(size<0>(tC) - Int<1>{}, m, k), shape_mn)) {
-            auto coord0 = tC(Int<0>{}, m, k);
-            if (D.layout()(get<0>(coord0), get<1>(coord0), blockIdx.z) % N == 0) {
+        if constexpr (CUTE_STATIC_V(max_common_vector(r_frag, tD(_, 0, 0))) >= N &&
+                      is_layout<LayoutDst>::value) {
+          bool const dst_aligned =
+              (static_cast<int64_t>(D.layout()(get<0>(coord0), get<1>(coord0), blockIdx.z)) % N == 0) &&
+              all_divisible(stride<1>(tD)) && all_divisible(stride<2>(tD));
+          if (dst_aligned) {
+            for (; k_start < full_k_tiles; ++k_start) {
+              CUTE_UNROLL
+              for (int m = 0; m < size<1>(tC); ++m) {
+                recast<uint8_t>(r_frag)(Int<0>{}) = uint8_t(0);
+                CUTE_UNROLL
+                for (int v = 0; v < size<0>(tC); ++v) {
+                  r_frag(v) = static_cast<T>(tS(v, m, k_start));
+                }
+                recast<uint8_t>(tD(_, m, k_start))(Int<0>{}) = recast<uint8_t>(r_frag)(Int<0>{});
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Predicated path for boundary / unaligned tail tiles.
+  for (int k = k_start; k < size<2>(tC); ++k) {
+    CUTE_NO_UNROLL
+    for (int m = 0; m < size<1>(tC); ++m) {
+      if (elem_less(tC(size<0>(tC) - Int<1>{}, m, k), shape_mn)) {
+        if constexpr (sizeof_bits_v<T> >= 8) {
+          copy(tiled_copy, tS(_, m, k), tD(_, m, k));
+          continue;
+        } else {
+          constexpr int N = shape_div(Int<8>{}, Int<sizeof_bits_v<T>>{});
+          auto coord0 = tC(Int<0>{}, m, k);
+          bool dst_aligned = (static_cast<int64_t>(D.layout()(get<0>(coord0), get<1>(coord0), blockIdx.z)) % N == 0);
+          if constexpr (CUTE_STATIC_V(max_common_vector(tS(_, 0, 0), tD(_, 0, 0))) >= N) {
+            if (dst_aligned && (static_cast<int64_t>(S.layout()(get<0>(coord0), get<1>(coord0), blockIdx.z)) % N == 0)) {
+              copy(tiled_copy, tS(_, m, k), tD(_, m, k));
+              continue;
+            }
+          }
+          auto r_frag = make_tensor<T>(Int<N>{});
+          if constexpr (CUTE_STATIC_V(max_common_vector(r_frag, tD(_, 0, 0))) >= N) {
+            if (dst_aligned) {
               recast<uint8_t>(r_frag)(Int<0>{}) = uint8_t(0);
               CUTE_UNROLL
               for (int v = 0; v < size<0>(tC); ++v) {
@@ -546,7 +613,9 @@ void reorder_tensor(
   CUDA_CHECK(cudaDeviceSynchronize());
 }
 
-// Out-of-place version
+// Out-of-place version.
+// `src` must hold at least `cosize(layout_src)` elements and `dst` must hold at least
+// `cosize(layout_dst)` elements (rounded up to whole bytes for sub-byte types).
 template <class T, class LayoutSrc, class LayoutDst>
 void reorder_tensor(
   T const* src,
@@ -559,9 +628,14 @@ void reorder_tensor(
                  make_tensor(make_gmem_ptr<T>(dst), layout_dst));
 }
 
-// In-place version
-// Note: `data` must point to a buffer of at least max(cosize(layout_src), cosize(layout_dst)) elements
-// (rounded up to a whole number of bytes for sub-byte types).
+// In-place version.
+//
+// Buffer-size requirement: `data` must point to a device allocation of at least
+// `max(cosize(layout_src), cosize(layout_dst))` elements (rounded up to a whole
+// number of bytes for sub-byte types). Note that `tile_to_shape` may pad
+// `layout_dst` when the tensor shape is not divisible by the reordering atom,
+// making `cosize(layout_dst) > size(layout_src)`; callers must size `data`
+// accordingly (or use the out-of-place overload with a separately sized `dst`).
 template <class T, class LayoutSrc, class LayoutDst>
 void reorder_tensor(
   T * data,

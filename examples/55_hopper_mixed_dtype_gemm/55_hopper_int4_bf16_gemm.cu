@@ -446,8 +446,19 @@ void initialize(Options const& options) {
   auto b_coord = cutlass::make_Coord(options.k, options.n * options.l);
   auto c_coord = cutlass::make_Coord(options.m * options.l, options.n);
 
+  size_t block_B_size = static_cast<size_t>(cute::size(layout_B));
+  if (options.shuffle) {
+    // Repeat the reorder layout atom to tile the whole tensor shape
+    layout_B_reordered = cute::tile_to_shape(LayoutAtomQuant{}, shape_B);
+    block_B_size = cute::max(block_B_size, static_cast<size_t>(cute::cosize(layout_B_reordered)));
+    if constexpr (cutlass::sizeof_bits<ElementB>::value < 8) {
+      constexpr size_t kElemsPerByte = 8 / cutlass::sizeof_bits<ElementB>::value;
+      block_B_size = ((block_B_size + kElemsPerByte - 1) / kElemsPerByte) * kElemsPerByte;
+    }
+  }
+
   block_A.reset(a_coord.product());
-  block_B.reset(b_coord.product());
+  block_B.reset(block_B_size);
   block_B_dq.reset(b_coord.product());
   block_C.reset(c_coord.product());
   block_D.reset(c_coord.product());
@@ -471,8 +482,6 @@ void initialize(Options const& options) {
   cutlass::dequantize(block_B_dq.get(), block_B.get(), layout_B, block_scale.get(), block_zero.get(), layout_scale_zero, options.g, stream);
 
   if (options.shuffle) {
-    // Repeat the reorder layout atom to tile the whole tensor shape 
-    layout_B_reordered = cute::tile_to_shape(LayoutAtomQuant{}, shape_B);
     cutlass::reorder_tensor(block_B.get(), layout_B, layout_B_reordered);
 
     print("Quantized tensor layout: ");

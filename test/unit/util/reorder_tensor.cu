@@ -254,6 +254,8 @@ TEST(ReorderTensor, FP8Atom_Int4_PaddedDstLayout) {
   test_reorder_out_of_place<cutlass::int4b_t, AtomFP8>(16, 33, 1);
   test_reorder_inplace<cutlass::int4b_t, AtomFP8>(16, 33, 1, /*expect_exact_cosize=*/false);
   test_reorder_out_of_place<cutlass::int4b_t, AtomFP8>(17, 33, 1);
+  test_reorder_out_of_place<cutlass::int4b_t, AtomFP8>(16, 257, 1);
+  test_reorder_inplace<cutlass::int4b_t, AtomFP8>(16, 257, 1, /*expect_exact_cosize=*/false);
 }
 
 TEST(ReorderTensor, BF16Atom_Int4_Mode0AndMode1Major) {
@@ -272,10 +274,15 @@ TEST(ReorderTensor, BF16Atom_Int4_Mode0AndMode1Major) {
 }
 
 TEST(ReorderTensor, ByteAndHalfTypes_And_StaticShape) {
+  test_reorder_inplace<int8_t, AtomFP8>(32, 256, 1);
   test_reorder_inplace<int8_t, AtomFP8>(32, 192, 1);
+  test_reorder_out_of_place<int8_t, AtomFP8>(32, 256, 1, /*test_roundtrip=*/true, /*zero_init_dst=*/false);
   test_reorder_out_of_place<int8_t, AtomFP8>(20, 48, 2, /*test_roundtrip=*/true);
+  test_reorder_inplace<cutlass::half_t, AtomBF16>(32, 256, 1);
+  test_reorder_out_of_place<cutlass::half_t, AtomBF16>(32, 256, 1, /*test_roundtrip=*/true, /*zero_init_dst=*/false);
   test_reorder_inplace<cutlass::half_t, AtomBF16Shuf>(32, 160, 1);
   test_reorder_out_of_place<cutlass::half_t, AtomBF16Shuf>(17, 33, 1, /*test_roundtrip=*/true);
+  test_reorder_out_of_place<cutlass::int4b_t, AtomFP8>(32, 256, 2, /*test_roundtrip=*/true, /*zero_init_dst=*/false);
 
   // Static shape smaller than copy tiler (256)
   auto static_shape = make_shape(_16{}, _32{}, _1{});

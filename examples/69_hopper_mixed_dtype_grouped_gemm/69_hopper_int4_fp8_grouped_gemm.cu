@@ -352,7 +352,16 @@ void allocate(Options const& options) {
     offset_zero.push_back(total_elements_zero);
 
     int64_t elements_A = M * K;
-    int64_t elements_B = K * N ;
+    int64_t elements_B = K * N;
+    if (options.shuffle) {
+      auto shape_B = cute::make_shape(N, K, Int<1>{});
+      auto layout_B_reordered_i = cute::tile_to_shape(LayoutAtomQuant{}, shape_B);
+      elements_B = cute::max(elements_B, static_cast<int64_t>(cute::cosize(layout_B_reordered_i)));
+      if constexpr (cutlass::sizeof_bits<QuantType>::value < 8) {
+        constexpr int64_t kElemsPerByte = 8 / cutlass::sizeof_bits<QuantType>::value;
+        elements_B = ((elements_B + kElemsPerByte - 1) / kElemsPerByte) * kElemsPerByte;
+      }
+    }
     int64_t elements_B_dq = K * N;
     int64_t elements_C = M * N;
     int64_t elements_D = M * N;
