@@ -114,14 +114,16 @@ class ExternalBinaryModule:
         try:
             signature, function_name, kernel_info, version_str = (
                 decode_metadata_from_execution_engine(
-                    function_prefix, self.engine, load_provider.signature_processor
+                    function_prefix,
+                    self.engine,
+                    load_provider.signature_processor,
+                    load_provider.version_checker,
                 )
             )
         except Exception as e:
             raise DSLRuntimeError(
                 f"Function prefix {function_prefix} not found in the module.", cause=e
             )
-        load_provider.version_checker(version_str)
         assert function_name is not None
         capi_func_p = self.engine.lookup(function_name)
         if not capi_func_p:

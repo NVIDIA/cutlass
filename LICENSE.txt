@@ -32,3 +32,8 @@ Certain files within this repository are subject to separate licensing terms:
   NVIDIA End User License Agreement (EULA). Please refer to
   https://docs.nvidia.com/cutlass/latest/media/docs/pythonDSL/license.html
   for the full terms.
+- The files located in the `skills/cute-dsl-deprecation-migration` directory
+  are dual-licensed under CC-BY-4.0 AND Apache-2.0. Please refer to
+  `skills/cute-dsl-deprecation-migration/LICENSE` for the full terms. This dual
+  license applies to that directory only; the rest of the repository remains
+  licensed under BSD-3-Clause, except as noted above.

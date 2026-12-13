@@ -10,8 +10,9 @@
 # is strictly prohibited.
 
 import inspect
+from collections.abc import Callable
 
-from ..common import DSLUserCodeError
+from ..common import DSLRuntimeError, DSLUserCodeError
 from ..diagnostics import DiagId
 from ..._mlir import ir
 from ..._mlir.dialects import llvm
@@ -196,7 +197,8 @@ def decode_metadata_from_execution_engine(
     prefix: str,
     execution_engine: "BinaryExecutionEngine",  # type: ignore[name-defined]
     signature_processor: SignatureProcessor,
-) -> tuple[inspect.Signature, str | None, dict, str | None]:
+    version_checker: Callable[[str], object],
+) -> tuple[inspect.Signature, str | None, dict, str]:
     """Decode the executor metadata from the execution engine. The metadata includes:
     1. signature: The signature of the python function.
     2. function_name: The name mangling function_name of the python host function.
@@ -206,14 +208,20 @@ def decode_metadata_from_execution_engine(
     @param prefix: The prefix name of the function. This is the unique identifier name of the function to avoid symbol conflict in the generated object file.
     @param execution_engine: The binary execution engine. This is the execution engine to load the cuda module.
     @param signature_processor: The signature processor. The signature may contain the dsl specific types. The processor will be used to dump and load the signature.
+    @param version_checker: Validates the object format before metadata is decoded.
     @return: The signature, function_name, and kernel_info.
     """
+    version_str_p = execution_engine.lookup("_".join([prefix, version_suffix]))
+    if not version_str_p:
+        raise DSLRuntimeError(f"Missing AOT version metadata for {prefix}")
+    version_str = ctypes.c_char_p(version_str_p).value.decode("utf-8")  # type: ignore[union-attr]
+    version_checker(version_str)
+
     args_spec_str_p = execution_engine.lookup("_".join([prefix, args_spec_suffix]))
     function_name_str_p = execution_engine.lookup(
         "_".join([prefix, function_name_suffix])
     )
     kernel_info_str_p = execution_engine.lookup("_".join([prefix, kernel_info_suffix]))
-    version_str_p = execution_engine.lookup("_".join([prefix, version_suffix]))
 
     # The StringAttr encodes each string as utf-8; a null lookup decodes to None.
     def _decode(p: object) -> str | None:
@@ -222,7 +230,6 @@ def decode_metadata_from_execution_engine(
     args_spec_str = _decode(args_spec_str_p)
     function_name_str = _decode(function_name_str_p)
     kernel_info_str = _decode(kernel_info_str_p)
-    version_str = _decode(version_str_p)
     args_spec_bytes = base64.b64decode(args_spec_str)  # type: ignore[arg-type]
     args_spec = signature_processor.loads(args_spec_bytes)
     function_name = function_name_str

@@ -356,6 +356,7 @@ def make_tiled_tma_atom_B(
 @dsl_user_op
 def make_tiled_tma_atom_C(
     op: Union[
+        CopyBulkTensorTileG2SOp,
         CopyReduceBulkTensorTileS2GOp,
         CopyBulkTensorTileS2GOp,
     ],
@@ -370,7 +371,7 @@ def make_tiled_tma_atom_C(
 ) -> TmaInfo:
     """
     Makes a TMA Copy atom mapping to ``.tile`` mode for ``cp.async.bulk.tensor`` PTX operation
-    accounting for the MN projections of the TiledMMA for C tensor store/reduce operations.
+    accounting for the MN projections of the TiledMMA for C tensor load/store/reduce operations.
 
     Given
 
@@ -380,8 +381,8 @@ def make_tiled_tma_atom_C(
     - a TiledMma
     - a Cluster-level shape
 
-    this function figures out the bulk tensor asynchronous store/reduce instruction to use with the
-    maximum "TMA vector length" to copy tiles from the SMEM buffer to the GMEM tensor with the
+    this function figures out the bulk tensor asynchronous load/store/reduce instruction to use with the
+    maximum "TMA vector length" to copy tiles between the SMEM buffer and the GMEM tensor with the
     provided layout and consistent with the provided Tiler & tiled_mma (considering the M-mode & N-mode).
 
     This function returns two results:
@@ -393,7 +394,7 @@ def make_tiled_tma_atom_C(
        similarly to any other CuTe tensors using the algebra.
 
     :param op:                 The Copy Operation to construct an Atom for
-    :type op:                  Union[CopyReduceBulkTensorTileS2GOp, CopyBulkTensorTileS2GOp]
+    :type op:                  Union[CopyBulkTensorTileG2SOp, CopyReduceBulkTensorTileS2GOp, CopyBulkTensorTileS2GOp]
     :param gmem_tensor:        The GMEM tensor to be loaded by this copy atom
     :type gmem_tensor:         Tensor
     :param smem_layout:        Shared memory layout to load the tensor into (PDSL)
@@ -450,6 +451,23 @@ def make_tiled_tma_atom_C(
 
     # res[0] = the IR Value for the non-executable atom instance
     # res[1] = the IR Value for the associated TMA tensor
+    if isinstance(op, CopyBulkTensorTileG2SOp):
+        res = _cute_nvgpu_ir.atom_make_non_exec_tiled_tma_load(
+            cast(Any, gmem_tensor).value,
+            smem_for_ir,
+            cta_v_map,
+            op._to_ir(),
+            num_multicast=1,
+            tma_format=tma_format,
+            loc=loc,
+            ip=ip,
+        )
+        return TmaInfo(
+            atom.CopyAtom(op, CopyBulkTensorTileG2SNonExecTrait(res[0])),
+            res[1],
+            stored_smem_layout,
+        )
+
     if isinstance(op, CopyReduceBulkTensorTileS2GOp):
         res = _cute_nvgpu_ir.atom_make_non_exec_tiled_tma_reduce(
             cast(Any, gmem_tensor).value,

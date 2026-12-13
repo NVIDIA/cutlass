@@ -14,12 +14,8 @@ from typing import Any
 
 # Keep AddressSpace aligned with the public cutlass namespace.
 from cutlass import AddressSpace as _AddressSpace
+from cutlass.base_dsl.common import _warn_deprecated
 from cutlass._mlir.dialects.cute_nvgpu import CacheEvictionPriority
-
-# Keep ``cute.AddressSpace`` as a quiet compatibility alias. Documentation marks
-# this spelling as scheduled for deprecation; runtime warnings will be enabled in
-# a later release.
-AddressSpace = _AddressSpace
 
 # Explicitly import types that might be directly used by other modules.
 # This is a fix for using Sphinx to generate documentation
@@ -48,6 +44,9 @@ from .typing import (
 from .typing import *
 
 from .core import (
+    IntValue,
+    is_valid_leaf,
+    has_scaled_basis,
     assume,
     is_static,
     size,
@@ -209,6 +208,7 @@ from .algorithm import gemm, copy, basic_copy, basic_copy_if, autovec_copy, pref
 from . import typing as typing_module
 from . import core
 from . import arch
+from . import dsmem
 
 from . import export
 
@@ -217,7 +217,38 @@ from . import testing
 from . import runtime
 from . import math
 
-from . import experimental
+import importlib as _importlib
+import typing as _typing
+
+if _typing.TYPE_CHECKING:
+    from cutlass import AddressSpace as AddressSpace
+    from . import experimental as experimental
+
+
+if not _typing.TYPE_CHECKING:
+
+    def __getattr__(name: str) -> Any:
+        """Resolve compatibility aliases and lazy submodules.
+
+        Nothing in ``cutlass.cute`` depends on the experimental API, so binding it
+        on first use keeps its import cost out of ``import cutlass.cute`` while
+        ``cute.experimental.X`` and ``from cutlass.cute import experimental`` keep
+        working unchanged.
+
+        Defined only at run time so type checkers still reject unknown names.
+        """
+        if name == "AddressSpace":
+            _warn_deprecated(
+                "cutlass.cute.AddressSpace is deprecated; use cutlass.AddressSpace instead."
+            )
+            return _AddressSpace
+        if name == "experimental":
+            return _importlib.import_module(f"{__name__}.experimental")
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+    def __dir__() -> list[str]:
+        return sorted({*globals(), "AddressSpace", "experimental"})
+
 
 # Export all math ops without "math."
 from .math import *
@@ -250,8 +281,10 @@ GPUArch = _dsl.GPUArch
 LinkLibraries = _dsl.LinkLibraries
 EnableTVMFFI = _dsl.EnableTVMFFI
 DeviceTarget = _dsl.DeviceTarget
+EnableCuteExtCompile = _dsl.EnableCuteExtCompile
 DisableCuteExtCompile = _dsl.DisableCuteExtCompile
 FrontendNext = _dsl.FrontendNext
+DivmodSemantics = _dsl.DivmodSemantics
 RDC = _dsl.RDC
 RemarkFilter = _dsl.RemarkFilter
 RemarkOutput = _dsl.RemarkOutput
@@ -270,7 +303,7 @@ from . import viz
 # Explicitly export all symbols for documentation generation
 __all__ = [
     # Core types
-    *core.__all__,
+    "IntValue",
     "AddressSpace",
     "CacheEvictionPriority",
     "Tensor",
@@ -291,12 +324,29 @@ __all__ = [
     "ReductionOp",
     "ReductionKind",
     "SymInt",
+    "Pointer",
+    "TypedTensor",
+    "IntTuple",
+    "Shape",
+    "Stride",
+    "Coord",
+    "Tile",
+    "XTuple",
+    "Tiler",
+    "sym_int",
+    "sym_int32",
+    "sym_int64",
     # Basic utility functions
     "assume",
     "is_integer",
     "is_int_tuple",
     "is_int_tuple_type",
     "is_static",
+    "is_valid_leaf",
+    "has_scaled_basis",
+    "get_divisibility",
+    "static",
+    "get_leaves",
     "size",
     "has_underscore",
     "slice_",
@@ -315,6 +365,7 @@ __all__ = [
     "make_composed_layout",
     "make_layout_tv",
     "make_layout_image_mask",
+    "make_swizzle",
     "get_nonswizzle_portion",
     "get_swizzle_portion",
     "nullspace",
@@ -365,6 +416,7 @@ __all__ = [
     # Layout operations
     "slice_and_offset",
     "crd2idx",
+    "idx2crd",
     "increment_coord",
     "domain_offset",
     "filter_zeros",
@@ -452,10 +504,10 @@ __all__ = [
     "kernel",
     "register_jit_arg_adapter",
     "compile",
+    "DivmodSemantics",
     "compile_to",
+    "EnableCuteExtCompile",
     "DisableCuteExtCompile",
-    "ArtifactType",
-    "PreCompiledMlirArtifact",
     # Foreign function interface
     "ffi",
     "extern",

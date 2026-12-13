@@ -19,8 +19,8 @@ output. ``run-iket`` is a purpose-built standalone profiler for collecting IKET
 traces in this experimental workflow. Conceptually, IKET is similar to CPU-side
 NVTX ranges and markers, but the events are emitted from device code inside the
 kernel. IKET supports Hopper and newer GPU architectures, including SM90,
-SM100, SM103, SM110, and SM120. The ``run-iket`` profiler is released with the
-``nvidia-cutlass-dsl`` package.
+SM100, SM103, SM110, and SM120. Install the optional ``tools`` extra to obtain
+the ``run-iket`` profiler from the matching ``nvidia-cutlass-dsl-tools`` wheel.
 
 IKET records device-side events at instrumentation points. The figure below is
 a conceptual illustration, not a ``run-iket`` output format. It shows the kind
@@ -38,11 +38,29 @@ described later in this guide.
 Requirements
 ------------
 
-Use a ``nvidia-cutlass-dsl`` installation that includes ``run-iket``. A quick
-first check is:
+IKET profiling is supported only on Linux x86_64 and aarch64.
+On Windows, install CuTe DSL without the ``tools`` extra.
+
+Install CuTe DSL with profiling tools:
 
 .. code-block:: bash
 
+   # For CUDA Toolkit 12.9:
+   pip install "nvidia-cutlass-dsl[tools]"
+
+   # For CUDA Toolkit 13.x:
+   pip install "nvidia-cutlass-dsl[cu13,tools]"
+
+When extending an existing installation, use the same DSL version and package
+index (for example, ``nvidia-cutlass-dsl[tools]==4.9.0``). Device-side
+``cutlass.cute.experimental.iket`` annotations remain part of the DSL;
+the separate tools wheel provides the host profiler and ``import iket``.
+
+A quick check after installation is:
+
+.. code-block:: bash
+
+   python -c "import iket; print(iket.__file__)"
    run-iket --help
 
 The profiled workload must run on a supported GPU architecture and must
@@ -84,7 +102,9 @@ token-based range, and a stack-based range.
        cute.experimental.iket.range_pop()
 
 A complete CuTe DSL GEMM example with IKET instrumentation is available at
-``examples/python/CuTeDSL/dsl_tutorials/fp16_gemm_4_iket.py``.
+``examples/python/CuTeDSL/dsl_tutorials/fp16_gemm_4_iket.py``. This example requires
+a Blackwell GPU because it uses ``tcgen05`` instructions. On Hopper, apply the
+IKET APIs above to a kernel that supports SM90.
 
 **Step 2: Run the application under** ``run-iket``. The profiler automatically
 requests IKET lowering for kernels that are JIT-compiled during the profiled
@@ -129,16 +149,19 @@ Alternatively, enable IKET for one explicit compilation:
 
    compiled = cute.compile(host_function, *args, options="iket")
 
-A runnable example of both activation paths is available at
-``examples/python/CuTeDSL/dsl_tutorials/iket_compile_options.py``.
+Use these activation paths with an instrumented kernel that supports your target GPU.
 
 API Reference
 -------------
+
+
 
 IKET APIs are available under ``cutlass.cute.experimental.iket``. The table
 below uses ``iket`` as shorthand for that module. IKET API calls should be
 placed inside ``@cute.kernel`` code. Instrumentation in host-side Python code
 does not create in-kernel events.
+
+
 
 IKET has three basic concepts:
 
@@ -156,6 +179,7 @@ IKET has three basic concepts:
    * - API
      - Purpose
      - Notes
+
    * - ``iket.mark(name)``
      - Emit a single timestamped marker.
      - Use for point events.
@@ -493,7 +517,6 @@ or even cause the profiler to fail when postprocessing the data.
 Profiling with the ``run-iket`` Tool
 ------------------------------------
 
-The ``run-iket`` tool is installed with the ``nvidia-cutlass-dsl`` package.
 During profiling, ``run-iket`` automatically enables IKET lowering for
 JIT-compiled kernels so that the final kernel contains instrumentation code.
 The application command must appear after ``--`` so that workload arguments are
@@ -533,6 +556,12 @@ Important options:
    * - ``--enabled-cluster X,Y,Z``
      - Dump timing for only the cluster (or thread block) at grid coordinate
        ``X,Y,Z`` to cut data volume (see `Dumping a Single Cluster or Block`_).
+   * - ``--capture-range cudaProfilerApi``
+     - Collect only kernel launches issued between ``cudaProfilerStart()`` and
+       ``cudaProfilerStop()`` (see `Profiling a Region of the Workload`_).
+   * - ``--warp-trace`` / ``--cta-trace``
+     - Record only warp or CTA (thread block) lifetimes for every kernel,
+       without IKET annotations (see `Warp and CTA Lifetime Traces`_).
 
 Dumping a Single Cluster or Block
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -570,6 +599,36 @@ the exact or longest match wins, and kernels matching no entry fall back to
      "epilogue": "all"
    }
 
+Profiling a Region of the Workload
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+By default, ``run-iket`` collects every instrumented kernel launch in the
+workload. To collect only the launches between ``cudaProfilerStart()`` and
+``cudaProfilerStop()``, for example the steady-state iterations after warm-up,
+pass ``--capture-range cudaProfilerApi``:
+
+.. code-block:: bash
+
+   run-iket --output-dir ./iket_output --clobber \
+       profile --capture-range cudaProfilerApi --postprocess all \
+       -- python my_kernel.py
+
+Warp and CTA Lifetime Traces
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``--warp-trace`` and ``--cta-trace`` record when each warp or each CTA (thread
+block) starts and ends, for every kernel in the workload, without any IKET
+calls in the kernel. Use them to see the overall shape of a launch, for
+example how warp-specialized roles overlap, how CTAs are scheduled across SMs,
+or how long the tail of a launch is.
+
+.. code-block:: bash
+
+   run-iket --output-dir ./iket_output --clobber \
+       profile --warp-trace --postprocess all -- python my_kernel.py
+
+IKET markers and ranges in the kernel are not recorded in these modes.
+
 Output Files
 ~~~~~~~~~~~~
 
@@ -579,7 +638,9 @@ JSON traces containing the collected ranges, markers, timestamps, and payloads.
 
 The exact filenames may include the profiled process ID. If the workload uses
 multiple processes or GPUs, ``run-iket`` may produce separate traces that are
-**NOT** aligned to a single global timeline.
+**NOT** aligned to a single global timeline. On Blackwell and newer GPUs, use
+``run-iket nsys-profile`` (see `Viewing IKET Events in Nsight Systems`_) to
+view all processes and GPUs on one aligned timeline.
 
 For a single-process run with ``--postprocess all``, the output directory
 contains files shaped like this:
@@ -706,6 +767,11 @@ Important fields include:
   ``locationTable[locIdx]`` for the warp location.
 * ``warpLifetimes[]``: active spans for warps observed during the profiled
   launch. Use ``locationTable[locIdx]`` to recover the warp location.
+* ``ctaLifetimes[]``: present only with ``--cta-trace``. One active span per
+  CTA, with ``locationTable[locIdx]`` identifying the CTA.
+* ``captureRegionIndex``: the CUDA Profiler API region that contains the
+  launch when ``--capture-range cudaProfilerApi`` is used, otherwise ``null``.
+
 * ``graphLaunches``: CUDA Graph launches, when present. It is an object keyed
   by strings such as ``graph_exec_1:0``. Each value is an array of launch
   objects with the same shape as entries in ``launches[]``.
@@ -770,6 +836,90 @@ or redistribute Perfetto UI code. Perfetto is only a viewer for the generated
 trace. The trace content comes from the IKET instrumentation emitted by the CuTe
 DSL kernel and collected by ``run-iket``.
 
+Viewing IKET Events in Nsight Systems
+-------------------------------------
+
+IKET provides an NVIDIA Nsight Systems plugin that collects IKET data together
+with the existing Nsight Systems features. ``run-iket nsys-profile`` runs the
+workload under Nsight Systems with this plugin, which ships in the tools wheel.
+The resulting report shows IKET ranges, markers, and warp lifetimes in the same
+timeline as the existing Nsight Systems data. The IKET Nsight Systems plugin is
+useful for system-level analysis, such as multi-GPU and multi-process
+profiling.
+
+Requirements:
+
+* A Blackwell (SM100) or newer GPU, except Jetson Thor (SM110).
+* Nsight Systems 2026.5.1 or newer, on ``PATH`` or passed with
+  ``--nsys /path/to/nsys``.
+* Linux x86_64 or aarch64.
+
+.. code-block:: bash
+
+   run-iket --output-dir ./iket_nsys --clobber \
+       nsys-profile -- python my_kernel.py
+
+The report is written to ``./iket_nsys/trace.nsys-rep``; open it in the Nsight
+Systems GUI. ``run-iket`` first runs the workload once to size the trace
+buffers and then runs it again under Nsight Systems, so the workload must
+behave the same in both runs. By default, Nsight Systems traces CUDA and NVTX.
+Pass extra Nsight Systems options as one quoted string, using the
+``--name=value`` form for options with values:
+
+.. code-block:: bash
+
+   run-iket --output-dir ./iket_nsys --clobber \
+       nsys-profile --nsys-args "--gpu-metrics-devices=all" \
+       -- python my_kernel.py
+
+.. note::
+
+   ``nsys-profile`` collects IKET events from only one cluster per launch by
+   default: the cluster at grid coordinate ``0,0,0`` (a single thread block for
+   kernels without clusters). The IKET tracks therefore show that cluster, not
+   the whole grid. Use ``--enabled-cluster X,Y,Z`` to select another cluster,
+   or ``--full-grid`` to collect every cluster. ``run-iket profile`` collects
+   the full grid unless ``--enabled-cluster`` is given.
+
+**Multi-process, multi-GPU workloads.** Put the launcher, such as ``mpirun``
+or ``torch.distributed.run``, in front of the workload command. All processes
+started by the launcher are profiled into the same report, and
+the IKET events of every process and GPU are placed on the same Nsight Systems
+timeline, so events on different GPUs can be compared directly.
+``run-iket profile`` instead writes a separate Perfetto trace per process, and
+those traces are not aligned to each other (see `Output Files`_). A GEMM +
+AllReduce kernel that runs on two GPUs can be profiled with:
+
+.. code-block:: bash
+
+   run-iket --output-dir ./iket_nsys --clobber \
+       nsys-profile -- \
+       python -m torch.distributed.run --nproc-per-node=2 my_gemm_allreduce.py
+
+With IKET ranges around the compute and communication phases of the kernel,
+the report shows, for each GPU, how long each warp role computes, how long it
+waits for data from the other GPU, and how this lines up with the CUDA
+activity of both processes.
+
+.. figure:: ../../../images/iket_nsys_gemm_allreduce.png
+   :alt: IKET ranges of a GEMM + AllReduce kernel on two GPUs in Nsight Systems
+   :width: 100%
+
+   A fused GEMM + AllReduce kernel on two B200 GPUs, with IKET ranges added
+   around its phases and Nsight Systems GPU metrics enabled
+   (``--nsys-args "--gpu-metrics-devices=cuda-visible
+   --gpu-metrics-frequency=200000"``). The kernel on the first GPU
+   (``0000:52:00.0``) starts earlier and has already finished its GEMM work,
+   so only its AllReduce warp is in view, waiting in ``wait_peers`` for the
+   second GPU. The second GPU's TMA, MMA, and epilogue warps show the GEMM
+   phases of the matching tiles. When both GPUs run ``allreduce_tile``, the
+   NVLink RX and TX bandwidth rows of both GPUs rise.
+
+To run Nsight Systems yourself, add ``--print-nsys-command``. ``run-iket``
+then runs the buffer-sizing pass of the workload, prepares the plugin
+configuration, and prints a complete Nsight Systems command without running
+it. The printed command can be used once; generate a new one for every run.
+
 Assumptions, Limitations, and Impact
 ------------------------------------
 
@@ -831,11 +981,13 @@ wait point where completion is observed.
 Workload Size
 ~~~~~~~~~~~~~
 
-``run-iket`` profiles the whole workload it launches. It does not currently
-support selecting a smaller profiling or capture window. Prefer small workloads
-with a limited number of instrumented kernel launches while collecting IKET
-traces. A kernel with many IKET events can generate a large amount of data
-because records are collected per warp, and often across many CTAs. Large
+``run-iket`` profiles the whole workload it launches, unless
+``--capture-range cudaProfilerApi`` is passed and the workload marks a region
+with the CUDA Profiler API (see `Profiling a Region of the Workload`_). Prefer
+small workloads with a limited number of instrumented kernel launches while
+collecting IKET traces. A kernel with many IKET events can generate a large
+amount of data because records are collected per warp, and often across many
+CTAs. Large
 workloads, such as workloads with many instrumented kernel launches, may run
 much more slowly under the profiler or may run out of memory.
 
@@ -851,18 +1003,22 @@ additional ``run-iket`` overhead and are not currently optimized for launch or
 overlap analysis. When a trace contains multiple kernels, interpret the IKET
 markers and ranges within each individual kernel launch.
 
-Use NVIDIA Nsight Systems in a separate run when you need accurate kernel launch
-latency, kernel overlap, CPU/GPU scheduling, or whole-application timeline
-analysis.
+When you need kernel launch latency, kernel overlap, CPU/GPU scheduling, or a
+whole-application timeline together with the IKET events, use
+``run-iket nsys-profile`` on Blackwell or newer GPUs (see `Viewing IKET Events
+in Nsight Systems`_). Nsight Systems then records the CUDA activity, and the
+IKET events appear in the same report.
 
 Profiler Compatibility
 ~~~~~~~~~~~~~~~~~~~~~~
 
-``run-iket`` cannot run at the same time as NVIDIA Nsight Compute, NVIDIA
-Nsight Systems, or other CUPTI-based profiling and tracing tools due to
-conflicts over driver profiling resources. Do not run them together on the same
-workload. Use separate runs when collecting IKET traces and other profiler
-outputs.
+``run-iket profile`` cannot run at the same time as NVIDIA Nsight Compute,
+NVIDIA Nsight Systems, or other CUPTI-based profiling and tracing tools due to
+conflicts over driver profiling resources. Use separate runs when collecting
+IKET traces and Nsight Compute or other profiler outputs. To combine IKET with
+Nsight Systems, do not start ``nsys`` around ``run-iket``; use
+``run-iket nsys-profile`` instead, which runs Nsight Systems with the IKET
+plugin on Blackwell or newer GPUs.
 
 Buffer Sizing
 ~~~~~~~~~~~~~

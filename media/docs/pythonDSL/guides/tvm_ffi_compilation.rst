@@ -61,10 +61,37 @@ To maximize performance benefits, we recommend setting up your workflow as follo
 - **Use the environment stream flag** to implicitly pass the current PyTorch stream.
 - **Rely on compiled argument validation** instead of Python-side attribute validation,
   as TVM FFI functions perform fast compiled checks.
+- **Use the positional-only TVM FFI fast path** when its signature restrictions fit your API.
 
 Following these steps can significantly reduce the host-side overhead of eager kernel execution.
 The sections below provide detailed examples and explanations for each step.
 You may find it helpful to refer back to this summary after you review the implementation details.
+
+
+Use the positional-only TVM FFI fast path
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+TVM FFI's native ABI accepts positional arguments only. CuTe DSL therefore
+returns a direct ``tvm_ffi.Function`` for a ``@cute.jit`` function whose
+runtime arguments are all positional-only and have no defaults. This avoids
+the Python keyword/defaults wrapper and its GIL overhead for both Python and
+C++ callers.
+
+For example, this signature uses the direct path:
+
+.. code-block:: python
+
+   @cute.jit
+   def add_one(a: cute.Tensor, b: cute.Tensor, /):
+      ...
+
+The direct path cannot accept keyword arguments. CuTe DSL uses
+``TVMFFIJitCompiledFunctionWithKwargs`` instead when a signature has a
+positional-or-keyword parameter, a default value, a keyword-only parameter,
+or a top-level dataclass argument. The wrapper preserves Python calls such as
+``compiled_add_one(a=a_torch, b=b_torch)`` and default-value handling, but has
+Python wrapper overhead. In particular, a positional-only signature with a
+default (``def func(a, b=1, /)``) still uses the wrapper.
 
 
 Fake tensor for compilation
@@ -90,7 +117,7 @@ To clearly distinguish between the compilation phase and runtime,
          b[tid] = a[tid] + 1.0
 
    @cute.jit
-   def add_one(a: cute.Tensor, b: cute.Tensor):
+   def add_one(a: cute.Tensor, b: cute.Tensor, /):
       n = a.shape[0]
       threads_per_block = 128
       blocks = (n + threads_per_block - 1) // threads_per_block
@@ -256,6 +283,7 @@ composed of the types that are supported by TVM FFI. The example below shows how
 
 .. code-block:: python
 
+   from typing import Tuple
    import torch
    from cutlass import cute
 
@@ -507,6 +535,8 @@ Any CUDA errors encountered will also be automatically converted into Python exc
 
 .. code-block:: python
 
+   from cutlass.base_dsl import DSLCudaRuntimeError
+
    @cute.jit
    def add_one_invalid_launch(a: cute.Tensor, b: cute.Tensor):
       # Intentionally exceed the maximum block dimension (1024 threads) so the
@@ -525,9 +555,9 @@ Any CUDA errors encountered will also be automatically converted into Python exc
 
       try:
          compiled_add_one_invalid_launch(a_torch, b_torch)
-      except RuntimeError as e:
-         # raises RuntimeError: CUDA Error: cudaErrorInvalidValue
-         print(f"RuntimeError: {e}")
+      except DSLCudaRuntimeError as e:
+         # raises a CUDA launch diagnostic for cudaErrorInvalidValue
+         print(f"DSLCudaRuntimeError: {e}")
 
 
 Working with Devices
@@ -802,6 +832,7 @@ The example below shows how to use keyword arguments and defaults:
 
 .. code-block:: python
 
+   import cutlass
    import torch
    from cutlass import cute
 
@@ -843,6 +874,9 @@ The code block below shows how to do this:
 
 .. code-block:: python
 
+   import inspect
+   import subprocess
+
    def example_kwargs_and_defaults():
       n = cute.sym_int()
       a_cute = cute.runtime.make_fake_compact_tensor(cute.Float32, (n,))
@@ -859,7 +893,7 @@ The code block below shows how to do this:
       a_torch = torch.arange(10, dtype=torch.float32, device="cuda")
       b_torch = torch.empty(10, dtype=torch.float32, device="cuda")
 
-      mod = cute.runtime.load_module("./add_constant.so")
+      mod = cute.runtime.load_module("./add_constant.so", enable_tvm_ffi=True)
       try:
          mod.add_constant(a_torch, b_torch)
       except Exception as e:

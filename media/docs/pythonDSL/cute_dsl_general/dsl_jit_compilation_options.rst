@@ -78,6 +78,10 @@ You can provide additional compilation options as a string when calling ``cute.c
      - Enable Apache TVM FFI.
      - False
      - bool
+   * - ``insert-random-delay{max-ns=<N>}``
+     - Inject a random ``nanosleep`` before synchronization primitives to help surface concurrency bugs. The bare form enables unbounded jitter; the optional ``{max-ns=<N>}`` bounds each injected delay to ``N`` nanoseconds (``0`` or omitting it leaves the delay unbounded).
+     - disabled
+     - flag
 
 You can use the following code to specify compilation options:
 
@@ -91,6 +95,28 @@ You can use the following code to specify compilation options:
    jit_executor_with_keep_sass = cute.compile(add, 1, 2, options="--keep-sass")
    jit_executor_with_nvdisasm_options = cute.compile(add, 1, 2, options="--keep-sass --nvdisasm-options '-c'")
    jit_executor_with_ptxas_options = cute.compile(add, 1, 2, options="--ptxas-options '--opt-level=2'")
+   jit_executor_with_random_delay = cute.compile(add, 1, 2, options="insert-random-delay{max-ns=500}")
+
+
+Advanced compiler-stage forwarding
+----------------------------------
+
+The options string also accepts ``cute{...}`` and ``cute_ext{...}`` groups for
+explicitly forwarding options to a logical compiler stage. ``cute{...}``
+targets CuTe-to-NVVM lowering, while ``cute_ext{...}`` targets the
+compiler-managed extension lowering stage.
+
+Compiler pass options are not a stable public interface unless they are
+separately documented and may change without notice. Prefer the documented
+driver options above unless explicit stage routing is required.
+
+For example, the documented ``opt-level`` option can be explicitly routed to
+CuTe-to-NVVM lowering as follows:
+
+.. code-block:: python
+
+   jit_executor = cute.compile(add, 1, 2, options="cute{opt-level=2}")
+
 
 ``cute.compile`` Compilation Options as separate Python types
 -------------------------------------------------------------
