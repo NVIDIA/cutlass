@@ -317,8 +317,7 @@ TEST(SM90_Device_Gemm_e4m3t_e4m3n_bf16t_tensorop_f32_blockwise, SplitK_1x2x1_sca
       Shape<int, int, int, int>, Mainloop, Epilogue, cutlass::gemm::StreamKScheduler>;
   using Gemm = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
 
-  // One K tile per split. Tag each (M tile, K tile) with a distinct scale so
-  // reading the next occupant of a recycled stage changes the exact BF16 sum.
+  // One K tile per split. Tag both scale arrays by spatial tile and split.
   constexpr int M = 1000, N = 16384, K = 512;
   auto problem = make_shape(M, N, K, 1);
   auto mn = make_shape(M, N, 1);
@@ -328,16 +327,32 @@ TEST(SM90_Device_Gemm_e4m3t_e4m3n_bf16t_tensorop_f32_blockwise, SplitK_1x2x1_sca
   cutlass::device_memory::allocation<float> sa(M * 4), sb((N / 128) * 4);
   cutlass::device_memory::allocation<Output> d(M * N);
   std::vector<Output> result(M * N);
-  std::vector<float> scales(M * 4);
+  std::vector<float> scales_a(M * 4), scales_b((N / 128) * 4);
   for (int g = 0; g < 4; ++g) {
     for (int m = 0; m < M; ++m) {
-      scales[layout_a(m, g * 128, 0)] = float(1 + m / 128 + 8 * g);
+      scales_a[layout_a(m, g * 128, 0)] = float(1 + m / 128 + 8 * g);
+    }
+    for (int n = 0; n < N; n += 128) {
+      // Offset B and reverse its split order so a wrong split on either side survives BF16 rounding.
+      scales_b[layout_b(n, g * 128, 0)] = float(33 + n / 128 + (N / 128) * (3 - g));
     }
   }
   a.copy_from_host(std::vector<Input>(M * K, Input(1.0f)).data());
   b.copy_from_host(std::vector<Input>(N * K, Input(1.0f)).data());
-  sa.copy_from_host(scales.data());
-  sb.copy_from_host(std::vector<float>((N / 128) * 4, 1.0f).data());
+  sa.copy_from_host(scales_a.data());
+  sb.copy_from_host(scales_b.data());
+
+  // The integer sums are exact in FP32. Round once per tile to match the epilogue.
+  Output expected[(M + 127) / 128][N / 128];
+  for (int m = 0; m < M; m += 128) {
+    for (int n = 0; n < N; n += 128) {
+      float sum = 0;
+      for (int g = 0; g < 4; ++g) {
+        sum += 128 * scales_a[layout_a(m, g * 128, 0)] * scales_b[layout_b(n, g * 128, 0)];
+      }
+      expected[m / 128][n / 128] = Output(sum);
+    }
+  }
 
   using cutlass::make_cute_packed_stride;
   Gemm::Arguments args{
@@ -360,11 +375,11 @@ TEST(SM90_Device_Gemm_e4m3t_e4m3n_bf16t_tensorop_f32_blockwise, SplitK_1x2x1_sca
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     d.copy_to_host(result.data());
     for (int m = 0; m < M; ++m) {
-      Output expected(float(128 * (4 * (1 + m / 128) + 8 * (0 + 1 + 2 + 3))));
       for (int n = 0; n < N; ++n) {
-        if (result[m * N + n] != expected) {
+        Output reference = expected[m / 128][n / 128];
+        if (result[m * N + n] != reference) {
           FAIL() << "Trial " << trial << " at (" << m << ", " << n << ") expected "
-                 << float(expected) << " got " << float(result[m * N + n]);
+                 << float(reference) << " got " << float(result[m * N + n]);
         }
       }
     }
