@@ -2393,6 +2393,9 @@ class GqaD256Tcgen05:
 
             # Pipeline setup
             softmax_order = softmax_phase = (warpgroup_idx - 1) % softmax_warpgroups
+            # Preserve the warp-uniform phase separately from the unmasked
+            # loop's induction variable for the final sO store address.
+            softmax_phase = cute.arch.make_warp_uniform(softmax_phase)
             aux_phase = Int32(0)
             tP_alias_acquire = lambda: cute.arch.mbarrier_wait(
                 tSP_alias_mbar, softmax_phase ^ 1

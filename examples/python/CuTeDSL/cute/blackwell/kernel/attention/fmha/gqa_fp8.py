@@ -2387,6 +2387,9 @@ class GqaTcgen05:
 
             # Pipeline setup
             softmax_order = softmax_phase = (warpgroup_idx - 1) % softmax_warpgroups
+            # Preserve the warp-uniform phase separately from the unmasked
+            # loop's induction variable for the final sO store address.
+            softmax_phase = cute.arch.make_warp_uniform(softmax_phase)
             aux_phase = Int32(0)
             sM_commit = with_phase(sM_producer_nbars, softmax_phase).arrive
             sM_acquire = with_phase(sM_consumer_nbars, softmax_phase).arrive_and_wait
