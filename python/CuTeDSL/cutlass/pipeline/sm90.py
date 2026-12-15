@@ -576,7 +576,19 @@ class PipelineTmaAsync(PipelineAsync):
         :type num_stages: int
         :param producer_group: ``CooperativeGroup`` for the producer agent
         :type producer_group: CooperativeGroup
-        :param consumer_group: ``CooperativeGroup`` for the consumer agent
+        :param consumer_group: ``CooperativeGroup`` for the consumer agent. Unless
+            ``enable_multicast_signaling=True``, its size is used verbatim as the arrive
+            count of the *empty* mbarriers. ``consumer_release`` arrives from a single lane
+            per consumer warp for each multicast partner CTA (see
+            ``init_empty_barrier_arrive_signal``), so with the default
+            ``enable_multicast_signaling=False`` the size must be the number of arrivals
+            per release round, i.e. ``num_consumer_warps * num_multicast_partners``
+            (just ``num_consumer_warps`` for a single-CTA cluster), **not** the number of
+            consumer threads. Passing a thread count (e.g. 128 for 4 warps) leaves the
+            empty barrier waiting for arrivals that never come: the first pass over the
+            ring still works, but ``producer_acquire`` deadlocks as soon as a stage is
+            reused. To size the group in threads instead, set
+            ``enable_multicast_signaling=True``.
         :type consumer_group: CooperativeGroup
         :param tx_count: Number of bytes expected to be written to the transaction barrier for one stage
         :type tx_count: int
@@ -593,7 +605,8 @@ class PipelineTmaAsync(PipelineAsync):
             consumer_wait/consumer_release, and the actual arrive count is recomputed
             internally. Multicast is handled automatically based on cta_layout_vmnk and
             mcast_mode_mn. Defaults to ``False``, which skips this logic and uses the
-            consumer arrive count specified by the user.
+            consumer arrive count specified by the user as-is (in *warps*, not threads;
+            see ``consumer_group``).
         :type enable_multicast_signaling: bool, optional
         :param defer_sync: Bool specifying whether or not to skip the built-in mbarrier fence and sync for performance, defaults to False
         :type defer_sync: bool, optional
