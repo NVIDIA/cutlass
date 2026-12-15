@@ -211,6 +211,21 @@ public:
       int block_m_idx, ///< threadblock index along M dimension (row)
       int block_n_idx) ///< threadblock index along N dimension (col)
   {
+    // Scale factor is constant across all kWarpGemmIterations within one K-block.
+    // Clamp k_block_idx because the software pipeline executes Stages-1 extra
+    // epilogue iterations after gemm_k_iterations reaches 0.
+    int ldA = int(scale_A.layout().stride(0));
+    int k_block_idx = k_iter_idx;
+    if (k_block_idx >= ldA) {
+      k_block_idx = ldA - 1;
+    }
+
+    float scale_factor = scale_A.at({block_m_idx, k_block_idx}) *
+                         scale_B.at({block_n_idx, k_block_idx});
+
+    FragmentC delta;
+    delta.clear();
+
     // Unroll the warp-level MMA tiles of a threadblock's mainloop iteration
     CUTLASS_PRAGMA_UNROLL
     for (int warp_mma_k = 0; warp_mma_k < Base::kWarpGemmIterations;
@@ -234,47 +249,16 @@ public:
             pipe_state.warp_loaded_frag_B_[warp_mma_k % 2]);
       }
 
-      // Compute scale factor for the current (M-tile, N-tile, K-tile) triple.
-      // The K-tile index used for scaling must not exceed the allocated range
-      // of the scale tensors.  This situation can arise in the prologue /
-      // epilogue iterations of the multistage pipeline when the software
-      // pipeline executes Stages-1 extra iterations with gemm_k_iterations < 0.
-
-      int ldA = int(scale_A.layout().stride(0));
-      int k_block_idx = k_iter_idx;
-      if (k_block_idx >= ldA) {
-        k_block_idx = ldA - 1;
-      }
-
-      float scale_factor = scale_A.at({block_m_idx, k_block_idx}) *
-                           scale_B.at({block_n_idx, k_block_idx});
-
-      // Perform MMA into a temporary fragment (unscaled)
-      FragmentC delta;
-      FragmentC zero_frag;
-      zero_frag.clear();
-
+      // Accumulate all warp_mma_k steps for this K-block in delta before applying blockwise scale once
       warp_mma_(delta, pipe_state.warp_transformed_frag_A_[warp_mma_k % 2],
-                pipe_state.warp_transformed_frag_B_[warp_mma_k % 2], zero_frag);
+                pipe_state.warp_transformed_frag_B_[warp_mma_k % 2], delta);
 
-      // Apply dequantization scaling
-      CUTLASS_PRAGMA_UNROLL
-      for (int el = 0; el < FragmentC::kElements; ++el) {
-        delta[el] *= scale_factor;
-      }
-
-      // Accumulate the scaled contribution
-      plus<FragmentC> plus_accum;
-
-      if (Detail::kStagedAccumulation) {
-        pipe_state.tmp_accum_ = plus_accum(pipe_state.tmp_accum_, delta);
-
-        if (warp_mma_k == 0) {
-          accum = plus_accum(accum, pipe_state.tmp_accum_);
-          pipe_state.tmp_accum_.clear();
+      // Apply dequantization scale once at the end of the K-block
+      if (warp_mma_k + 1 == Base::kWarpGemmIterations) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int el = 0; el < FragmentC::kElements; ++el) {
+          accum[el] += delta[el] * scale_factor;
         }
-      } else {
-        accum = plus_accum(accum, delta);
       }
 
       // Except for the last warp-tile, all warp-tiles issue their share of
@@ -366,10 +350,6 @@ public:
                         pipe_state.warp_loaded_frag_A_[0],
                         pipe_state.warp_loaded_frag_B_[0]);
 
-    if (Detail::kStagedAccumulation) {
-      pipe_state.tmp_accum_.clear();
-    }
-
     // Mainloop
     int k_iter_idx = 0;
 
@@ -378,11 +358,6 @@ public:
       mac_loop_iter(pipe_state, accum, iterator_A, iterator_B,
                     gemm_k_iterations, scale_A, scale_B, k_iter_idx,
                     block_m_idx, block_n_idx);
-    }
-
-    if (Detail::kStagedAccumulation) {
-      plus<FragmentC> plus_accum;
-      accum = plus_accum(accum, pipe_state.tmp_accum_);
     }
 
     // Commit and drain all pending and predicated cp.async pnz from the GEMM
