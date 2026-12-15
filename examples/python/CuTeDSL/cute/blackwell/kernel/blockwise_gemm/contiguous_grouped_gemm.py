@@ -2845,7 +2845,9 @@ def run(
         max_active_clusters,
         current_stream,
         options=(
-            "--opt-level 2" if gemm.use_newer_backend_codegen else "--opt-level 3"
+            "--opt-level 2 --ptxas-options --register-usage-level=10"
+            if gemm.use_newer_backend_codegen
+            else "--opt-level 3"
         ),
     )
 
