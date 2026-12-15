@@ -1412,13 +1412,9 @@ class GroupedMixedInputGemmKernel:
             )
             while work_tile.is_valid_tile:
                 a_load2trans_consumer_state.reset_count()
-                peek_load2trans_full_status = cutlass.Boolean(1)
-                if a_load2trans_consumer_state.count < k_tile_cnt:
-                    peek_load2trans_full_status = (
-                        a_load2trans_pipeline.consumer_try_wait(
-                            a_load2trans_consumer_state
-                        )
-                    )
+                peek_load2trans_full_status = a_load2trans_pipeline.consumer_try_wait(
+                    a_load2trans_consumer_state
+                )
                 peek_scale_load2trans_full_status = cutlass.Boolean(1)
                 if cutlass.const_expr(self.scale_mode == TransformMode.ConvertScale):
                     scale_load2trans_consumer_state.reset_count()
@@ -1428,13 +1424,9 @@ class GroupedMixedInputGemmKernel:
                         )
                     )
                 trans2mma_producer_state.reset_count()
-                peek_trans2mma_empty_status = cutlass.Boolean(1)
-                if trans2mma_producer_state.count < k_tile_cnt:
-                    peek_trans2mma_empty_status = (
-                        trans2mma_pipeline.producer_try_acquire(
-                            trans2mma_producer_state
-                        )
-                    )
+                peek_trans2mma_empty_status = trans2mma_pipeline.producer_try_acquire(
+                    trans2mma_producer_state
+                )
 
                 for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                     a_load2trans_pipeline.consumer_wait(
