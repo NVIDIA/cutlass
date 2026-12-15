@@ -26,12 +26,12 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+from types import SimpleNamespace
 import argparse
 from typing import Optional, Tuple, Type, Union, Literal
-from functools import lru_cache
+from functools import lru_cache, partial
 import cuda.bindings.driver as cuda
 import sys
-import os
 
 import torch
 import torch.nn.functional as F
@@ -44,7 +44,6 @@ import cutlass.torch as cutlass_torch
 from cutlass.memory import (
     SmemAllocator,
     TmemAllocator,
-    get_num_tmem_alloc_cols,
     get_smem_capacity_in_bytes,
 )
 from cutlass.tensor_utils import LayoutEnum
@@ -66,7 +65,7 @@ import cutlass.utils.blockscaled_layout as blockscaled_utils
 from pathlib import Path
 
 if __name__ == "__main__":
-    # `helpers` sits at the examples/CuTeDSL root; running this file as a
+    # `helpers` sits at the CuTeDSL examples root; running this file as a
     # script only puts its own directory on sys.path.
     cutedsl_dir = str(Path(__file__).resolve().parents[4])
     if cutedsl_dir not in sys.path:
@@ -104,11 +103,6 @@ from helpers.conv_helpers import (
     trace_conv_scalars,
 )
 
-if __name__ == "__main__":
-    # Sibling kernel modules are imported through their arch package root.
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    sys.path.insert(0, os.path.join(current_dir, "../../../"))
-
 
 from cutlass.cutlass_dsl import if_generate as _if_generate
 from cutlass._mlir.dialects import nvvm
@@ -116,29 +110,24 @@ from cutlass._mlir.dialects import nvvm
 
 """
 A high-performance 3D implicit-GEMM based block-scaled fprop convolution example for the
-NVIDIA Blackwell SM100 architecture using CUTE DSL.
+NVIDIA Blackwell SM100 architecture using CuTe DSL.
 - Input tensor A is NxDxHxWxC, must be C major.
 - Filter tensor B is KxTxRxSxC, must be C major.
 - Output tensor D is NxZxPxQxK, must be K major.
 
 This kernel supports the following features:
-    - Operand loads: the input tensor A by Tensor Memory Access (TMA) im2col, which
-      performs the
-      im2col transformation on the fly; the filter tensor B and its scale factor SFB by
-      TMA tiled;
-      the input scale factor SFA by cp.async
+    - Operand loads: the input tensor A by Tensor Memory Accelerator (TMA) im2col,
+      which performs the im2col transformation on the fly; the filter tensor B and
+      its scale factor SFB by TMA tiled; the input scale factor SFA by cp.async
     - Utilizes Blackwell's tcgen05 block-scaled MMA for matrix multiply-accumulate (MMA)
-      operations (including 2cta mma
-      instructions): A and B are NVFP4 or MXFP8 and carry per-block scale factors (SFA,
-      SFB)
+      operations (including 2cta mma instructions): A and B are NVFP4 or MXFP8 and
+      carry per-block scale factors (SFA, SFB)
     - Copies both scale factors from shared memory to Tensor Memory ahead of the MMA
     - Implements TMA multicast with cluster to reduce L2 memory traffic
     - CLC-based dynamic persistent tile scheduling
     - Fused epilogue computing in FP32, D = activation(alpha * acc + bias + beta *
-      residual),
-      with an optional per-output-channel bias, an optional residual (fused when beta !=
-      0)
-      and a compile-time activation
+      residual), with an optional per-output-channel bias, an optional residual
+      (fused when beta != 0), and a compile-time activation
     - Block-scaled narrow output (FP4 / FP8 E4M3) with its scale factor SFD computed in
       the epilogue
 
@@ -155,11 +144,11 @@ Filter tensor can be loaded to SMEM without any transformation.
 The output tensor D is then stored to GMEM via the im2col TMA store (no transformation
 necessary).
 
-To run this example:
+To run this example (from the CuTeDSL examples directory):
 
 .. code-block:: bash
 
-    python examples/CuTeDSL/cute/blackwell/kernel/conv/dense_blockscaled_implicit_gemm_fprop.py \
+    python cute/blackwell/kernel/conv/dense_blockscaled_implicit_gemm_fprop.py \
       --ncdhw 1,128,32,32,32 --ktrs 256,3,3,3                         \
       --use_2cta_instrs --mma_tiler_mn 256,128                        \
       --preferred_cluster_shape_mn 2,1 --fallback_cluster_shape_mn 2,1 \
@@ -170,7 +159,7 @@ To collect performance with NCU profiler:
 
 .. code-block:: bash
 
-    ncu python examples/CuTeDSL/cute/blackwell/kernel/conv/dense_blockscaled_implicit_gemm_fprop.py \
+    ncu python cute/blackwell/kernel/conv/dense_blockscaled_implicit_gemm_fprop.py \
       --ncdhw 1,128,32,32,32 --ktrs 256,3,3,3                         \
       --use_2cta_instrs --mma_tiler_mn 256,128                        \
       --preferred_cluster_shape_mn 2,1 --fallback_cluster_shape_mn 2,1 \
@@ -185,6 +174,9 @@ Constraints:
   for its own scale factor, which pairs NVFP4 with an FP4 output and MXFP8 with an
   FP8 E4M3 one; a 16-bit output carries no scale factor.
 * A/B tensor must have the same data type
+* A block-scaled narrow (FP4 / FP8 E4M3) output takes neither a bias nor a residual
+* The bias is Float16, BFloat16 or Float32; each epilogue lane stages one 32-bit
+  vector of its row, so a Float32 bias limits mma_tiler_n to 128
 * Mma tiler M must be 128 with use_2cta_instrs=False or 256 with True, the two
   shapes giving the per-CTA M of 128 that the block-scaled MMA requires
 * Mma tiler N must be a multiple of 32 up to 256. Only 64, 128, 192 and 256 have a
@@ -192,11 +184,14 @@ Constraints:
   needing a single N tile
 * Cluster shape M/N must be positive and power of 2, total cluster size <= 16
 * Cluster shape M must be multiple of 2 if use_2cta_instrs=True
+* Cluster shape M (preferred and fallback) is at most max(cta_tile_k,
+  4 * sf_vec_size) / sf_vec_size: 4 for MXFP8 and for NVFP4 at cta_tile_k 64,
+  8 at 128, 16 at 256
 * Preferred cluster shape M/N must be positive and power of 2, total cluster size <= 16
 * Preferred cluster shape M must be multiple of 2 if use_2cta_instrs=True
 * Preferred cluster shape M/N must be multiple of fallback cluster shape M/N
 * The contiguous dimension of A/B/D tensors must be at least 16 bytes aligned,
-  i.e, number of elements is a multiple of 8, 16, and 32 for Float16/BFloat16,
+  i.e., number of elements is a multiple of 8, 16, and 32 for Float16/BFloat16,
   Float8E4M3FN, and Float4E2M1FN, respectively.
 * The GEMM-K tile is an independent compile-time choice: 64, 128 or 256 channels
   for NVFP4 (one, two or four MMA K instructions), 64 or 128 for MXFP8. It need not
@@ -205,7 +200,8 @@ Constraints:
   a filter position has left is a partial tile: the im2col TMA zero-fills the A
   and B channels past C, the SFA transfer is clamped back inside the pixel's
   scale-factor row, and SFB is addressed per filter position over a span rounded
-  out to whole K tiles, so the tail contributes nothing.
+  out to whole SF K tiles, max(cta_tile_k, 4 * sf_vec_size) channels, so the tail
+  contributes nothing.
 """
 
 
@@ -218,8 +214,14 @@ class PipelineTmaCpAsyncUmma(PipelineAsync):
     Full mbarrier uses BOTH independent mbarrier counters:
       - tx_count   : incremented via mbarrier.expect_tx for TMA bytes, decremented by
         TMA completion
-      - arrive_cnt : initialized to cp.async producer group size; decremented by
-        cp.async.mbarrier.arrive.noinc
+      - arrive_cnt : initialized to the SFA producer thread count plus one TMA
+        arrive; each SFA producer thread decrements it with an mbarrier.arrive
+        once cp.async.wait_group has completed its copies for the stage
+
+    Each CTA's SFA cp.async writes that CTA's own sSFA stage. Under 2CTA the leader's
+    MMA warp issues tcgen05.cp.cta_group::2, which makes both CTAs copy their own
+    sSFA stage into their own TMEM, so the leader's full barrier counts the SFA
+    producer threads of both CTAs.
 
     Barrier phase flips only when tx_count == 0 AND arrive_cnt == 0, so the UMMA
     consumer performs
@@ -236,7 +238,7 @@ class PipelineTmaCpAsyncUmma(PipelineAsync):
     def create(
         *,
         num_stages: int,
-        cpasynd_producer_group: CooperativeGroup,
+        cpasync_producer_group: CooperativeGroup,
         consumer_group: CooperativeGroup,
         tx_count: int,
         barrier_storage: cute.Pointer,
@@ -250,7 +252,7 @@ class PipelineTmaCpAsyncUmma(PipelineAsync):
                 f"Expected barrier_storage to be a cute.Pointer, but got {type(barrier_storage)}"
             )
 
-        producer = (PipelineOp.AsyncLoad, cpasynd_producer_group)
+        producer = (PipelineOp.AsyncLoad, cpasync_producer_group)
         consumer = (PipelineOp.TCGen05Mma, consumer_group)
 
         sync_object_full = pipeline.PipelineTmaUmma._make_sync_object(
@@ -279,10 +281,11 @@ class PipelineTmaCpAsyncUmma(PipelineAsync):
             )
             coord_self = cta_layout_vmnk.get_flat_coord(cta_rank_here)
             coord_peer = (coord_self[0] ^ 1, *coord_self[1:])
-            # Target CTA of the SFA cp.async arrives. Under 2CTA the peer's cp.async
-            # lands in the leader's SMEM, so both CTAs arrive on the leader's barrier;
-            # clearing the V bit of the flat rank (v + m*V + ...) gives the leader.
-            # Without 2CTA each CTA arrives on its own barrier and the value is unused.
+            # Target CTA of the SFA producer arrives. Under 2CTA the leader's
+            # tcgen05.cp reads the sSFA stage of both CTAs, so both CTAs arrive on the
+            # leader's barrier; clearing the V bit of the flat rank (v + m*V + ...)
+            # gives the leader. Without 2CTA each CTA arrives on its own barrier and
+            # the value is unused.
             producer_mask = (
                 cta_rank_here & ~cutlass.Int32(1)
                 if cta_group == cute.nvgpu.tcgen05.CtaGroup.TWO
@@ -343,11 +346,13 @@ class PipelineTmaCpAsyncUmma(PipelineAsync):
     ) -> None:
         """TMA producer path.
 
-        Only the leader CTA issues ``arrive_and_expect_tx``. The multicast
-        variant broadcasts BOTH the arrive and the tx-expect to every peer
-        barrier in the cluster, so peer CTAs must do nothing here. Any peer
-        ``arrive(1)`` would double-count the arrive on the peer barrier and
-        opens a race window against cp.async producers draining first.
+        Waits for the stage's empty barrier; the leader CTA then arms the stage's
+        full barrier with one arrive and the A, B and SFB transaction bytes of the
+        whole MMA tile. Under 1CTA every CTA is a leader and arms the barrier its
+        own MMA warp waits on; multicast loads from other CTAs complete their bytes
+        on it. Under 2CTA the cta_group::2 loads of both CTAs complete on the
+        leader's full barrier and only the leader's MMA warp waits on it, so the
+        peer CTA issues no arrive.
         """
         _if_generate(
             try_acquire_token is None or try_acquire_token == 0,
@@ -367,10 +372,11 @@ class PipelineTmaCpAsyncUmma(PipelineAsync):
         """UMMA consumer releases the shared empty barrier once per stage."""
         self.sync_object_empty.arrive(state.index, self.consumer_mask, self.cta_group)
 
-    # Shift-by-K cross-CTA producer commit. cp.async.mbarrier.arrive.noinc signals
-    # only the local barrier and so misses the peer's copy into the leader's SMEM
-    # under 2CTA. The commit is split into commit_group + wait_group(K) + an arrive
-    # on the leader's barrier, sent K iterations later once the cp.async has landed.
+    # Shift-by-K producer commit. cp.async.mbarrier.arrive only accepts a
+    # .shared::cta barrier, so a peer CTA cannot signal the leader's barrier with it.
+    # The commit is split into commit_group + wait_group(K) + an explicit arrive on
+    # the leader's barrier, issued K iterations later once wait_group has completed
+    # this thread's copies for that stage.
     def producer_cp_async_commit(self) -> None:
         """Register all prior cp.async copies as one cp.async group."""
         cute.arch.cp_async_commit_group()
@@ -380,13 +386,15 @@ class PipelineTmaCpAsyncUmma(PipelineAsync):
         cute.arch.cp_async_wait_group(num_inflight)
 
     def producer_arrive_remote(self, stage_index) -> None:
-        """Signal SFA cp.async completion on sfa_full[stage_index].
+        """Signal SFA cp.async completion on the stage's full barrier.
 
-        In a 2CTA cluster the peer CTA's cp.async lands in the leader's SMEM,
-        so both CTAs must arrive on the leader's sfa_full via DSMEM (producer_mask
-        holds the leader rank). In a non-2CTA cluster every CTA owns its SFA
-        locally, so the arrive stays on the local barrier with no DSMEM
-        retargeting.
+        The caller has completed this thread's cp.async copies for the stage with
+        cp.async.wait_group.
+
+        In a 2CTA cluster the leader's tcgen05.cp reads the sSFA stage of both
+        CTAs, so both CTAs arrive on the leader's full barrier via DSMEM
+        (producer_mask holds the leader rank). In a non-2CTA cluster every CTA
+        consumes its own SFA, so the arrive stays on the local barrier.
         """
         bar = self.sync_object_full.get_barrier(stage_index)
         if cutlass.const_expr(self.cta_group == cute.nvgpu.tcgen05.CtaGroup.TWO):
@@ -430,8 +438,7 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
     :type cta_tile_k: int
     :param swizzle_size: Swizzling size in the unit of cluster. 1 means no swizzle
     :type swizzle_size: int
-    :param raster_along: Rasterization order of clusters. Only used when swizzle_size >
-        1.
+    :param raster_along: Rasterization order of clusters, "m" or "n".
     :type raster_along: Literal["m", "n"]
 
     :note: The convolution geometry (filter T/R/S, padding, stride, dilation) is not a
@@ -453,6 +460,10 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
         - Float16/BFloat16, which carry none
 
     :note: Constraints:
+        - A block-scaled narrow (FP4 / FP8 E4M3) output takes neither a bias nor a
+          residual
+        - The bias is Float16, BFloat16 or Float32; each epilogue lane stages one
+          32-bit vector of its row, so a Float32 bias limits mma_tiler_n to 128
         - MMA tiler M must be 128 (use_2cta_instrs=False) or 256 (use_2cta_instrs=True),
           the two shapes giving the per-CTA M of 128 the block-scaled MMA requires
         - MMA tiler N must be a multiple of 32 up to 256; only 64, 128, 192 and 256
@@ -460,12 +471,15 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
           serve problems needing a single N tile
         - Cluster shape M must be multiple of 2 if use_2cta_instrs=True
         - Cluster shape M/N must be positive and power of 2, total cluster size <= 16
+        - Cluster shape M (preferred and fallback) is at most max(cta_tile_k,
+          4 * sf_vec_size) / sf_vec_size: 4 for MXFP8 and for NVFP4 at cta_tile_k 64,
+          8 at 128, 16 at 256
         - Preferred cluster shape M must be multiple of 2 if use_2cta_instrs=True
         - Preferred cluster shape M/N must be positive and power of 2, total cluster
           size <= 16
         - Preferred cluster shape M/N must be multiple of fallback cluster shape M/N
         - The contiguous dimension of A/B/D tensors must be at least 16 bytes aligned,
-          i.e, number of elements is a multiple of 8, 16, and 32 for Float16/BFloat16,
+          i.e., number of elements is a multiple of 8, 16, and 32 for Float16/BFloat16,
           Float8E4M3FN, and Float4E2M1FN, respectively
         - The GEMM-K tile is 64, 128 or 256 channels for NVFP4 and 64 or 128 for MXFP8
         - C must be a whole number of scale-factor atoms, 4 * sf_vec_size channels
@@ -504,6 +518,11 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
     # class, where static checks can read them.
     epilogue_warp_id = (0, 1, 2, 3)
 
+    # SFA producers arrive on a stage's full barrier sfa_shift_K K iterations
+    # after issuing its cp.async copies. The deferred-arrive ring in the SFA
+    # loop holds two stages, which pins this at 2.
+    sfa_shift_K = 2
+
     def __init__(
         self,
         acc_dtype: Type[cutlass.Numeric],
@@ -540,22 +559,6 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
         )
         self.tiled_mma = None
 
-        # Set specialized warp ids
-        self.mma_warp_id = 4
-        self.tma_warp_id = 5
-        self.sched_warp_id = 6
-        self.threads_per_cta = 32 * len(
-            (
-                self.mma_warp_id,
-                self.tma_warp_id,
-                self.sched_warp_id,
-                *self.epilogue_warp_id,
-            )
-        )
-        # Set barrier ids for the epilogue sync and the tmem ptr sync
-        self.epilog_sync_bar_id = 1
-        self.tmem_alloc_sync_bar_id = 2
-
         # Both shapes are kept: the kernel dispatches on which one the launch
         # actually formed.
         self.preferred_cluster_shape_mn = preferred_cluster_shape_mn
@@ -571,7 +574,9 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
         # as well.
         self.cta_tile_k = cta_tile_k
 
-        # Override warp specialization for fp4 conv: 4 cp.async SFA warps + sched warp.
+        # Warp specialization: epilogue warps 0-3, MMA warp 4, TMA warp 5,
+        # cp.async SFA warps 6-9 and scheduler warp 10; residual warp 11 joins
+        # when beta != 0.
         self.mma_warp_id = 4
         self.tma_warp_id = 5
         self.cpasync_sfa_warp_id = (6, 7, 8, 9)
@@ -669,7 +674,8 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
         # cta_tile_k is a compile-time choice (64, 128 or 256 for FP4). It sets
         # how many MMA-instruction K blocks a K tile spans.
         mma_inst_tile_k = self.cta_tile_k // mma_inst_shape_k
-        # Expose for overlapping-accum SF column accounting (see below).
+        # MMA K blocks one A/B K tile spans; the MMA loop offsets its SF k-block
+        # index by this within a shared SF tile.
         self.mma_inst_tile_k = mma_inst_tile_k
         self.mma_tiler = (
             self.mma_tiler[0],
@@ -763,10 +769,9 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
         )
 
         # --- TMA transaction bytes and TMEM columns ---
-        # Compute A, B, SFB copy sizes for separate TMA pipelines.
-        # SFB has its own pipeline because B and SFB use different mcast
-        # masks (cluster_layout_vmnk vs cluster_layout_sfb_vmnk), so bundling
-        # them into one pipeline can stall TX accumulation in cluster > 1.
+        # Per-stage TMA transaction bytes of A, B and SFB, summed into the full
+        # barrier's tx count of ab_sfa_pipeline. atom_thr_size counts both CTAs of
+        # a 2CTA pair, whose loads all complete on the leader's barrier.
         atom_thr_size = cute.size(self.tiled_mma.thr_id.shape)
         a_smem_layout = cute.slice_(self.a_smem_layout_staged, (None, None, None, 0))
         b_smem_layout = cute.slice_(self.b_smem_layout_staged, (None, None, None, 0))
@@ -786,9 +791,10 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
         self.num_tma_load_c_bytes = cute.size_in_bytes(self.d_dtype, c_smem_layout)
 
         # Overlapping-accum: when only one accumulator stage fits in TMEM
-        # (MMA_N == 256), squeeze a second logical acc buffer into the columns
-        # otherwise reserved for SFA/SFB so the math mainloop of the next tile
-        # can overlap the epilogue of the current tile.
+        # (MMA_N == 256), a second accumulator buffer starts num_sf_tmem_cols
+        # columns before the end of the first, so the two share those columns and
+        # SFA/SFB keep the top num_sf_tmem_cols of the 512 columns. The math
+        # mainloop of the next tile then overlaps the epilogue of the current tile.
         self.overlapping_accum = self.num_acc_stage == 1
         # SF columns follow the SF K cadence: TMEM holds whole chunks.
         self.num_sfa_tmem_cols = (
@@ -807,18 +813,9 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
             self.num_sf_tmem_cols // self.epi_tile_n
         )
 
-        # Compute the number of tensor memory allocation columns. For
-        # overlapping-accum the second acc buffer is strided into the SFA/SFB
-        # columns, so the count comes from the fake tensor the injection sites use.
-        if cutlass.const_expr(self.overlapping_accum):
-            self.num_tmem_alloc_cols = get_num_tmem_alloc_cols(
-                self._make_acc_fake_tensor(self.tiled_mma, self.mma_tiler),
-                arch=self.arch,
-            )
-        else:
-            self.num_tmem_alloc_cols = self._compute_num_tmem_alloc_cols(
-                self.tiled_mma, self.mma_tiler, self.num_acc_stage, self.arch
-            )
+        # Allocate the full TMEM column budget so both the accumulator buffers
+        # and the SFA/SFB columns placed after them lie inside the allocation.
+        self.num_tmem_alloc_cols = cute.arch.get_max_tmem_alloc_cols(self.arch)
 
         # --- Cluster layouts ---
         self._setup_cluster_attrs()
@@ -843,11 +840,15 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
         # against the exact SharedStorage footprint so the stage-scaled
         # mbarriers, the optional bias row and every alignment pad are accounted
         # for.
+        # A stage frees only after its SFA arrive, which comes sfa_shift_K
+        # iterations after the stage is loaded, so the ring needs
+        # sfa_shift_K + 1 stages for every SFA acquire to wait on an arrive the
+        # producer has already issued.
         counts = solve_max_smem_stages(
             lambda **kw: make_shared_storage(self, **kw),
             self.smem_capacity,
             primary="num_ab_stage",
-            start={"num_ab_stage": 1, "num_d_stage": 2},
+            start={"num_ab_stage": self.sfa_shift_K + 1, "num_d_stage": 2},
             deepen=("num_d_stage",),
         )
         self.num_ab_stage = counts["num_ab_stage"]
@@ -1429,11 +1430,12 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
     def _make_acc_fake_tensor(self, tiled_mma, mma_tiler):
         """Build the accumulator fake tensor used for TMEM column accounting.
 
-        For overlapping-accum the second logical acc buffer is strided into the
-        columns otherwise reserved for SFA/SFB (so the next tile's math can
-        overlap the current tile's epilogue). The stride for the stage dim is
-        (cta_tile_n - num_sf_tmem_cols) * stride[0][1], the block-scaled GEMM
-        overlapping-accum layout. Otherwise fall back to a plain num_acc_stage fake.
+        For overlapping-accum the stage stride is
+        (cta_tile_n - num_sf_tmem_cols) * stride[0][1], so stage 1 starts
+        num_sf_tmem_cols columns before the end of stage 0 and the two stages share
+        those columns; SFA/SFB take the num_sf_tmem_cols columns past stage 1, the
+        top of the 512. This lets the next tile's math overlap the current tile's
+        epilogue. Otherwise the fake carries num_acc_stage plain stages.
         """
         acc_shape = tiled_mma.partition_shape_C(mma_tiler[:2])
         if cutlass.const_expr(self.overlapping_accum):
@@ -1452,34 +1454,6 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
                 ),
             )
         return tiled_mma.make_fragment_C(cute.append(acc_shape, self.num_acc_stage))
-
-    @staticmethod
-    def _compute_num_tmem_alloc_cols(
-        tiled_mma: cute.TiledMma,
-        mma_tiler: Tuple[int, int, int],
-        num_acc_stage: int,
-        arch: str,
-    ) -> int:
-        """
-        Compute the number of tensor memory allocation columns.
-
-        :param tiled_mma: The tiled MMA object defining the core computation.
-        :type tiled_mma: cute.TiledMma
-        :param mma_tiler: The shape (M, N, K) of the MMA tile.
-        :type mma_tiler: tuple[int, int, int]
-        :param num_acc_stage: The stage of the accumulator tensor.
-        :type num_acc_stage: int
-
-        :return: The number of tensor memory allocation columns.
-        :rtype: int
-        """
-        acc_shape = tiled_mma.partition_shape_C(mma_tiler[:2])
-        tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, num_acc_stage))
-        num_tmem_alloc_cols = cutlass.memory.get_num_tmem_alloc_cols(
-            tCtAcc_fake, arch=arch
-        )
-
-        return num_tmem_alloc_cols
 
     # Stage one k tile of SFA from a gmem row offset and predicate the caller keeps
     # on per-tile state. The row offset and predicate are rebuilt only when a filter
@@ -1518,9 +1492,9 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
         for i in range(self.num_sfa_cpasync):
             SI = ((tidx_in_warpgroup % 32) // 8 + i) % self.num_sfa_cpasync
 
-            # One 4-byte cp.async moves 4 contiguous SF blocks (4 x 1-byte E4M3 = the
-            # 4-byte transfer). SI indexes which group of 4, so its SF-block base is
-            # SI * 4 and the copy shape is (4,).
+            # One 4-byte cp.async moves 4 contiguous SF blocks (4 x 1-byte sf_dtype =
+            # the 4-byte transfer). SI indexes which group of 4, so its SF-block base
+            # is SI * 4 and the copy shape is (4,).
             sf_k_smem = SI * 4
             local_sf_k = sf_k_base + (sf_k_smem % sf_k_per_ktile)
             # A partial trailing tile reaches past the scale factors this pixel owns.
@@ -1644,7 +1618,7 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
         )
 
         thr_copy_t2r = tiled_copy_t2r.get_slice(tidx)
-        # (T2R, T2R_M, T2R_N, EPI_M, EPI_M, STAGE)
+        # (T2R, T2R_M, T2R_N, EPI_M, EPI_N, STAGE)
         tTR_tAcc = thr_copy_t2r.partition_S(tAcc_epi)
 
         # (EPI_TILE_M, EPI_TILE_N, EPI_M, EPI_N, RestM, RestN, RestL)
@@ -1735,15 +1709,13 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
         epi_tile: cute.Tile,
         sD: cute.Tensor,
     ) -> Tuple[cute.CopyAtom, cute.Tensor, cute.Tensor]:
-        """Make tiledCopy for global memory store, then use it to:
-        partition shared memory (source) and global memory (destination) for TMA store
-        version.
+        """Partition shared memory and global memory for epilogue TMA transfers
+        (output D store and residual C load).
 
         :param tidx: The thread index in epilogue warp groups
         :type tidx: cutlass.Int32
-        :param atom: The copy_atom_d to be used for TMA store version, or tiled_copy_t2r
-            for none TMA store version
-        :type atom: cute.CopyAtom or cute.TiledCopy
+        :param atom: The TMA copy atom for D
+        :type atom: cute.CopyAtom
         :param gD_mnl: The global tensor D
         :type gD_mnl: cute.Tensor
         :param epi_tile: The epilogue tiler
@@ -1765,8 +1737,8 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
         tma_atom_d = atom
         sD_for_tma_partition = cute.group_modes(sD, 0, 2)
         gD_for_tma_partition = cute.group_modes(gD_epi, 0, 2)
-        # ((ATOM_V, REST_V), EPI_M, EPI_N)
-        # ((ATOM_V, REST_V), EPI_M, EPI_N, RestM, RestN, RestL)
+        # bSG_sD: ((ATOM_V, REST_V), STAGE)
+        # bSG_gD: ((ATOM_V, REST_V), EPI_M, EPI_N, RestM, RestN, RestL)
         bSG_sD, bSG_gD = cpasync.tma_partition(
             tma_atom_d,
             0,
@@ -1876,7 +1848,7 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
             DCE; beta != 0 scales the residual as D = alpha * acc + bias +
             beta * residual and requires c. A distinct beta value
             yields a distinct cubin.
-        :param norm_const: FP32 runtime scalar; per-tensor amax-derived global FP4
+        :param norm_const: FP32 runtime scalar; per-tensor amax-derived global output
             scale, multiplied into the SFD encode step. Only used when sfd is
             provided.
         :param rt_upper_pad_d/h/w: Upper padding (D, H, W)
@@ -1980,9 +1952,9 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
 
         # mSFD takes mD's (M, K, 1) profile, with M the flat NZPQ pixel axis and K
         # as (sfd_vec_size, sf_k_padded) strided (0, 1) so sfd_vec_size consecutive
-        # K elements share one physical scale factor. Storage takes SFA's
-        # K-contig-in-M form, (mn, sf_k, 1) with mn-stride = sf_k, except that sf_k
-        # is rounded up: it counts Kout, which no gate constrains.
+        # K elements share one physical scale factor. Storage is (mn, sf_k_padded, 1)
+        # with mn-stride = sf_k_padded: sf_k rounds up to a multiple of 4, so the
+        # tail of a subtile fragment that straddles Kout stays inside its row.
         if cutlass.const_expr(self.gen_sfd):
             # Source N/Z/P/Q/K from the dynamic input/output tensors (runtime Int) so
             # one cubin serves any output geometry. The SFD store is a scalar
@@ -2015,17 +1987,12 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
         else:
             mSFD_mnl = None
 
-        # Per-output-channel bias broadcast to mD's ((Q,P,Z,N), K, 1) = (M, N, L)
-        # profile: real stride 1 along the output channel (GEMM-N), stride 0 across
-        # every spatial position (GEMM-M = Q,P,Z,N), so the epilogue reads it through
-        # the accumulator's partition_C chain and each thread lands on its own
-        # N-column bias scalar.
+        # Per-output-channel bias, length K, viewed in mD's (M, N, L) profile:
+        # stride 1 along the output channel, stride 0 over the CTA tile's M rows.
+        # The epilogue reads its iterator and element type: each tile cp.async's
+        # its cta_tile_n channels from iterator + n_base into the staged sBias row,
+        # each lane guarded on mD's runtime N extent.
         if cutlass.const_expr(self.has_bias):
-            # The M (spatial) modes are stride-0 broadcast: every output row reads
-            # the same bias[k], so a static M extent keeps the partitioned smem-read
-            # layout static for a vectorized load, while the runtime N stride lets
-            # one cubin serve any channel count. The M extent only covers the CTA
-            # tile; the real output-M size arrives at the store site as a coordinate.
             mBias_layout = cute.make_layout(
                 (
                     (self.cta_tile_shape_mnk[0], 1, 1, 1),
@@ -2044,7 +2011,8 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
             )
         )
 
-        # Launch the kernel synchronously; it selects the preferred or fallback path.
+        # Launch the kernel asynchronously on stream; it selects the preferred or
+        # fallback path.
         self.kernel(
             tma_atom_a_preferred,
             tma_tensor_a_preferred,
@@ -2393,6 +2361,8 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
             # SFA has no TMA descriptor to prefetch: it is loaded via cp.async.
             cpasync.prefetch_descriptor(tma_atom_sfb)
             cpasync.prefetch_descriptor(tma_atom_d)
+            if cutlass.const_expr(self.has_residual):
+                cpasync.prefetch_descriptor(tma_atom_c)
 
         use_2cta_instrs = cute.size(tiled_mma.thr_id.shape) == 2
 
@@ -2423,13 +2393,14 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
         smem = SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
-        # One mbarrier is shared between the TMA (A+B+SFB) and cp.async (SFA)
-        # producers. arrive_count is the 128 cp.async lanes plus one TMA arrive,
-        # which hardware propagates from the leader's multicast to every peer
-        # barrier. Under 2CTA the peer's cp.async threads remote-arrive on the
-        # leader's sfa_full too, keeping its MMA behind their copies: 257 total.
+        # One full mbarrier per stage serves the TMA (A+B+SFB) and cp.async (SFA)
+        # producers. Its arrive count is one TMA arrive plus one arrive per SFA
+        # producer thread that targets it. Under 1CTA each CTA's 128 SFA threads
+        # arrive on that CTA's own barrier: 129. Under 2CTA the SFA threads of both
+        # CTAs arrive on the leader's barrier, the only one an MMA warp waits on:
+        # 257.
         sfa_cpasync_arrive_count = 257 if use_2cta_instrs else 129
-        cpasynd_producer_group = pipeline.CooperativeGroup(
+        cpasync_producer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, sfa_cpasync_arrive_count
         )
         merged_consumer_group = pipeline.CooperativeGroup(
@@ -2443,7 +2414,7 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
         ab_sfa_pipeline = PipelineTmaCpAsyncUmma.create(
             barrier_storage=storage.ab_full_mbar_ptr.data_ptr(),
             num_stages=self.num_ab_stage,
-            cpasynd_producer_group=cpasynd_producer_group,
+            cpasync_producer_group=cpasync_producer_group,
             consumer_group=merged_consumer_group,
             tx_count=merged_tx_count,
             cta_layout_vmnk=cluster_layout_vmnk,
@@ -2576,7 +2547,7 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
         sSFB = storage.sSFB.get_tensor(sfb_smem_layout_staged)
 
         #
-        # Compute multicast mask for A/B/SFA/SFB buffer full
+        # Compute multicast mask for A/B/SFB buffer full
         #
         a_full_mcast_mask = None
         b_full_mcast_mask = None
@@ -2668,7 +2639,7 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
             tCgC = None
 
         #
-        # Partition global/shared tensor for TMA load B/SFB
+        # Partition global/shared tensor for TMA load A/B/SFB
         #
         # TMA load A partition_S/D
         a_cta_layout = cute.make_layout(
@@ -2721,8 +2692,8 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
         # (MMA, MMA_N, MMA_K, STAGE)
         tCrB = tiled_mma.make_fragment_B(sB)
         # (MMA, MMA_M, MMA_N, STAGE)
-        # For overlapping-accum this carries the strided 2-buffer layout so the
-        # accumulator's second stage aliases the SFA/SFB columns.
+        # For overlapping-accum this carries the strided 2-buffer layout: stage 1's
+        # low num_sf_tmem_cols columns are stage 0's high ones.
         tCtAcc_fake = self._make_acc_fake_tensor(tiled_mma, self.mma_tiler)
 
         #
@@ -2731,7 +2702,7 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
         pipeline_init_wait(cluster_shape_mn=cluster_shape)
 
         #
-        # Specialized TMA load A/B/SFA/SFB warp
+        # Specialized TMA load A/B/SFB warp
         #
         if warp_idx == self.tma_warp_id:
             #
@@ -2803,8 +2774,8 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
                 trav_coord = cute.repeat_like(0, trav_shape)
 
                 for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                    # TMA producer path on the merged pipeline (leader does
-                    # arrive_and_expect_tx, peer does nothing).
+                    # Every CTA waits for the stage's empty barrier and issues its
+                    # loads; only the leader arms the full barrier.
                     ab_sfa_pipeline.producer_acquire_tma(
                         ab_producer_state, peek_ab_empty_status
                     )
@@ -2898,7 +2869,9 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
             )
             tidx_in_warpgroup = tidx % 128
 
-            # SFA predicate: dynamically computed per cp.async for conv3x3
+            # Single-element predicate for this thread's SFA cp.async copies; each
+            # K tile sets it once from the pixel's bounds at the tile's filter
+            # position.
             sfa_predicate_tensor = cute.make_rmem_tensor(
                 cute.make_layout((1,)),
                 cutlass.Boolean,
@@ -2932,10 +2905,10 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
                 )
             ]
 
-            # SFA global tensor: shape (MN, SF_K, L) with K contiguous
-            # For conv3x3 with arbitrary C, each cp.async may load from a different
-            # input element (different M address) depending on the filter position.
-            # When C < K_gemm_tile, a single K tile spans multiple filter positions.
+            # SFA global tensor: shape (MN, SF_K, L) with SF_K contiguous. A K tile
+            # lies in one filter position (t, r, s) and one channel tile, so all of
+            # a thread's cp.async copies in that tile read one input pixel's row,
+            # at one row offset under one predicate.
 
             # Precompute conv spatial constants
             K_gemm_tile = self.mma_tiler[2][0]
@@ -2951,8 +2924,9 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
             # C tiles per filter position, rounded up: a partial trailing tile
             # consumes a k_tile, and its tail reads zero-filled A and B from the TMA.
             c_tiles_per_fpos = (input_C + K_gemm_tile - 1) // K_gemm_tile
-            # SF blocks a pixel's row holds. The host rounds it up to a whole 4-block
-            # atom and zero-fills the tail, so a group on the last one is in bounds.
+            # SF blocks a pixel's row holds, C / sf_vec_size. C is a whole number
+            # of 4-block SF atoms, so the last group starts at
+            # sfa_sf_k_extent - 4 inside the row.
             sfa_sf_k_extent = mSFA_mkl.shape[1]
             sfa_last_group = sfa_sf_k_extent - 4
             # Per-carry address deltas for the linear im2col walk: the unclamped
@@ -3039,12 +3013,12 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
                         sfa_producer_state
                     )
 
-                # Shift-by-K cross-CTA commit ringbuffer (K=2). Each iter
-                # commits the prior copies as a cp.async group and waits
-                # wait_group(K), then remote-arrives on the leader's sfa_full
-                # for the stage from K iters ago, so cp.async has landed
-                # globally before the leader's MMA sees the barrier full.
-                sfa_shift_K = 2
+                # Shift-by-K commit ringbuffer (K=2). Each iter commits the
+                # prior copies as a cp.async group and waits wait_group(K),
+                # which completes this thread's copies for the stage from K
+                # iters ago; the thread then arrives on that stage's full
+                # barrier (the leader's under 2CTA).
+                sfa_shift_K = self.sfa_shift_K
                 pending_a = cutlass.Int32(0)
                 pending_b = cutlass.Int32(0)
 
@@ -3070,8 +3044,8 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
                                 if sfa_w_in >= 0 and sfa_w_in < input_W:
                                     sfa_pred_val = cutlass.Boolean(1)
 
-                    # A predicated-off row reads address 0, always in bounds;
-                    # its predicate suppresses the actual copy.
+                    # A predicated-off row uses address 0 (always in bounds) and
+                    # cp.async zero-fills the smem destination (src-size = 0).
                     sfa_row_off = (sfa_m_base + sfa_delta) if sfa_pred_val else 0
 
                     # SF K base offset for current C tile within this fpos. A/B
@@ -3119,9 +3093,9 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
                                     sfa_c_tile_idx = 0
 
                     # Commit this iter's copies as one cp.async group and
-                    # gate on <=K inflight. After wait_group(K), the cp.async
-                    # for the stage from K iters ago is guaranteed complete
-                    # on every CTA in the cluster.
+                    # gate on <=K inflight. After wait_group(K), this thread's
+                    # cp.async copies for the stage from K iters ago are
+                    # complete.
                     ab_sfa_pipeline.producer_cp_async_commit()
                     ab_sfa_pipeline.producer_cp_async_wait(sfa_shift_K)
 
@@ -3143,7 +3117,7 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
 
                 #
                 # Shift-by-K tail: drain all inflight cp.async, then arrive on
-                # the K stages whose arrives were deferred.
+                # up to K stages whose arrives were deferred.
                 #
                 ab_sfa_pipeline.producer_cp_async_wait(0)
                 if k_tile_cnt >= sfa_shift_K:
@@ -3392,9 +3366,9 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
                     sf_fpos_idx = cutlass.Int32(0)
 
                 # Set tensor memory buffer for current tile (MMA, MMA_M, MMA_N).
-                # Overlapping-accum squeezes two acc buffers into 512-col TMEM by
-                # aliasing the second onto the SFA/SFB columns, so the producer
-                # writes the buffer the consumer is not draining: phase ^ 1
+                # Overlapping-accum fits two accumulator buffers in the 512 TMEM
+                # columns by letting them share num_sf_tmem_cols columns, so the
+                # producer writes the buffer the consumer is not draining: phase ^ 1
                 # (producer phase inits to 1, consumer to 0, so tile 0 picks stage 0).
                 if cutlass.const_expr(self.overlapping_accum):
                     acc_stage_index = acc_producer_state.phase ^ 1
@@ -3745,6 +3719,12 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
                 num_stages=self.num_d_stage,
                 producer_group=d_producer_group,
             )
+            # Only the scheduler warp advances the CLC tile scheduler, so the
+            # epilogue keeps the D-store ring position in its own pipeline state:
+            # one stage per TMA store, carried from each tile into the next.
+            d_producer_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Producer, self.num_d_stage
+            )
 
             # The residual producer state lives on the dedicated residual warp;
             # the epilogue only tracks the consumer side of the residual load
@@ -3828,11 +3808,12 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
                     sBias_tiled = cute.make_tensor(
                         sBias.iterator.align(min_align=4), row_layout
                     )
-                    # Predicated cp.async: a CTA N-tile rounds up to cta_tile_n, but
-                    # K need not divide it, so tail lanes address bias columns with no
-                    # backing storage. Guard each lane's vector on its base channel;
-                    # cp.async zero-fills on a false predicate. K % 8 == 0 makes every
-                    # vector wholly in- or out-of-bounds, so one predicate is exact.
+                    # Predicated cp.async: a CTA N-tile rounds up to cta_tile_n,
+                    # but K need not be a multiple of it, so tail lanes address
+                    # bias columns with no backing storage. Guard each lane's
+                    # vector on its base channel; cp.async zero-fills on a false
+                    # predicate. K % 8 == 0 makes every vector wholly in- or
+                    # out-of-bounds, so one predicate is exact.
                     if epi_tidx < n_active:
                         bias_pred = cute.make_rmem_tensor(
                             cute.make_layout((1,)), cutlass.Boolean
@@ -3851,10 +3832,11 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
                     self.epilog_sync_barrier.arrive_and_wait()
 
                 # Set tensor memory buffer for current tile
-                # (T2R, T2R_M, T2R_N, EPI_M, EPI_M). Overlapping-accum: the consumer
-                # reads the buffer its phase (0/1) indexes. Stage-1 acc is strided so
-                # its high subtiles alias the SFA/SFB columns; to drain those first the
-                # epilogue walks subtiles in REVERSE when phase == 0.
+                # (T2R, T2R_M, T2R_N, EPI_M, EPI_N). Overlapping-accum: the consumer
+                # reads the buffer its phase (0/1) indexes. Stage 0's high subtiles
+                # and stage 1's low subtiles share num_sf_tmem_cols columns; to read
+                # those first the epilogue walks stage 0 (phase == 0) in REVERSE and
+                # stage 1 forward.
                 if cutlass.const_expr(self.overlapping_accum):
                     acc_stage_index = acc_consumer_state.phase
                     reverse_subtile = acc_stage_index == 0
@@ -3880,13 +3862,12 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
                 # Store accumulator to global memory in subtiles
                 #
                 subtile_cnt = cute.size(tTR_tAcc.shape, mode=[3])
-                num_prev_subtiles = tile_sched.num_tiles_executed * subtile_cnt
                 for subtile_idx in cutlass.range(subtile_cnt):
                     # Map the loop counter to the true output N-subtile. Under
-                    # reverse_subtile the output subtiles are walked back-to-front
-                    # so the SFA/SFB-aliased columns drain before the next tile's
-                    # MMA reuses them. real_subtile_idx addresses every actual
-                    # output position; subtile_idx stays a sequential counter.
+                    # reverse_subtile the output subtiles are walked back-to-front,
+                    # so stage 0's columns shared with stage 1 drain before the next
+                    # tile's MMA writes stage 1. real_subtile_idx addresses the output
+                    # subtile; subtile_idx counts loop steps.
                     real_subtile_idx = subtile_idx
                     if cutlass.const_expr(self.overlapping_accum):
                         if reverse_subtile:
@@ -3998,9 +3979,9 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
                         fp32_max = cutlass.Float32(3.40282346638528859812e38)
                         # Single-pass: compute amax, quantize SFD, and rescale acc
                         # in the same loop. The acc rescale reads the SFD value
-                        # back after the E4M3 cast (qpvscale_f32), so the dequant
-                        # identity D_quant * SFD reproduces the pre-quant
-                        # accumulator to within the FP4 data round-off.
+                        # back after the sfd_dtype cast (qpvscale_f32), so the
+                        # dequant identity D_quant * SFD / norm_const reproduces the
+                        # pre-quant value to within the d_dtype round-off.
                         for i_sf in cutlass.range(n_sf, unroll_full=True):
                             sfgen_slice = sfgen_rAcc[(None, i_sf)]
                             red_ssa = sfgen_slice.load()
@@ -4048,7 +4029,7 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
                     #
                     # Store D to shared memory
                     #
-                    d_buffer = (num_prev_subtiles + subtile_idx) % self.num_d_stage
+                    d_buffer = d_producer_state.index
                     cute.copy(
                         tiled_copy_r2s,
                         tRS_rD,
@@ -4071,11 +4052,13 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
                             bSG_sD[(None, d_buffer)],
                             bSG_gD[(None, real_subtile_idx)],
                         )
-                        # Fence and barrier to make sure shared memory store is visible
-                        # to TMA store
+                        # Commit this TMA store as one bulk async-group, then wait
+                        # until at most num_d_stage - 1 groups have pending shared
+                        # memory reads, which frees the next D buffer.
                         d_pipeline.producer_commit()
                         d_pipeline.producer_acquire()
                     self.epilog_sync_barrier.arrive_and_wait()
+                    d_producer_state.advance()
 
                 #
                 # Async arrive accumulator buffer empty. Under overlapping-accum
@@ -4233,11 +4216,11 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
                     f"{want_sf_vec_size} channels, got sf_dtype={sf_dtype}, "
                     f"sf_vec_size={sf_vec_size}."
                 )
-            # D is either the narrow output paired with the input format -- NVFP4
-            # with FP4, MXFP8 with FP8 E4M3 -- or a 16-bit wide output. The pairing
-            # is forced by the SFD: the epilogue rescales by an approximate
-            # reciprocal of the quantized scale factor, which FP4's eight magnitudes
-            # absorb and FP8 E4M3's few hundred do not. A wide output carries no SFD.
+            # D is either a 16-bit wide output or the narrow output of the input's
+            # own block-scaled format: the SFD takes the input's scale-factor type
+            # and vector size, so NVFP4 A/B write FP4 D with an E4M3 scale over 16
+            # channels and MXFP8 A/B write FP8 E4M3 D with an E8M0 scale over 32.
+            # A wide output carries no SFD.
             paired_narrow_output = {
                 cutlass.Float4E2M1FN: cutlass.Float4E2M1FN,
                 cutlass.Float8E4M3FN: cutlass.Float8E4M3FN,
@@ -4368,9 +4351,12 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
                 lower_pad_dhw,
                 dil_dhw,
             )
-            # 16B output alignment forces Kout % 32 == 0 for FP4 D, which is
-            # what makes the SFD N-bound predicate (gates a whole subtile on its
-            # first-element N coord) exact -- so no separate Kout guard is needed.
+            # 16B output alignment makes Kout a multiple of 32 for FP4 D and of 16
+            # for FP8 D, the only Kout gate. The SFD store gates a thread's subtile
+            # fragment, at most 4 scale factors starting on a multiple of its own
+            # length, on its first N coordinate; a fragment that straddles Kout
+            # writes its tail into the row padding that rounds sf_k up to a
+            # multiple of 4.
             check_tensor_alignment(c, k, ab_dtype, d_dtype)
             # Implicit-GEMM M is N*Z*P*Q.
             z, p, q = compute_zpq(
@@ -4481,8 +4467,7 @@ def compile_conv(
     :param fallback_cluster_shape_mn: Fallback cluster shape (M, N) for CLC dynamic
         scheduling
     :param swizzle_size: Swizzling size in the unit of cluster. 1 means no swizzle
-    :param raster_along: Rasterization order of clusters. Only used when swizzle_size >
-        1
+    :param raster_along: Rasterization order of clusters, "m" or "n".
     :param use_2cta_instrs: Whether to use 2CTA instructions
     :param activation: Name of the compile-time epilogue activation, one of
         EPILOGUE_ACTIVATIONS. One activation per cubin
@@ -4549,9 +4534,6 @@ def compile_conv(
     )
 
 
-# Create scale factor tensor SFA/SFB
-
-
 def create_sfd_tensor(
     l: int,
     mn: int,
@@ -4560,16 +4542,16 @@ def create_sfd_tensor(
     dtype: Type[cutlass.Numeric],
 ) -> Tuple[cute.Tensor, torch.Tensor]:
     """SFD gmem tensor, the scale factors the epilogue writes for a block-scaled
-    narrow output, in natural (M, ceil(Kout/vec), L) layout. Zero-filled, so what
-    a readback finds is what the kernel wrote. Returns (cute tensor, backing
-    storage)."""
+    narrow output, in natural (M, sf_k, L) layout with sf_k = ceil(Kout/vec)
+    rounded up to a multiple of 4. Zero-filled, so what a readback finds is what
+    the kernel wrote. Returns (cute tensor, backing storage)."""
 
     def ceil_div(a, b):
         return (a + b - 1) // b
 
-    # The M-direction stride is sf_k and the 4-byte cp.async that walks it needs a
-    # multiple of 4 factors. k is Kout here, which no gate constrains, so the
-    # allocation rounds sf_k up to that multiple and the tail stays zero.
+    # The M-direction stride is sf_k rounded up to a multiple of 4. The epilogue
+    # gates each thread's fragment of up to 4 scale factors on its first channel,
+    # so the tail of a fragment that straddles Kout lands in this row padding.
     sf_k = ceil_div(k, sf_vec_size)
     alloc_sf_k = ceil_div(sf_k, 4) * 4
 
@@ -4580,15 +4562,121 @@ def create_sfd_tensor(
 
     cute_tensor = from_dlpack(torch_tensor, assumed_align=16)
     cute_tensor.element_type = dtype
-    # The device reaches this tensor's gmem through its own strides, with no host
-    # rebuild, so the row stride over the sf_k extent must stay runtime for one
-    # compiled module to serve every channel count. A frozen stride reads every
-    # row at the wrong offset once that count changes.
+    # Keep the layout dynamic so one compiled module serves every output
+    # geometry; the kernel rebuilds the mSFD layout from D's runtime extents
+    # and indexes from sfd.iterator.
     cute_tensor = cute_tensor.mark_layout_dynamic(leading_dim=1)
     return cute_tensor, torch_tensor
 
 
-def run(
+def _create_benchmark_args(
+    *,
+    C,
+    D,
+    H,
+    K,
+    N,
+    P,
+    Q,
+    R,
+    S,
+    T,
+    W,
+    Z,
+    ab_dtype,
+    alpha_,
+    beta,
+    bias_dtype,
+    c_dtype,
+    current_stream,
+    d_dtype,
+    dil_dhw,
+    ktrs,
+    lower_pad_dhw,
+    ncdhw,
+    norm_const_,
+    sf_dtype,
+    sf_vec_size,
+    sfb_c_span,
+    stride_dhw,
+    upper_pad_dhw,
+    use_bias,
+):
+    input_tensor, filter_tensor, output_tensor = prepare_fprop_tensors(
+        ncdhw, ktrs, (Z, P, Q), ab_dtype
+    )
+    ws_input_, _ = create_cute_tensor(input_tensor, ab_dtype, leading_dim=4)
+    ws_filter_, _ = create_cute_tensor(filter_tensor, ab_dtype, leading_dim=4)
+    ws_output_, _ = create_cute_tensor(output_tensor, d_dtype, leading_dim=4)
+    # SFA and SFB scale every A and B element the mainloop reads, so they
+    # rotate alongside them and their bytes count toward one workspace.
+    _, ws_sfa_, _ = create_scale_factor_tensor_unswizzled(
+        1,
+        N * D * H * W,
+        C,
+        sf_vec_size,
+        sf_dtype,
+        return_ref=False,
+    )
+    _, ws_sfb_, _ = create_scale_factor_tensor_swizzled(
+        1,
+        K,
+        sfb_c_span * T * R * S,
+        sf_vec_size,
+        sf_dtype,
+        return_ref=False,
+    )
+    if emits_sfd(d_dtype):
+        ws_sfd_, _ = create_sfd_tensor(1, N * Z * P * Q, K, sf_vec_size, sf_dtype)
+    else:
+        ws_sfd_ = None
+    if use_bias:
+        ws_bias_storage = torch.randn(K, dtype=torch.float32, device="cuda").to(
+            cutlass_torch.dtype(bias_dtype)
+        )
+        ws_bias_ = from_dlpack(ws_bias_storage, assumed_align=16).mark_layout_dynamic(
+            leading_dim=0
+        )
+    else:
+        ws_bias_ = None
+    if beta != 0.0:
+        ws_c_, _ = create_cute_tensor(
+            torch.randn((N, Z, P, Q, K), dtype=torch.float32, device="cuda"),
+            c_dtype,
+            leading_dim=4,
+        )
+    else:
+        ws_c_ = None
+    # The workspace initializes on other streams; drain them so the
+    # benchmark stream never reads a tensor mid-initialization.
+    torch.cuda.synchronize()
+    # Arg order must match the compiled entry exactly (activation and beta are
+    # Constexpr, folded in at cute.compile time): a, b, sfa, sfb, d, sfd, bias,
+    # c, alpha, norm_const, the 12 pad/stride/dil Int32, then stream. A, B, D,
+    # SFA, SFB, SFD, bias and residual rotate per cold-L2 workspace; alpha and
+    # norm_const are shared by every workspace.
+    return testing.JitArguments(
+        ws_input_,
+        ws_filter_,
+        ws_sfa_,
+        ws_sfb_,
+        ws_output_,
+        ws_sfd_,
+        ws_bias_,
+        ws_c_,
+        alpha_,
+        norm_const_,
+        *rt_conv_scalars(
+            upper_pad=upper_pad_dhw,
+            lower_pad=lower_pad_dhw,
+            stride=stride_dhw,
+            dil=dil_dhw,
+        ),
+        current_stream,
+    )
+
+
+def _resolve_config(
     ncdhw: Tuple[int, int, int, int, int],
     ktrs: Tuple[int, int, int, int],
     stride_dhw: Tuple[int, int, int] = (1, 1, 1),
@@ -4620,60 +4708,12 @@ def run(
     activation: str = "identity",
     **kwargs,
 ):
-    """Run 3D convolution and compare against PyTorch reference.
-
-    The filter tensor uses native KTRSC layout (K, T, R, S, C) with C contiguous.
-
-    :param ncdhw: Input tensor shape (N, C, D, H, W)
-    :param ktrs: Filter tensor shape components (K, T, R, S)
-    :param stride_dhw: Stride (Sd, Sh, Sw)
-    :param upper_pad_dhw: Upper padding (PadD, PadH, PadW)
-    :param lower_pad_dhw: Lower padding (PadD, PadH, PadW)
-    :param dil_dhw: Dilation (DilD, DilH, DilW)
-    :param ab_dtype: Data type for A/B input tensors
-    :param d_dtype: Data type for output tensor D
-    :param c_dtype: Residual (C) data type; None takes the output type, which is the
-        only value it can hold since C is staged in smem laid out like D's
-    :param acc_dtype: Accumulator data type
-    :param sf_dtype: Scale factor element type, E4M3 for NVFP4 and E8M0 for MXFP8
-    :param sf_vec_size: Channels one scale factor covers, 16 for NVFP4 and 32 for MXFP8
-    :param cta_tile_k: Compile-time K tile. The legal widths follow ab_dtype: NVFP4
-        A/B takes 64, 128 or 256, MXFP8 A/B takes 64 or 128. None takes 128 for MXFP8
-        and, for NVFP4, the widest legal width at or below C clamped into [64, 256]
-    :param mma_tiler_mn: MMA tiler shape
-    :param preferred_cluster_shape_mn: Preferred cluster shape (M, N) for CLC dynamic
-        scheduling
-    :param fallback_cluster_shape_mn: Fallback cluster shape (M, N) for CLC dynamic
-        scheduling
-    :param swizzle_size: Swizzling size in the unit of cluster. 1 means no swizzle
-    :param raster_along: Rasterization order of clusters
-    :param use_2cta_instrs: Whether to use 2CTA instructions
-    :param tolerance: Tolerance for result comparison
-    :param warmup_iterations: Number of warmup iterations
-    :param iterations: Number of benchmark iterations
-    :param use_cold_l2: Whether to flush L2 cache between iterations
-    :param skip_ref_check: Whether to skip reference checking
-    :param use_bias: Add a per-output-channel bias as D = activation(alpha*acc + bias +
-        beta*residual); bias and no-bias are separate cubins
-    :param bias_dtype: Bias element type; None derives it from the output type
-    :param alpha: Per-tensor accumulator scale, applied before the SFD quantize.
-        Runtime scalar: one cubin serves any value
-    :param beta: Residual scaling; beta != 0 enables the residual path and beta == 0
-        compiles it away
-    :param activation: Compile-time epilogue activation, one per cubin
-    :param kwargs: Extra keyword arguments, accepted and ignored
-    """
-    if not torch.cuda.is_available():
-        raise RuntimeError("GPU is required to run this example!")
-
     N, C, D, H, W = ncdhw
     K, T, R, S = ktrs
-
     # Residual (C) shares the output's shape and im2col TMA descriptor, so its
     # dtype defaults to the output dtype when the caller does not set one.
     if c_dtype is None:
         c_dtype = d_dtype
-
     # cta_tile_k is the compile-time K tile. When unset, take the largest legal tile
     # that fits in the channel count; a C the tile does not divide is fine, the
     # trailing tile is partial. A caller may pass one explicitly to reuse a cubin
@@ -4684,7 +4724,6 @@ def run(
             cta_tile_k = 128
         else:
             cta_tile_k = max(t for t in (64, 128, 256) if t <= max(64, min(256, C)))
-
     # Settle the bias element type before the configuration is checked, so the check
     # sees the type the bias tensor will actually carry.
     if use_bias and bias_dtype is None:
@@ -4727,81 +4766,170 @@ def run(
             f"bias_dtype={bias_dtype if use_bias else None}, beta={beta}, "
             f"activation={activation}"
         )
+    return SimpleNamespace(
+        C=C,
+        D=D,
+        H=H,
+        K=K,
+        N=N,
+        R=R,
+        S=S,
+        T=T,
+        W=W,
+        ab_dtype=ab_dtype,
+        acc_dtype=acc_dtype,
+        activation=activation,
+        alpha=alpha,
+        beta=beta,
+        bias_dtype=bias_dtype,
+        c_dtype=c_dtype,
+        cta_tile_k=cta_tile_k,
+        d_dtype=d_dtype,
+        dil_dhw=dil_dhw,
+        fallback_cluster_shape_mn=fallback_cluster_shape_mn,
+        iterations=iterations,
+        ktrs=ktrs,
+        kwargs=kwargs,
+        lower_pad_dhw=lower_pad_dhw,
+        mma_tiler_mn=mma_tiler_mn,
+        ncdhw=ncdhw,
+        preferred_cluster_shape_mn=preferred_cluster_shape_mn,
+        raster_along=raster_along,
+        sf_dtype=sf_dtype,
+        sf_vec_size=sf_vec_size,
+        skip_ref_check=skip_ref_check,
+        stride_dhw=stride_dhw,
+        swizzle_size=swizzle_size,
+        tolerance=tolerance,
+        upper_pad_dhw=upper_pad_dhw,
+        use_2cta_instrs=use_2cta_instrs,
+        use_bias=use_bias,
+        use_cold_l2=use_cold_l2,
+        warmup_iterations=warmup_iterations,
+    )
+
+
+def _compile_kernel(params):
+    return compile_conv(
+        params.ab_dtype,
+        params.d_dtype,
+        params.acc_dtype,
+        params.sf_dtype,
+        params.sf_vec_size,
+        params.cta_tile_k,
+        bias_dtype=params.bias_dtype if params.use_bias else None,
+        beta=params.beta,
+        mma_tiler=params.mma_tiler_mn,
+        preferred_cluster_shape_mn=params.preferred_cluster_shape_mn,
+        fallback_cluster_shape_mn=params.fallback_cluster_shape_mn,
+        swizzle_size=params.swizzle_size,
+        raster_along=params.raster_along,
+        use_2cta_instrs=params.use_2cta_instrs,
+        activation=params.activation,
+        frontendnext=frontend_cache_token(),
+    )
+
+
+def _create_workspace(params):
+    if not torch.cuda.is_available():
+        raise RuntimeError("GPU is required to run this example!")
+
     Z, P, Q = compute_zpq(
-        ncdhw[2:], ktrs[1:], stride_dhw, upper_pad_dhw, lower_pad_dhw, dil_dhw
+        params.ncdhw[2:],
+        params.ktrs[1:],
+        params.stride_dhw,
+        params.upper_pad_dhw,
+        params.lower_pad_dhw,
+        params.dil_dhw,
     )
 
     print("Running Blackwell 3D Convolution test with:")
-    print(f"  Input shape (N, C, D, H, W): {ncdhw}")
-    print(f"  Filter shape (K, C, T, R, S): ({K}, {C}, {T}, {R}, {S})")
-    print(f"  Output shape (N, K, Z, P, Q): ({N}, {K}, {Z}, {P}, {Q})")
-    print(f"  Stride (Sd, Sh, Sw): {stride_dhw}")
-    print(f"  Upper padding (PadD, PadH, PadW): {upper_pad_dhw}")
-    print(f"  Lower padding (PadD, PadH, PadW): {lower_pad_dhw}")
-    print(f"  Dilation (DilD, DilH, DilW): {dil_dhw}")
-    print(f"  A/B data type: {ab_dtype}")
-    print(f"  D data type: {d_dtype}")
-    print(f"  Accumulator type: {acc_dtype}")
-    print(f"  sf data type: {sf_dtype}")
-    print(f"  sf vec size: {sf_vec_size}")
-    print(f"  MMA tiler (M, N): {mma_tiler_mn}")
-    print(f"  Preferred cluster shape (M, N): {preferred_cluster_shape_mn}")
-    print(f"  Fallback cluster shape (M, N): {fallback_cluster_shape_mn}")
-    print(f"  Swizzle size: {swizzle_size}")
-    print(f"  Raster along: {raster_along}")
-    print(f"  Use 2CTA instructions: {use_2cta_instrs}")
+    print(f"  Input shape (N, C, D, H, W): {params.ncdhw}")
+    print(
+        f"  Filter shape (K, C, T, R, S): ({params.K}, {params.C}, {params.T}, {params.R}, {params.S})"
+    )
+    print(f"  Output shape (N, K, Z, P, Q): ({params.N}, {params.K}, {Z}, {P}, {Q})")
+    print(f"  Stride (Sd, Sh, Sw): {params.stride_dhw}")
+    print(f"  Upper padding (PadD, PadH, PadW): {params.upper_pad_dhw}")
+    print(f"  Lower padding (PadD, PadH, PadW): {params.lower_pad_dhw}")
+    print(f"  Dilation (DilD, DilH, DilW): {params.dil_dhw}")
+    print(f"  A/B data type: {params.ab_dtype}")
+    print(f"  D data type: {params.d_dtype}")
+    print(f"  Accumulator type: {params.acc_dtype}")
+    print(f"  sf data type: {params.sf_dtype}")
+    print(f"  sf vec size: {params.sf_vec_size}")
+    print(f"  MMA tiler (M, N): {params.mma_tiler_mn}")
+    print(f"  Preferred cluster shape (M, N): {params.preferred_cluster_shape_mn}")
+    print(f"  Fallback cluster shape (M, N): {params.fallback_cluster_shape_mn}")
+    print(f"  Swizzle size: {params.swizzle_size}")
+    print(f"  Raster along: {params.raster_along}")
+    print(f"  Use 2CTA instructions: {params.use_2cta_instrs}")
     print()
 
     # Create input and filter tensors
     input_tensor, filter_tensor, output_tensor = prepare_fprop_tensors(
-        ncdhw, ktrs, (Z, P, Q), ab_dtype
+        params.ncdhw, params.ktrs, (Z, P, Q), params.ab_dtype
     )
 
     # Prepare cute tensors
-    input_, input_storage = create_cute_tensor(input_tensor, ab_dtype, leading_dim=4)
-    filter_, filter_storage = create_cute_tensor(filter_tensor, ab_dtype, leading_dim=4)
-    output_, output_storage = create_cute_tensor(output_tensor, d_dtype, leading_dim=4)
-    # Free staging buffers once consumed to bound peak memory and avoid OOM.
+    input_, input_storage = create_cute_tensor(
+        input_tensor, params.ab_dtype, leading_dim=4
+    )
+    filter_, filter_storage = create_cute_tensor(
+        filter_tensor, params.ab_dtype, leading_dim=4
+    )
+    output_, output_storage = create_cute_tensor(
+        output_tensor, params.d_dtype, leading_dim=4
+    )
+    # Free the staging tensor after conversion; output_storage owns the launch buffer.
     del output_tensor
+    need_ref = not params.skip_ref_check
+    if not need_ref:
+        input_tensor = None
+        filter_tensor = None
 
     sfa_ref, sfa_, sfa_storage = create_scale_factor_tensor_unswizzled(
         1,
-        N * D * H * W,
-        C,
-        sf_vec_size,
-        sf_dtype,
+        params.N * params.D * params.H * params.W,
+        params.C,
+        params.sf_vec_size,
+        params.sf_dtype,
+        return_ref=need_ref,
     )
     # Allocate SFB at the per-position span: the channels past C pair with the
     # zero-filled B the TMA produces there, so what they scale is zero.
-    sfb_c_span = sfb_per_position_channels(C, cta_tile_k, sf_vec_size)
+    sfb_c_span = sfb_per_position_channels(
+        params.C, params.cta_tile_k, params.sf_vec_size
+    )
     sfb_ref, sfb_, sfb_storage = create_scale_factor_tensor_swizzled(
         1,
-        K,
-        sfb_c_span * T * R * S,
-        sf_vec_size,
-        sf_dtype,
+        params.K,
+        sfb_c_span * params.T * params.R * params.S,
+        params.sf_vec_size,
+        params.sf_dtype,
+        return_ref=need_ref,
     )
     # SFD: emitted for a narrow (block-scaled) output; FP16 and BF16 carry none. It
     # takes the input's scale format outright, so NVFP4 stays E4M3 over 16 channels
     # and MXFP8 E8M0 over 32 on both sides.
-    gen_sfd = emits_sfd(d_dtype)
-    sfd_vec_size = sf_vec_size
-    sfd_dtype = sf_dtype
+    gen_sfd = emits_sfd(params.d_dtype)
+    sfd_vec_size = params.sf_vec_size
+    sfd_dtype = params.sf_dtype
     if gen_sfd:
         sfd_, sfd_storage = create_sfd_tensor(
-            1, N * Z * P * Q, K, sfd_vec_size, sfd_dtype
+            1, params.N * Z * P * Q, params.K, sfd_vec_size, sfd_dtype
         )
     else:
         sfd_, sfd_storage = None, None
 
-    # Per-output-channel bias of length K, in the bias element type (the epilogue's
-    # 16-bit floor keeps it wider than a narrow output). Added to the accumulator in
+    # Per-output-channel bias of length K in the bias element type (FP16, BF16 or
+    # FP32; a bias pairs with a 16-bit output only). Added to the accumulator in
     # FP32 as D = alpha*acc + bias, broadcast across every spatial output position.
     # Marked dynamic-layout so the length-K extent lowers to runtime SSA; a static
     # extent would freeze K into the compiled module.
-    if use_bias:
-        bias_storage = torch.randn(K, dtype=torch.float32, device="cuda").to(
-            cutlass_torch.dtype(bias_dtype)
+    if params.use_bias:
+        bias_storage = torch.randn(params.K, dtype=torch.float32, device="cuda").to(
+            cutlass_torch.dtype(params.bias_dtype)
         )
         bias_ = from_dlpack(bias_storage, assumed_align=16).mark_layout_dynamic(
             leading_dim=0
@@ -4813,54 +4941,35 @@ def run(
     # Added to the accumulator in FP32 as D = alpha*acc + bias + beta*C.
     # Built as a dynamic-layout cute tensor (leading_dim=4, K contiguous) so it
     # is described by the same im2col TMA descriptor as the output store.
-    if beta != 0.0:
-        c_f32_src = torch.randn((N, Z, P, Q, K), dtype=torch.float32, device="cuda")
-        c_, c_storage = create_cute_tensor(c_f32_src, c_dtype, leading_dim=4)
+    if params.beta != 0.0:
+        c_f32_src = torch.randn(
+            (params.N, Z, P, Q, params.K), dtype=torch.float32, device="cuda"
+        )
+        c_, c_storage = create_cute_tensor(c_f32_src, params.c_dtype, leading_dim=4)
+        del c_f32_src
     else:
-        c_f32_src, c_storage, c_ = None, None, None
+        c_storage, c_ = None, None
 
     # Per-tensor FP32 scaling factors, passed as runtime scalars, so one cubin
     # serves any value:
     #   alpha:      applied in accumulator precision before quantize
     #   norm_const: folded into SFD scale-up (only used when gen_sfd)
-    alpha_ = cutlass.Float32(alpha)
+    alpha_ = cutlass.Float32(params.alpha)
     norm_const_ = cutlass.Float32(1.0)
 
-    # Compile convolution kernel
-    print("Compiling kernel with cute.compile ...")
-    compiled_fn = compile_conv(
-        ab_dtype,
-        d_dtype,
-        acc_dtype,
-        sf_dtype,
-        sf_vec_size,
-        cta_tile_k,
-        bias_dtype=bias_dtype if use_bias else None,
-        beta=beta,
-        mma_tiler=mma_tiler_mn,
-        preferred_cluster_shape_mn=preferred_cluster_shape_mn,
-        fallback_cluster_shape_mn=fallback_cluster_shape_mn,
-        swizzle_size=swizzle_size,
-        raster_along=raster_along,
-        use_2cta_instrs=use_2cta_instrs,
-        activation=activation,
-        frontendnext=frontend_cache_token(),
-    )
-
-    # A fresh non-default stream carries the kernel: CUDA graph capture, which the
-    # benchmark below uses, requires one.
+    # A fresh non-default stream carries the kernel, as required by CUDA graph
+    # capture during benchmarking.
     torch_stream = torch.cuda.Stream()
     current_stream = cuda.CUstream(torch_stream.cuda_stream)
 
+    # The inputs initialize on other streams; drain them so the kernel's
+    # stream never reads a tensor mid-initialization.
+    torch.cuda.synchronize()
     # The compiled entry expects the 12 pad / stride / dilation scalars (upper
     # d/h/w, lower d/h/w, stride d/h/w, dil d/h/w). They are passed as runtime
     # cutlass.Int32, which the rt_ prefix marks, so one compiled cubin serves any
     # geometry.
-    print("Running Blackwell 3D convolution...")
-    # The inputs initialize on other streams; drain them so the kernel's
-    # stream never reads a tensor mid-initialization.
-    torch.cuda.synchronize()
-    compiled_fn(
+    launch_args = (
         input_,
         filter_,
         sfa_,
@@ -4872,149 +4981,184 @@ def run(
         alpha_,
         norm_const_,
         *rt_conv_scalars(
-            upper_pad=upper_pad_dhw,
-            lower_pad=lower_pad_dhw,
-            stride=stride_dhw,
-            dil=dil_dhw,
+            upper_pad=params.upper_pad_dhw,
+            lower_pad=params.lower_pad_dhw,
+            stride=params.stride_dhw,
+            dil=params.dil_dhw,
         ),
         current_stream,
     )
-    torch_stream.synchronize()
+    return {
+        "launch_args": launch_args,
+        "storage": SimpleNamespace(
+            P=P,
+            Q=Q,
+            Z=Z,
+            alpha_=alpha_,
+            bias_storage=bias_storage,
+            c_storage=c_storage,
+            current_stream=current_stream,
+            filter_storage=filter_storage,
+            filter_tensor=filter_tensor,
+            gen_sfd=gen_sfd,
+            input_storage=input_storage,
+            input_tensor=input_tensor,
+            norm_const_=norm_const_,
+            output_=output_,
+            output_storage=output_storage,
+            sfa_storage=sfa_storage,
+            sfb_c_span=sfb_c_span,
+            sfb_storage=sfb_storage,
+            sfd_dtype=sfd_dtype,
+            sfd_storage=sfd_storage,
+            sfd_vec_size=sfd_vec_size,
+            torch_stream=torch_stream,
+        ),
+        "reference": SimpleNamespace(sfa_ref=sfa_ref, sfb_ref=sfb_ref),
+        "metadata": params,
+    }
 
-    if not skip_ref_check:
+
+def _verify_output(executable, tensors, params):
+    storage = tensors["storage"]
+    references = tensors["reference"]
+
+    storage.torch_stream.synchronize()
+
+    if not params.skip_ref_check:
         print("Verifying results with block-scaled reference...")
         # Block-scaled reference using F.conv3d with pre-scaled inputs
         # This handles padding/stride/dilation correctly
 
-        # Pre-scale input by SFA: sfa_ref shape (N*D*H*W, C, 1). The kernel has read
-        # A, so its f32 source takes the scale factors in place.
-        sfa_expanded = sfa_ref.squeeze(-1).reshape(N, D, H, W, C).cuda()
-        scaled_input = input_tensor.mul_(sfa_expanded)
-        # Free staging buffers once consumed to bound peak memory and avoid OOM.
-        del input_tensor, sfa_ref, sfa_expanded
+        # Pre-scale input by SFA: sfa_ref shape (N*D*H*W, C, 1)
+        sfa_expanded = (
+            references.sfa_ref.squeeze(-1)
+            .reshape(params.N, params.D, params.H, params.W, params.C)
+            .cuda()
+        )
+        # The synchronized launch has read A; scale its FP32 source in place.
+        scaled_input = storage.input_tensor.mul_(sfa_expanded)
+        # Drop the owning fields as well as the consumed scale view.
+        del storage.input_tensor, references.sfa_ref, sfa_expanded
 
         # Pre-scale filter by SFB: sfb_ref shape (K, C*T*R*S, 1)
         # Drop the per-position padding channels: they scale zero-filled B and have
         # no counterpart in the reference convolution.
         sfb_expanded = (
-            sfb_ref.squeeze(-1).reshape(K, T, R, S, sfb_c_span)[..., :C].cuda()
+            references.sfb_ref.squeeze(-1)
+            .reshape(params.K, params.T, params.R, params.S, storage.sfb_c_span)[
+                ..., : params.C
+            ]
+            .cuda()
         )
-        scaled_filter = filter_tensor.cuda().float() * sfb_expanded
+        scaled_filter = storage.filter_tensor.cuda().float() * sfb_expanded
 
         # F.conv3d expects (N, C, D, H, W) and (K, C, T, R, S)
         scaled_input_ncdhw = scaled_input.permute(0, 4, 1, 2, 3).contiguous()
-        # Free staging buffers once consumed to bound peak memory and avoid OOM.
         del scaled_input
         scaled_filter_kctrs = scaled_filter.permute(0, 4, 1, 2, 3).contiguous()
 
-        if upper_pad_dhw == lower_pad_dhw:
+        if params.upper_pad_dhw == params.lower_pad_dhw and all(
+            p >= 0 for p in params.upper_pad_dhw
+        ):
             ref_nkzpq = F.conv3d(
                 scaled_input_ncdhw,
                 scaled_filter_kctrs,
-                padding=upper_pad_dhw,
-                stride=stride_dhw,
-                dilation=dil_dhw,
+                padding=params.upper_pad_dhw,
+                stride=params.stride_dhw,
+                dilation=params.dil_dhw,
             )
-            # Free staging buffers once consumed to bound peak memory and avoid OOM.
             del scaled_input_ncdhw
         else:
-            # Asymmetric padding: F.pad then conv3d without padding.
-            # Convention: lower_pad = leading (left), upper_pad = trailing (right).
-            # This must match the im2col TMA descriptor which subtracts lower_pad
-            # when mapping output coords to input coords (d_in = z*stride - lower_pad +
-            # t*dil).
+            # Asymmetric or negative padding: F.pad pads or crops each side, then
+            # conv3d runs unpadded. Convention: lower_pad = leading (left),
+            # upper_pad = trailing (right). This must match the im2col TMA descriptor
+            # which subtracts lower_pad when mapping output coords to input coords
+            # (d_in = z*stride - lower_pad + t*dil).
             padded = F.pad(
                 scaled_input_ncdhw,
                 (
-                    lower_pad_dhw[2],
-                    upper_pad_dhw[2],
-                    lower_pad_dhw[1],
-                    upper_pad_dhw[1],
-                    lower_pad_dhw[0],
-                    upper_pad_dhw[0],
+                    params.lower_pad_dhw[2],
+                    params.upper_pad_dhw[2],
+                    params.lower_pad_dhw[1],
+                    params.upper_pad_dhw[1],
+                    params.lower_pad_dhw[0],
+                    params.upper_pad_dhw[0],
                 ),
             )
-            # Free staging buffers once consumed to bound peak memory and avoid OOM.
             del scaled_input_ncdhw
             ref_nkzpq = F.conv3d(
                 padded,
                 scaled_filter_kctrs,
-                stride=stride_dhw,
-                dilation=dil_dhw,
+                stride=params.stride_dhw,
+                dilation=params.dil_dhw,
             )
-            # Free staging buffers once consumed to bound peak memory and avoid OOM.
             del padded
 
         # Convert to NZPQK layout (matching kernel output)
         ref = ref_nkzpq.permute(0, 2, 3, 4, 1).contiguous()  # (N, Z, P, Q, K)
-        # Free staging buffers once consumed to bound peak memory and avoid OOM.
         del ref_nkzpq
         # Scale the accumulator by alpha in the FP32 domain, then add the
         # per-output-channel bias broadcast across N/Z/P/Q
         # (D = alpha*acc + bias). The SFD replay below takes its per-vector amax
         # from the activated result, so alpha, the bias, the residual and the
         # activation all land ahead of it.
-        ref = alpha * ref
-        if use_bias:
-            ref = ref + bias_storage.float().view(1, 1, 1, 1, K)
+        ref = params.alpha * ref
+        if params.use_bias:
+            ref = ref + storage.bias_storage.float().view(1, 1, 1, 1, params.K)
         # Add the per-element residual (D = alpha*acc + bias + beta*residual) in
-        # the FP32 domain. c_storage holds the exact bf16 values the
+        # the FP32 domain. c_storage holds the exact c_dtype values the
         # kernel loads, so float() reproduces them bit-for-bit.
-        if beta != 0.0:
-            ref = ref + beta * c_storage.float().reshape(N, Z, P, Q, K).cuda()
+        if params.beta != 0.0:
+            ref = (
+                ref
+                + params.beta
+                * storage.c_storage.float()
+                .reshape(params.N, storage.Z, storage.P, storage.Q, params.K)
+                .cuda()
+            )
         # Apply the epilogue activation on the full linear combination
         # (D = activation(alpha*acc + bias + beta*residual)), matching the
         # device op folded into the kernel.
-        ref = EPILOGUE_ACTIVATIONS[activation]["ref"](ref)
+        ref = EPILOGUE_ACTIVATIONS[params.activation]["ref"](ref)
         # Snapshot the un-quantized FP32 ref BEFORE the in-place quantize round-trip
         # below mutates `ref` (shares GPU storage with ref_device).
         ref_unquant_cpu = ref.detach().cpu().clone()
 
-        # Convert kernel FP4 output to f32 for comparison
-        d_ref_device = torch.empty((N, Z, P, Q, K), dtype=torch.float32, device="cuda")
+        # Convert the kernel's d_dtype output to f32 for comparison
+        d_ref_device = torch.empty(
+            (params.N, storage.Z, storage.P, storage.Q, params.K),
+            dtype=torch.float32,
+            device="cuda",
+        )
         cute.testing.convert(
-            output_,
+            storage.output_,
             from_dlpack(d_ref_device, assumed_align=16).mark_layout_dynamic(
                 leading_dim=4
             ),
         )
         d_ref_result = d_ref_device
 
-        # Quantize reference: f32 -> d_dtype -> f32 (mutates ref in-place via shared
-        # storage). Scratch storage dtype follows the kernel-convert rule: sub-byte
+        # Scratch storage dtype follows the kernel-convert rule: sub-byte
         # FP4 and <=8-bit floats pack into a uint8 byte buffer, while wider types
         # (f16/bf16/f32) use their native torch dtype so the buffer is not
         # under-allocated (f16 needs 2 bytes/elem, not 1).
-        ref_quant_byte_storage = (d_dtype.is_float and d_dtype.width <= 8) or (
-            d_dtype.is_integer and d_dtype.width == 4
-        )
+        ref_quant_byte_storage = (
+            params.d_dtype.is_float and params.d_dtype.width <= 8
+        ) or (params.d_dtype.is_integer and params.d_dtype.width == 4)
         ref_quant_storage_dtype = (
-            torch.uint8 if ref_quant_byte_storage else cutlass_torch.dtype(d_dtype)
+            torch.uint8
+            if ref_quant_byte_storage
+            else cutlass_torch.dtype(params.d_dtype)
         )
-        ref_f4_ = torch.empty(
-            (N, Z, P, Q, K), dtype=ref_quant_storage_dtype, device="cuda"
-        )
-        ref_f4 = from_dlpack(ref_f4_, assumed_align=16).mark_layout_dynamic(
-            leading_dim=4
-        )
-        ref_f4.element_type = d_dtype
-        ref_device = ref.contiguous()
-        ref_tensor = from_dlpack(ref_device, assumed_align=16).mark_layout_dynamic(
-            leading_dim=4
-        )
-        cute.testing.convert(ref_tensor, ref_f4)
-        cute.testing.convert(ref_f4, ref_tensor)
-        # Free staging buffers once consumed to bound peak memory and avoid OOM.
-        del ref_f4, ref_f4_
-        ref_quantized = ref_device
 
-        if gen_sfd:
+        if storage.gen_sfd:
             # SFD path: the kernel rescales acc by norm_const / SFD before the narrow
             # cast, so the raw kernel D is only meaningful together with SFD. Recompute
             # the reference SFD and the SFD-rescaled reference output fully on the host
             # -- amax, scale factor and rescale all from the un-quantized reference,
             # independent of the kernel's SFD -- then compare both elementwise.
-            sf_k = (K + sfd_vec_size - 1) // sfd_vec_size
+            sf_k = (params.K + storage.sfd_vec_size - 1) // storage.sfd_vec_size
             # norm_const_ is a device Float32; the torch-side replay takes its value
             # as a host float (the host path always uses the 1.0 default).
             norm_const_host = 1.0
@@ -5025,16 +5169,27 @@ def run(
             #    -> pvscale = amax * norm_const / M_D
             #    -> cast to sfd_dtype and read back (sfd_ref)
             #    -> rescale ref by norm_const / sfd_ref.
-            m_d = 6.0 if d_dtype is cutlass.Float4E2M1FN else 448.0
-            sfd_torch_dtype = cutlass_torch.dtype(sfd_dtype)
-            k_pad = sf_k * sfd_vec_size
-            ref_pad = torch.zeros((N, Z, P, Q, k_pad), dtype=torch.float32)
-            ref_pad[..., :K] = ref_unquant_cpu
+            m_d = 6.0 if params.d_dtype is cutlass.Float4E2M1FN else 448.0
+            sfd_torch_dtype = cutlass_torch.dtype(storage.sfd_dtype)
+            k_pad = sf_k * storage.sfd_vec_size
+            ref_pad = torch.zeros(
+                (params.N, storage.Z, storage.P, storage.Q, k_pad), dtype=torch.float32
+            )
+            ref_pad[..., : params.K] = ref_unquant_cpu
             amax = (
-                ref_pad.reshape(N, Z, P, Q, sf_k, sfd_vec_size).abs().amax(dim=5)
+                ref_pad.reshape(
+                    params.N,
+                    storage.Z,
+                    storage.P,
+                    storage.Q,
+                    sf_k,
+                    storage.sfd_vec_size,
+                )
+                .abs()
+                .amax(dim=5)
             )  # (N, Z, P, Q, sf_k)
             pvscale = amax * norm_const_host / m_d
-            if sfd_dtype is cutlass.Float8E8M0FNU:
+            if storage.sfd_dtype is cutlass.Float8E8M0FNU:
                 # E8M0 SFD (MXFP8) rounds toward +inf to the next power of two,
                 # matching the device cvt.rp.ue8m0; a plain round-to-nearest cast
                 # would disagree by up to one exponent step. exp2/log2 run on CPU
@@ -5044,25 +5199,37 @@ def run(
                     torch.ceil(torch.log2(pvscale)).clamp(-127.0, 127.0)
                 )
             else:
-                # E4M3 SFD (NVFP4) has a mantissa; round-to-nearest is exact enough.
-                sfd_ref = pvscale.to(sfd_torch_dtype).to(torch.float32)
+                # E4M3 SFD (NVFP4) saturates to 448.0 on device (cvt...satfinite);
+                # clamp before CPU cast so large scales do not turn into NaN.
+                sfd_ref = pvscale.clamp(max=448.0).to(sfd_torch_dtype).to(torch.float32)
             acc_scale = (norm_const_host / sfd_ref.clamp(min=1e-30)).clamp(max=fp32_max)
             d_scaled = (
                 ref_unquant_cpu
                 * acc_scale.unsqueeze(-1)
-                .expand(N, Z, P, Q, sf_k, sfd_vec_size)
-                .reshape(N, Z, P, Q, k_pad)[..., :K]
+                .expand(
+                    params.N,
+                    storage.Z,
+                    storage.P,
+                    storage.Q,
+                    sf_k,
+                    storage.sfd_vec_size,
+                )
+                .reshape(params.N, storage.Z, storage.P, storage.Q, k_pad)[
+                    ..., : params.K
+                ]
             )
 
-            # 2. Quantize the rescaled reference through d_dtype (f32 -> FP4 ->
+            # 2. Quantize the rescaled reference through d_dtype (f32 -> d_dtype ->
             #    f32) via the same convert path the kernel output went through.
             d_ref_narrow_ = torch.empty(
-                (N, Z, P, Q, K), dtype=ref_quant_storage_dtype, device="cuda"
+                (params.N, storage.Z, storage.P, storage.Q, params.K),
+                dtype=ref_quant_storage_dtype,
+                device="cuda",
             )
             d_ref_narrow = from_dlpack(
                 d_ref_narrow_, assumed_align=16
             ).mark_layout_dynamic(leading_dim=4)
-            d_ref_narrow.element_type = d_dtype
+            d_ref_narrow.element_type = params.d_dtype
             d_scaled_dev = d_scaled.contiguous().cuda()
             d_scaled_tensor = from_dlpack(
                 d_scaled_dev, assumed_align=16
@@ -5074,17 +5241,20 @@ def run(
             # 3. Decode the kernel-written SFD (plain (NZPQ, sf_k_padded, 1)
             #    layout) to f32 in the same (N, Z, P, Q, sf_k) shape as sfd_ref,
             #    reinterpreting the raw bytes through the actual SFD dtype.
-            sfd_cpu = sfd_storage.cpu()
+            sfd_cpu = storage.sfd_storage.cpu()
             sfd_bytes_view = sfd_cpu.view(torch.uint8)
             sfd_kernel = (
                 sfd_bytes_view[:, :sf_k, :]
                 .view(sfd_torch_dtype)
                 .float()
                 .squeeze(-1)
-                .reshape(N, Z, P, Q, sf_k)
+                .reshape(params.N, storage.Z, storage.P, storage.Q, sf_k)
             )
             n_nonzero = (sfd_bytes_view[:, :sf_k, :] != 0).sum().item()
-            assert n_nonzero > 0, "SFD is all zero -- kernel did not write SFD"
+            # The zero byte encodes 0.0 in E4M3 and the floor 2^-127 in E8M0, so a
+            # written SFD carries a nonzero byte wherever the reference exceeds 2^-127.
+            if (sfd_ref > 2.0**-127).any():
+                assert n_nonzero > 0, "SFD is all zero -- kernel did not write SFD"
 
             # Compare SFD first: the output rescale depends on it, so an SFD
             # mismatch is the more fundamental signal.
@@ -5094,127 +5264,118 @@ def run(
             )
             print("SFD dequant refcheck passed.")
         else:
+            # Quantize reference: f32 -> d_dtype -> f32 (mutates ref in-place via
+            # shared storage).
+            ref_f4_ = torch.empty(
+                (params.N, storage.Z, storage.P, storage.Q, params.K),
+                dtype=ref_quant_storage_dtype,
+                device="cuda",
+            )
+            ref_f4 = from_dlpack(ref_f4_, assumed_align=16).mark_layout_dynamic(
+                leading_dim=4
+            )
+            ref_f4.element_type = params.d_dtype
+            ref_device = ref.contiguous()
+            ref_tensor = from_dlpack(ref_device, assumed_align=16).mark_layout_dynamic(
+                leading_dim=4
+            )
+            cute.testing.convert(ref_tensor, ref_f4)
+            cute.testing.convert(ref_f4, ref_tensor)
+            del ref_f4, ref_f4_
+            ref_quantized = ref_device
             torch.testing.assert_close(
                 d_ref_result,
                 ref_quantized,
-                atol=tolerance,
+                atol=params.tolerance,
                 rtol=1e-02,
             )
             print("✓ Results match within tolerance!")
 
-    # Benchmark if requested
-    if iterations > 0:
+
+def _benchmark(executable, tensors, params):
+    compiled_fn = executable
+    storage = tensors["storage"]
+
+    if params.iterations > 0:
         print(
-            f"\nBenchmarking with {warmup_iterations} warmup and {iterations} iterations..."
+            f"\nBenchmarking with {params.warmup_iterations} warmup and {params.iterations} iterations..."
         )
 
-        def generate_tensors():
-            input_tensor, filter_tensor, output_tensor = prepare_fprop_tensors(
-                ncdhw, ktrs, (Z, P, Q), ab_dtype
-            )
-            input_, input_storage = create_cute_tensor(
-                input_tensor, ab_dtype, leading_dim=4
-            )
-            filter_, filter_storage = create_cute_tensor(
-                filter_tensor, ab_dtype, leading_dim=4
-            )
-            output_, output_storage = create_cute_tensor(
-                output_tensor, d_dtype, leading_dim=4
-            )
-            # SFA and SFB scale every A and B element the mainloop reads, so they
-            # rotate alongside them and their bytes count toward one workspace.
-            _, ws_sfa_, _ = create_scale_factor_tensor_unswizzled(
-                1,
-                N * D * H * W,
-                C,
-                sf_vec_size,
-                sf_dtype,
-            )
-            _, ws_sfb_, _ = create_scale_factor_tensor_swizzled(
-                1,
-                K,
-                sfb_c_span * T * R * S,
-                sf_vec_size,
-                sf_dtype,
-            )
-            if use_bias:
-                ws_bias_storage = torch.randn(K, dtype=torch.float32, device="cuda").to(
-                    cutlass_torch.dtype(bias_dtype)
-                )
-                ws_bias_ = from_dlpack(
-                    ws_bias_storage, assumed_align=16
-                ).mark_layout_dynamic(leading_dim=0)
-            else:
-                ws_bias_ = None
-            if beta != 0.0:
-                ws_c_, _ = create_cute_tensor(
-                    torch.randn((N, Z, P, Q, K), dtype=torch.float32, device="cuda"),
-                    c_dtype,
-                    leading_dim=4,
-                )
-            else:
-                ws_c_ = None
-            # The workspace initializes on other streams; drain them so the
-            # benchmark stream never reads a tensor mid-initialization.
-            torch.cuda.synchronize()
-            # Arg order must match the compiled entry exactly (activation and beta are
-            # Constexpr, folded in at cute.compile time, so NOT runtime args): a, b,
-            # sfa, sfb, d, sfd, bias, c, alpha, norm_const, the 12 pad/stride/dil
-            # Int32, then stream. Every tensor rotates per cold-L2 workspace, so each
-            # is rebuilt here and counts toward the workspace bytes below.
-            return testing.JitArguments(
-                input_,
-                filter_,
-                ws_sfa_,
-                ws_sfb_,
-                output_,
-                sfd_,
-                ws_bias_,
-                ws_c_,
-                alpha_,
-                norm_const_,
-                *rt_conv_scalars(
-                    upper_pad=upper_pad_dhw,
-                    lower_pad=lower_pad_dhw,
-                    stride=stride_dhw,
-                    dil=dil_dhw,
-                ),
-                current_stream,
-            )
-
         workspace_count = 1
-        if use_cold_l2:
+        if params.use_cold_l2:
             one_workspace_bytes = (
-                input_storage.numel() * input_storage.element_size()
-                + filter_storage.numel() * filter_storage.element_size()
-                + output_storage.numel() * output_storage.element_size()
-                + sfa_storage.numel() * sfa_storage.element_size()
-                + sfb_storage.numel() * sfb_storage.element_size()
+                storage.input_storage.numel() * storage.input_storage.element_size()
+                + storage.filter_storage.numel() * storage.filter_storage.element_size()
+                + storage.output_storage.numel() * storage.output_storage.element_size()
+                + storage.sfa_storage.numel() * storage.sfa_storage.element_size()
+                + storage.sfb_storage.numel() * storage.sfb_storage.element_size()
             )
             # beta*residual is output-sized, so it counts toward the bytes of each
             # cold-L2 workspace; bias is a small K vector but counted for symmetry.
-            if bias_storage is not None:
+            if storage.bias_storage is not None:
                 one_workspace_bytes += (
-                    bias_storage.numel() * bias_storage.element_size()
+                    storage.bias_storage.numel() * storage.bias_storage.element_size()
                 )
-            if c_storage is not None:
-                one_workspace_bytes += c_storage.numel() * c_storage.element_size()
+            if storage.c_storage is not None:
+                one_workspace_bytes += (
+                    storage.c_storage.numel() * storage.c_storage.element_size()
+                )
+            if storage.sfd_storage is not None:
+                one_workspace_bytes += (
+                    storage.sfd_storage.numel() * storage.sfd_storage.element_size()
+                )
             workspace_count = testing.get_workspace_count(
-                one_workspace_bytes, warmup_iterations, iterations
+                one_workspace_bytes, params.warmup_iterations, params.iterations
             )
 
         # exec_time is in microseconds
         exec_time = testing.benchmark(
             compiled_fn,
-            workspace_generator=generate_tensors,
+            workspace_generator=partial(
+                _create_benchmark_args,
+                C=params.C,
+                D=params.D,
+                H=params.H,
+                K=params.K,
+                N=params.N,
+                P=storage.P,
+                Q=storage.Q,
+                R=params.R,
+                S=params.S,
+                T=params.T,
+                W=params.W,
+                Z=storage.Z,
+                ab_dtype=params.ab_dtype,
+                alpha_=storage.alpha_,
+                beta=params.beta,
+                bias_dtype=params.bias_dtype,
+                c_dtype=params.c_dtype,
+                current_stream=storage.current_stream,
+                d_dtype=params.d_dtype,
+                dil_dhw=params.dil_dhw,
+                ktrs=params.ktrs,
+                lower_pad_dhw=params.lower_pad_dhw,
+                ncdhw=params.ncdhw,
+                norm_const_=storage.norm_const_,
+                sf_dtype=params.sf_dtype,
+                sf_vec_size=params.sf_vec_size,
+                sfb_c_span=storage.sfb_c_span,
+                stride_dhw=params.stride_dhw,
+                upper_pad_dhw=params.upper_pad_dhw,
+                use_bias=params.use_bias,
+            ),
             workspace_count=workspace_count,
-            stream=current_stream,
-            warmup_iterations=warmup_iterations,
-            iterations=iterations,
+            stream=storage.current_stream,
+            warmup_iterations=params.warmup_iterations,
+            iterations=params.iterations,
             use_cuda_graphs=True,
         )
         runtime_s = exec_time / 1.0e6
-        fmas = (N * Z * P * Q) * K * (C * T * R * S)
+        fmas = (
+            (params.N * storage.Z * storage.P * storage.Q)
+            * params.K
+            * (params.C * params.T * params.R * params.S)
+        )
         flop = 2 * fmas
         gflop = flop / 1.0e9
         gflops = gflop / runtime_s
@@ -5223,6 +5384,63 @@ def run(
         print("GFLOPS          : ", gflops)
 
         return exec_time
+
+
+def compile(**cfg):  # noqa: A001
+    return _compile_kernel(_resolve_config(**cfg))
+
+
+def prepare_tensors(**cfg):
+    return _create_workspace(_resolve_config(**cfg))
+
+
+def run(executable, tensors, stream):
+    args = list(tensors["launch_args"])
+    args[-1] = stream
+    return executable(*args)
+
+
+def run_standalone(
+    ncdhw: Tuple[int, int, int, int, int],
+    ktrs: Tuple[int, int, int, int],
+    stride_dhw: Tuple[int, int, int] = (1, 1, 1),
+    upper_pad_dhw: Tuple[int, int, int] = (0, 0, 0),
+    lower_pad_dhw: Tuple[int, int, int] = (0, 0, 0),
+    dil_dhw: Tuple[int, int, int] = (1, 1, 1),
+    ab_dtype: Type[cutlass.Numeric] = cutlass.Float4E2M1FN,
+    d_dtype: Type[cutlass.Numeric] = cutlass.Float4E2M1FN,
+    c_dtype: Optional[Type[cutlass.Numeric]] = None,
+    acc_dtype: Type[cutlass.Numeric] = cutlass.Float32,
+    sf_dtype: Type[cutlass.Numeric] = cutlass.Float8E4M3FN,
+    sf_vec_size: int = 16,
+    cta_tile_k: Optional[int] = None,
+    mma_tiler_mn: Tuple[int, int] = (128, 128),
+    preferred_cluster_shape_mn: Tuple[int, int] = (2, 1),
+    fallback_cluster_shape_mn: Tuple[int, int] = (1, 1),
+    swizzle_size: int = 1,
+    raster_along: Literal["m", "n"] = "m",
+    use_2cta_instrs: bool = False,
+    tolerance: float = 1e-01,
+    warmup_iterations: int = 0,
+    iterations: int = 0,
+    use_cold_l2: bool = False,
+    skip_ref_check: bool = False,
+    use_bias: bool = False,
+    bias_dtype: Optional[Type[cutlass.Numeric]] = None,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+    activation: str = "identity",
+    **kwargs,
+):
+    """Run the shared compile, preparation, launch, validation, and timing path."""
+    cfg = locals()
+    cfg.update(cfg.pop("kwargs"))
+    executable = compile(**cfg)
+    tensors = prepare_tensors(**cfg)
+    print("Running Blackwell 3D convolution...")
+    run(executable, tensors, tensors["launch_args"][-1])
+    _verify_output(executable, tensors, tensors["metadata"])
+    return _benchmark(executable, tensors, tensors["metadata"])
 
 
 if __name__ == "__main__":
@@ -5408,8 +5626,9 @@ if __name__ == "__main__":
             cutlass.BFloat16,
         ],
         default=None,
-        help="Bias element type. Left unset it is derived from the output type, "
-        "which has a 16-bit floor.",
+        help="Bias element type, used with --use_bias. Defaults to the output "
+        "type for 16-bit or wider float outputs, and BFloat16 for narrower "
+        "float outputs.",
     )
     parser.add_argument(
         "--alpha",
@@ -5433,10 +5652,13 @@ if __name__ == "__main__":
         choices=sorted(EPILOGUE_ACTIVATIONS),
         help="Compile-time epilogue activation applied as "
         "D = activation(alpha*acc + bias + beta*residual). One activation per "
-        "cubin (folded in as a Constexpr). Non-identity is unsupported for FP4 "
-        "output.",
+        "cubin (folded in as a Constexpr).",
     )
     args = parser.parse_args()
+    if args.iterations > 0:
+        from helpers.benchmark_notice import print_benchmark_notice
+
+        print_benchmark_notice()
 
     if len(args.ncdhw) != 5:
         parser.error("--ncdhw must contain exactly 5 values (N,C,D,H,W)")
@@ -5445,7 +5667,7 @@ if __name__ == "__main__":
     if len(args.mma_tiler_mn) != 2:
         parser.error("--mma_tiler_mn must contain exactly 2 values (M,N)")
 
-    run(
+    run_standalone(
         args.ncdhw,
         args.ktrs,
         args.stride_dhw,
