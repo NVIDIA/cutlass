@@ -176,11 +176,11 @@ def kernel(
 
     if warp_idx == 0:
         prims.tcgen05_alloc(tmem_ptr_i32, tmem_cols, group="cta_1")
+        prims.tcgen05_relinquish_alloc_permit(group="cta_1")
     prims.barrier_cta_sync(0)
 
     tmem_base_raw = tmem_ptr_i32.load()
     tmem_ptr = cutlass.inttoptr(tmem_base_raw, 6, cutlass.Float32)
-    prims.tcgen05_relinquish_alloc_permit(group="cta_1")
 
     a_ptr = tma_a_desc.get_ptr()
     b_ptr = tma_b_desc.get_ptr()

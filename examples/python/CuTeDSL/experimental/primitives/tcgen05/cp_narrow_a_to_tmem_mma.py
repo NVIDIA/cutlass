@@ -211,10 +211,10 @@ def kernel(
 
     if warp_idx == 0:
         prims.tcgen05_alloc(tmem_ptr_i32, _TMEM_COLS, group="cta_1")
+        prims.tcgen05_relinquish_alloc_permit(group="cta_1")
     prims.barrier_cta_sync(0)
 
     tmem_raw = tmem_ptr_i32.load()
-    prims.tcgen05_relinquish_alloc_permit(group="cta_1")
 
     # Single-stage GMEM -> SMEM TMA load group. A's TensorMap expands compact
     # GMEM FP4/FP6 into padded 16-byte chunks in SMEM for UTCCP decompression.

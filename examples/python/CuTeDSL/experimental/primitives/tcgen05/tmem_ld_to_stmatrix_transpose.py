@@ -149,12 +149,12 @@ def kernel(
 
     if warp_idx == 0:
         prims.tcgen05_alloc(tmem_addr_smem, _TMEM_COLS, group="cta_1")
+        prims.tcgen05_relinquish_alloc_permit(group="cta_1")
     prims.barrier_cta_sync(0)
 
     tmem_raw = tmem_addr_smem.load()
     tmem_base_col = tmem_raw & cutlass.Int32(0xFFFF)
     tmem_base_row = tmem_raw >> cutlass.Int32(16)
-    prims.tcgen05_relinquish_alloc_permit(group="cta_1")
 
     lane = tidx & cutlass.Int32(31)
     src_ptr = src.iterator.raw_ptr()

@@ -1254,6 +1254,8 @@ class Sm100DenseImplicitGemmFprop:
                         acc_empty_mbar_ptr_stage,
                         current_empty_phase_bit,
                         time_limit=10000000,
+                        scope=prims.MBarrierScope.CLUSTER,
+                        order=prims.MemOrder.RELAXED,
                     ):
                         pass
                     # Order the epilogue's TMEM reads, released through acc_empty,
@@ -1355,6 +1357,8 @@ class Sm100DenseImplicitGemmFprop:
                         acc_empty_mbar_ptr.subview(tail_stage),
                         tail_phase,
                         time_limit=10000000,
+                        scope=prims.MBarrierScope.CLUSTER,
+                        order=prims.MemOrder.RELAXED,
                     ):
                         pass
 
@@ -1657,6 +1661,7 @@ class Sm100DenseImplicitGemmFprop:
                         mbar_cluster_ptr,
                         count=1,
                         scope=prims.MemScope.CLUSTER,
+                        relaxed=True,
                     )
 
                 tile_sched.advance_to_next_work()
@@ -1682,15 +1687,21 @@ class Sm100DenseImplicitGemmFprop:
                         peer_mbar,
                         count=1,
                         scope=prims.MemScope.CLUSTER,
+                        relaxed=True,
                     )
 
                     # Wait until peer also signalled, then physically free the TMEM.
                     # try_wait_parity is one non-blocking attempt; loop until the
                     # peer's arrive advances the phase.
                     while not prims.mbarrier_try_wait_parity(
-                        tmem_dealloc_mbar_ptr, 0, time_limit=10000000
+                        tmem_dealloc_mbar_ptr,
+                        0,
+                        time_limit=10000000,
+                        scope=prims.MBarrierScope.CLUSTER,
+                        order=prims.MemOrder.RELAXED,
                     ):
                         pass
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                 prims.tcgen05_dealloc(tmem_ptr, num_tmem_cols, group=_cta_group)
 
