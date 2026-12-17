@@ -1758,15 +1758,28 @@ class DSLPreprocessor(ast.NodeTransformer):
         stop_expr: ast.expr,
         step_expr: ast.expr,
     ) -> tuple[ast.Name, ast.Name, ast.Name, list[ast.stmt]]:
-        # hoist start, stop, step to assignments
+        # Evaluate each bound once and align operand types before selecting bounds.
         start_ori_name = f"start_ori_{self.session_data.counter}"
-        start = self._hoist_expr_to_assignments(start_expr, start_ori_name)
         stop_ori_name = f"stop_ori_{self.session_data.counter}"
-        stop = self._hoist_expr_to_assignments(stop_expr, stop_ori_name)
         step_ori_name = f"step_ori_{self.session_data.counter}"
-        step = self._hoist_expr_to_assignments(step_expr, step_ori_name)
-
-        extra_exprs: list[ast.stmt] = [start, stop, step]
+        names = (start_ori_name, stop_ori_name, step_ori_name)
+        bounds = ast.copy_location(
+            ast.Assign(
+                targets=[
+                    ast.Tuple(
+                        elts=[ast.Name(id=name, ctx=ast.Store()) for name in names],
+                        ctx=ast.Store(),
+                    )
+                ],
+                value=ast.Call(
+                    func=_create_module_attribute("normalize_range_select_operands"),
+                    args=[start_expr, stop_expr, step_expr],
+                    keywords=[],
+                ),
+            ),
+            node,
+        )
+        extra_exprs: list[ast.stmt] = [bounds]
 
         # Handle possible negative step, generates the following code in Python:
         # isNegative = step < 0
@@ -1780,7 +1793,7 @@ class DSLPreprocessor(ast.NodeTransformer):
                     comparators=[ast.Constant(value=0)],
                 ),
             ),
-            step,
+            bounds,
         )
 
         # start = stop if isNegative else start
@@ -1790,7 +1803,7 @@ class DSLPreprocessor(ast.NodeTransformer):
             test=ast.Name(id=isNegative_name, ctx=ast.Load()),
             body=ast.Name(id=stop_ori_name, ctx=ast.Load()),
             orelse=ast.Name(id=start_ori_name, ctx=ast.Load()),
-            location=start,
+            location=bounds,
         )
 
         # stop = start if isNegative else stop
@@ -1800,7 +1813,7 @@ class DSLPreprocessor(ast.NodeTransformer):
             test=ast.Name(id=isNegative_name, ctx=ast.Load()),
             body=ast.Name(id=start_ori_name, ctx=ast.Load()),
             orelse=ast.Name(id=stop_ori_name, ctx=ast.Load()),
-            location=stop,
+            location=bounds,
         )
 
         # step = -step if isNegative else step
@@ -1812,10 +1825,10 @@ class DSLPreprocessor(ast.NodeTransformer):
                 op=ast.USub(), operand=ast.Name(id=step_ori_name, ctx=ast.Load())
             ),
             orelse=ast.Name(id=step_ori_name, ctx=ast.Load()),
-            location=step,
+            location=bounds,
         )
 
-        # offset = start + stop if isNegative else 0
+        # Offset needs the same dtype on both sides of the conditional.
         offset_name = f"offset_{self.session_data.counter}"
         offset = self._build_select_and_assign(
             name=offset_name,
@@ -1825,7 +1838,11 @@ class DSLPreprocessor(ast.NodeTransformer):
                 left=ast.Name(id=start_name, ctx=ast.Load()),
                 right=ast.Name(id=stop_name, ctx=ast.Load()),
             ),
-            orelse=ast.Constant(value=0),
+            orelse=ast.BinOp(
+                op=ast.Sub(),
+                left=ast.Name(id=start_name, ctx=ast.Load()),
+                right=ast.Name(id=start_name, ctx=ast.Load()),
+            ),
             location=node,
         )
 
