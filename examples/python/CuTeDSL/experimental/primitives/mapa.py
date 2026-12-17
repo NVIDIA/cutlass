@@ -128,13 +128,25 @@ def kernel(dst_arr: cutlass.Array, CLUSTER_SIZE_C: cutlass.Constexpr):
     # ------------------------------------------------------------------
     if tidx == 0:
         peer_mbar = prims.mapa(mbar, peer_rank)
-        prims.mbarrier_arrive(peer_mbar)
+        prims.fence_sync_restrict(prims.MemOrder.RELEASE)
+        prims.mbarrier_arrive(
+            peer_mbar,
+            scope=prims.MemScope.CLUSTER,
+            relaxed=True,
+        )
 
     # ------------------------------------------------------------------
     # Step 6 — Wait for the previous block in the ring to signal us.
     # ------------------------------------------------------------------
-    while not prims.mbarrier_try_wait_parity(mbar, 0, time_limit=10_000_000):
+    while not prims.mbarrier_try_wait_parity(
+        mbar,
+        0,
+        time_limit=10_000_000,
+        scope=prims.MBarrierScope.CLUSTER,
+        order=prims.MemOrder.RELAXED,
+    ):
         pass
+    prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
 
     # ------------------------------------------------------------------
     # Step 7 — Read the next block's data via mapa.

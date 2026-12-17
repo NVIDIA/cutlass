@@ -107,8 +107,8 @@ def kernel(
     # fence_mbarrier_init makes the init visible to all threads.
     # ------------------------------------------------------------------
     if prims.elect_sync():
-        prims.fence_mbarrier_init()
         prims.mbarrier_init(mbar, 1)
+    prims.fence_mbarrier_init()
     prims.barrier_cta_sync(0)  # __syncthreads — all threads see the initialized barrier
 
     # ------------------------------------------------------------------
