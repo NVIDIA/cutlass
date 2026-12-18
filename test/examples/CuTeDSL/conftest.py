@@ -43,7 +43,8 @@ project_root = Path(__file__).resolve().parent.parent.parent.parent
 
 cute_example_path = project_root / "examples" / "python" / "CuTeDSL" / "cute"
 example_path = project_root / "examples" / "python" / "CuTeDSL"
-utils_path = project_root / "test" / "utils"
+# In-tree sources of the cutlass-pytest-plugins distribution (test_sharding, device_info)
+plugins_path = project_root / "cutlass_cicd" / "pytest" / "plugins"
 
 # Import cutlass *before* adding example_path to sys.path.
 # The examples directory contains a `jax/` subdirectory that Python 3 treats
@@ -55,7 +56,7 @@ import cutlass  # noqa: E402,F401  (intentional early import)
 
 sys.path.append(str(cute_example_path))
 sys.path.append(str(example_path))
-sys.path.append(str(utils_path))
+sys.path.append(str(plugins_path))
 
 
 # The helper class to prevent modification of sys.path from test files
