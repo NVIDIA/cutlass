@@ -4,7 +4,7 @@
 Changelog for CuTe DSL API changes
 ======================================
 
-`4.4.0 <https://github.com/NVIDIA/cutlass/releases/tree/main>`_ (2026-03-24)
+`4.4.0 <https://github.com/NVIDIA/cutlass/releases/tag/v4.4.0>`_ (2026-03-24)
 ==============================================================================
 
 * Added native support for ``typing.NamedTuple`` as a JIT function argument.
@@ -22,7 +22,7 @@ Changelog for CuTe DSL API changes
     ``@native_struct``, and other struct-like JIT argument types.
 
 
-`4.3.0 <https://github.com/NVIDIA/cutlass/releases/tree/main>`_ (2025-10-20)
+`4.3.0 <https://github.com/NVIDIA/cutlass/releases/tag/v4.3.0>`_ (2025-10-20)
 ==============================================================================
 
 * Debuggability improvements:
@@ -93,7 +93,7 @@ Changelog for CuTe DSL API changes
   - Introduce S2T CopyOps in `tcgen05/copy.py <https://github.com/NVIDIA/cutlass/blob/main/python/CuTeDSL/cutlass/cute/nvgpu/tcgen05/copy.py>`_.
   - Introduce BlockScaled layout utilities in `blockscaled_layout.py <https://github.com/NVIDIA/cutlass/blob/main/python/CuTeDSL/cutlass/utils/blockscaled_layout.py>`_ for creating the required scale factor layouts in global memory, shared memory and tensor memory.
 
-* ``cutlass.cute.compile`` now supports compilation options. Refer to `JIT compilation options <https://docs.nvidia.com/cutlass/media/docs/pythonDSL/cute_dsl_general/dsl_jit_compilation_options.html>`_ for more details.
+* ``cutlass.cute.compile`` now supports compilation options. Refer to `JIT compilation options <https://docs.nvidia.com/cutlass/latest/media/docs/pythonDSL/cute_dsl_general/dsl_jit_compilation_options.html>`_ for more details.
 * ``cutlass.cute.testing.assert_`` now works for device JIT function. Specify ``--enable-assertions`` as compilation option to enable.
 * ``cutlass.cute.make_tiled_copy`` is now deprecated. Please use ``cutlass.cute.make_tiled_copy_tv`` instead.
 * Shared memory capacity query

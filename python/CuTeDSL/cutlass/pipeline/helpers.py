@@ -700,7 +700,7 @@ class NamedBarrier(SyncObject):
     NamedBarrier is an abstraction for named barriers managed by hardware.
     There are 16 named barriers available, with barrier_ids 0-15.
 
-    See the `PTX documentation <https://https://docs.nvidia.com/cuda/parallel-thread-execution/#parallel-synchronization-and-communication-instructions-bar>`__.
+    See the `PTX documentation <https://docs.nvidia.com/cuda/parallel-thread-execution/#parallel-synchronization-and-communication-instructions-bar>`__.
     """
 
     barrier_id: Union[int, Int32]
