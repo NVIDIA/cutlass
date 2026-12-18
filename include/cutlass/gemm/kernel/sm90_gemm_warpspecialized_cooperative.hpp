@@ -165,12 +165,7 @@ public:
   to_underlying_arguments(Arguments const& args, void* workspace) {
     CUTLASS_TRACE_HOST("to_underlying_arguments():");
 
-    auto problem_shape = args.problem_shape;
-    if constexpr (detail::Has_SwapAB_v<CollectiveMainloop>) {
-      // swap M/N
-      get<0>(problem_shape) = get<1>(args.problem_shape);
-      get<1>(problem_shape) = get<0>(args.problem_shape);
-    }
+    auto problem_shape = detail::get_scheduler_problem_shape<CollectiveMainloop>(args.problem_shape);
     auto problem_shape_MNKL = append<4>(problem_shape, 1);
 
     // Get SM count if needed, otherwise use user supplied SM count
@@ -229,8 +224,9 @@ public:
   size_t
   get_workspace_size(Arguments const& args) {
     TileScheduler t;
+    auto problem_shape = detail::get_scheduler_problem_shape<CollectiveMainloop>(args.problem_shape);
     return t.template get_workspace_size<ProblemShape, ElementAccumulator>(
-      args.scheduler, args.problem_shape, args.hw_info, NumMmaWarpGroups);
+      args.scheduler, problem_shape, args.hw_info, NumMmaWarpGroups);
   }
 
   static
@@ -240,8 +236,9 @@ public:
     TileScheduler t;
     static constexpr uint32_t NumEpilogueSubTiles = 1;
     static constexpr uint32_t NumAccumulatorMtxs = 1;
+    auto problem_shape = detail::get_scheduler_problem_shape<CollectiveMainloop>(args.problem_shape);
     return t.template initialize_workspace<ProblemShape, ElementAccumulator>(
-      args.scheduler, workspace, stream, args.problem_shape, args.hw_info, NumMmaWarpGroups, NumEpilogueSubTiles, NumAccumulatorMtxs, cuda_adapter);
+      args.scheduler, workspace, stream, problem_shape, args.hw_info, NumMmaWarpGroups, NumEpilogueSubTiles, NumAccumulatorMtxs, cuda_adapter);
   }
 
   // Computes the kernel launch grid shape based on runtime parameters
