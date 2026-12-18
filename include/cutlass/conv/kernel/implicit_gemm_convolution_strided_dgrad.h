@@ -421,6 +421,13 @@ struct ImplicitGemmConvolutionStridedDgrad {
       threadblock_offset
     );
 
+    // Each split-k-slice writes to a unique tensor location
+    if (params.split_k_mode == SplitKMode::kParallel) {
+      iterator_D.add_pointer_offset(
+        int64_t(threadblock_tile_idx.k()) *
+        cutlass::conv::implicit_gemm_tensor_c_size(kConvolutionalOperator, params.problem_size));
+    }
+
     // Construct the epilogue
     Epilogue epilogue(
       shared_storage.epilogue,
