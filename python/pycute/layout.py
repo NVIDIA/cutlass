@@ -231,7 +231,7 @@ def composition(layoutA, layoutB):
 # Layout complement
 def complement(layout, max_idx=1):
   if is_int(layout):
-    return complement(Layout(layout))
+    return complement(Layout(layout), max_idx)
 
   result_shape  = []
   result_stride = []

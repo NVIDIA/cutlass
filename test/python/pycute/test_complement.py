@@ -87,6 +87,15 @@ class TestComplement(unittest.TestCase):
     test = Layout((4,10),(1,10))
     self.helper_test_complement(test)
 
+  def test_complement_int_max_idx(self):
+    # The integer form must forward max_idx to the recursive Layout call.
+    for value in (2, 4, 8):
+      for max_idx in (1, 8, 16, 32):
+        from_int = complement(value, max_idx)
+        from_layout = complement(Layout(value), max_idx)
+        self.assertEqual(from_int.shape, from_layout.shape)
+        self.assertEqual(from_int.stride, from_layout.stride)
+
 
 if __name__ == "__main__":
   unittest.main()
