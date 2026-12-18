@@ -637,12 +637,6 @@ public:
     int block_idx = threadblock_tile_offset.m() + threadblock_tile_offset.n() * params.grid_tiled_shape.m();
 
     ElementC *ptr_C = static_cast<ElementC *>(params.ptr_C);
-
-    // HER2K kernel needs Alpha to be complex and is conj(Alpha) is applied to the second HERK.
-    if (kBlasMode == BlasMode::kHermitian) {
-      ptr_C = static_cast<ElementC *>(params.ptr_D);
-    }
-
     ElementC *ptr_D = static_cast<ElementC *>(params.ptr_D);
 
     //
@@ -680,13 +674,18 @@ public:
       ptr_D = static_cast<ElementC * const *>(params.ptr_D)[threadblock_tile_offset.k()];
     }
 
-    
+    // HER2K kernel needs Alpha to be complex and conj(Alpha) is applied to the second HERK,
+    // which reads the partial result back from D using params_D (ldd).
+    if (kBlasMode == BlasMode::kHermitian) {
+      ptr_C = ptr_D;
+    }
+
     // If CTA not on diagonal, FillMode doesn't apply. 
     FillMode kFillModeCTA = tile_on_diagonal ? kFillModeC : FillMode::kNone;
 
     // Tile iterator loading from source tensor.
     typename Epilogue::OutputTileIterator iterator_C(
-      params.params_C,
+      kBlasMode == BlasMode::kHermitian ? params.params_D : params.params_C,
       ptr_C,
       params.problem_size.mn(),
       thread_idx,
