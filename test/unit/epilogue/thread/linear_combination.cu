@@ -36,6 +36,7 @@
 
 #include "cutlass/epilogue/thread/linear_combination.h"
 #include "cutlass/epilogue/thread/linear_combination_gelu.h"
+#include "cutlass/epilogue/thread/linear_combination_relu.h"
 #include "cutlass/epilogue/thread/activation.h"
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
@@ -203,3 +204,49 @@ TEST(Epilogue_thread_linear_combination_gelu_taylor, device_side_f16_f16_ptr) {
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+
+namespace {
+
+template <typename ElementOutput, typename ElementAccumulator, typename ElementCompute>
+void test_linear_combination_relu_k_partition() {
+  int const kCount = 4;
+  using LinearCombinationRelu = cutlass::epilogue::thread::LinearCombinationRelu<
+      ElementOutput, kCount, ElementAccumulator, ElementCompute>;
+
+  typename LinearCombinationRelu::Params params(ElementCompute(1), ElementCompute(0), ElementCompute(0));
+  LinearCombinationRelu op(params);
+
+  cutlass::Array<ElementAccumulator, kCount> accum;
+  accum[0] = ElementAccumulator(-4);
+  accum[1] = ElementAccumulator(-1);
+  accum[2] = ElementAccumulator(0);
+  accum[3] = ElementAccumulator(5);
+
+  // Non-last partition must preserve negative partial sums without producing NaN.
+  op.set_k_partition(0, 3);
+  cutlass::Array<ElementOutput, kCount> out_non_last = op(accum);
+  EXPECT_EQ(float(out_non_last[0]), -4.0f);
+  EXPECT_EQ(float(out_non_last[1]), -1.0f);
+  EXPECT_EQ(float(out_non_last[2]), 0.0f);
+  EXPECT_EQ(float(out_non_last[3]), 5.0f);
+
+  // Last partition must apply ReLU against threshold (0).
+  LinearCombinationRelu op_last(params);
+  op_last.set_k_partition(2, 3);
+  cutlass::Array<ElementOutput, kCount> out_last = op_last(accum, out_non_last);
+  EXPECT_EQ(float(out_last[0]), 0.0f);
+  EXPECT_EQ(float(out_last[1]), 0.0f);
+  EXPECT_EQ(float(out_last[2]), 0.0f);
+  EXPECT_EQ(float(out_last[3]), 10.0f);
+}
+
+} // namespace
+
+TEST(Epilogue_thread_linear_combination_relu, k_partition_no_nan) {
+  test_linear_combination_relu_k_partition<float, float, float>();
+  test_linear_combination_relu_k_partition<cutlass::half_t, float, float>();
+  test_linear_combination_relu_k_partition<cutlass::half_t, cutlass::half_t, cutlass::half_t>();
+  test_linear_combination_relu_k_partition<int32_t, int32_t, int32_t>();
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
