@@ -103,3 +103,10 @@ TEST(CuTe_core, CoordIterator_TemporaryShape)
   // The temporary shape has expired before either increment or comparison.
   check_ordered_iterator(iter);
 }
+
+// Make the iterator for an empty shape equal its sentinel immediately
+TEST(CuTe_core, CoordIterator_EmptyShape)
+{
+  auto iter = make_coord_iterator(make_shape(0, 3));
+  EXPECT_TRUE(iter == ForwardCoordIteratorSentinel{});
+}
