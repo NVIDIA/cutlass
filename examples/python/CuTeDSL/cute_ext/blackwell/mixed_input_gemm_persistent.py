@@ -669,14 +669,16 @@ class MixedInputPersistentDenseGemmKernel:
                         copy_atom_a=None,
                     )
 
-                    a_load2trans_pipeline.consumer_release(a_load2trans_consumer_state)
-                    a_load2trans_consumer_state.advance()
-                    # Make the generic-proxy SMEM stores of transformed A visible
-                    # to the async proxy (UMMA) before releasing the consumer.
+                    # Order this thread's generic-proxy SMEM accesses against the
+                    # async proxy before either hand-off: the reads of the A stage
+                    # before TMA may refill it, and the stores of transformed A
+                    # before UMMA reads them.
                     primitives.fence_proxy(
                         kind=primitives.Proxy.ASYNC_SHARED,
                         space=primitives.SharedSpace.shared_cta,
                     )
+                    a_load2trans_pipeline.consumer_release(a_load2trans_consumer_state)
+                    a_load2trans_consumer_state.advance()
                     trans2mma_pipeline.producer_commit(trans2mma_producer_state)
                     trans2mma_producer_state.advance()
                 # Advance to next tile
