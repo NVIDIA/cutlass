@@ -415,6 +415,72 @@ def _make_sm10x_umma_atom_type(
     )
 
 
+def _make_sm10x_umma_bs_atom(
+    op: Any,
+    *,
+    loc: Optional[ir.Location] = None,
+    ip: Optional[ir.InsertionPoint] = None,
+) -> Any:
+    """Construct the tcgen05 block-scaled UMMA atom of an SM100 block-scaled MMA
+    Op for the current compilation target architecture.
+
+    The SM100 atom type encodes the SMEM descriptor start address in the 14-bit
+    SM100 field (addresses modulo 256 KiB). sm_107 allows 327 KiB of SMEM per CTA,
+    so operands that start at or above 256 KiB need the SM107 atom type, which
+    takes 8-byte aligned TMEM pointers for the scale factors.
+    """
+    shape_mnk = _pack_shape(op.shape_mnk, loc=loc, ip=ip)
+    type_args = (
+        shape_mnk.type.attribute,
+        op.cta_group.value,
+        op.a_major_mode._to_ir(),
+        op.b_major_mode._to_ir(),
+        op.a_dtype.mlir_type,
+        op.b_dtype.mlir_type,
+        op.acc_dtype.mlir_type,
+        op.sf_dtype.mlir_type,
+        op.a_src._to_ir(),
+        op.sf_vec_size,
+    )
+    arch = BaseDSL._get_dsl().get_arch_enum()
+    if arch.is_family_of(base_dsl.Arch.sm_107):
+        ty = _cute_nvgpu_ir.MmaAtomSM107UMMABlockScaledType.get(
+            *type_args,
+            CollectorOp.DISCARD._to_ir(),
+            CollectorOp.DISCARD._to_ir(),
+        )
+        sf_align = 8
+    else:
+        ty = _cute_nvgpu_ir.MmaAtomSM100UMMABlockScaledType.get(*type_args)
+        sf_align = None
+    return make_atom(
+        ty,
+        [
+            Boolean(False).ir_value(loc=loc, ip=ip),
+            Boolean(False).ir_value(loc=loc, ip=ip),
+            Boolean(False).ir_value(loc=loc, ip=ip),
+            core.make_ptr(
+                op.sf_dtype,
+                0,
+                AddressSpace.tmem,
+                assumed_align=sf_align,
+                loc=loc,
+                ip=ip,
+            ).value,
+            core.make_ptr(
+                op.sf_dtype,
+                0,
+                AddressSpace.tmem,
+                assumed_align=sf_align,
+                loc=loc,
+                ip=ip,
+            ).value,
+        ],
+        loc=loc,
+        ip=ip,
+    )
+
+
 # Base class for all tcgen05 MMA Ops with syntax `tcgen05.mma.cta_group.kind` used to factor out some internal code
 @dataclass(frozen=True)
 class MmaOp(Tcgen05MmaOp):
@@ -3284,37 +3350,7 @@ class MmaMXF8Op(BlockScaledMmaOp):
         ip: Optional[ir.InsertionPoint] = None,
         **kwargs: Any,
     ) -> "MmaMXF8Trait":
-        shape_mnk = _pack_shape(self.shape_mnk, loc=loc, ip=ip)
-        ty = _cute_nvgpu_ir.MmaAtomSM100UMMABlockScaledType.get(
-            shape_mnk.type.attribute,
-            self.cta_group.value,
-            self.a_major_mode._to_ir(),
-            self.b_major_mode._to_ir(),
-            self.a_dtype.mlir_type,
-            self.b_dtype.mlir_type,
-            self.acc_dtype.mlir_type,
-            self.sf_dtype.mlir_type,
-            self.a_src._to_ir(),
-            self.sf_vec_size,
-        )
-        return MmaMXF8Trait(
-            make_atom(
-                ty,
-                [
-                    Boolean(False).ir_value(loc=loc, ip=ip),
-                    Boolean(False).ir_value(loc=loc, ip=ip),
-                    Boolean(False).ir_value(loc=loc, ip=ip),
-                    core.make_ptr(
-                        self.sf_dtype, 0, AddressSpace.tmem, loc=loc, ip=ip
-                    ).value,
-                    core.make_ptr(
-                        self.sf_dtype, 0, AddressSpace.tmem, loc=loc, ip=ip
-                    ).value,
-                ],
-                loc=loc,
-                ip=ip,
-            )
-        )
+        return MmaMXF8Trait(_make_sm10x_umma_bs_atom(self, loc=loc, ip=ip))
 
 
 class MmaMXF8Trait(BlockScaledMmaTraits):
@@ -3431,37 +3467,7 @@ class MmaMXF8F6F4Op(BlockScaledMmaOp):
         ip: Optional[ir.InsertionPoint] = None,
         **kwargs: Any,
     ) -> "MmaMXF8F6F4Trait":
-        shape_mnk = _pack_shape(self.shape_mnk, loc=loc, ip=ip)
-        ty = _cute_nvgpu_ir.MmaAtomSM100UMMABlockScaledType.get(
-            shape_mnk.type.attribute,
-            self.cta_group.value,
-            self.a_major_mode._to_ir(),
-            self.b_major_mode._to_ir(),
-            self.a_dtype.mlir_type,
-            self.b_dtype.mlir_type,
-            self.acc_dtype.mlir_type,
-            self.sf_dtype.mlir_type,
-            self.a_src._to_ir(),
-            self.sf_vec_size,
-        )
-        return MmaMXF8F6F4Trait(
-            make_atom(
-                ty,
-                [
-                    Boolean(False).ir_value(loc=loc, ip=ip),
-                    Boolean(False).ir_value(loc=loc, ip=ip),
-                    Boolean(False).ir_value(loc=loc, ip=ip),
-                    core.make_ptr(
-                        self.sf_dtype, 0, AddressSpace.tmem, loc=loc, ip=ip
-                    ).value,
-                    core.make_ptr(
-                        self.sf_dtype, 0, AddressSpace.tmem, loc=loc, ip=ip
-                    ).value,
-                ],
-                loc=loc,
-                ip=ip,
-            )
-        )
+        return MmaMXF8F6F4Trait(_make_sm10x_umma_bs_atom(self, loc=loc, ip=ip))
 
 
 class MmaMXF8F6F4Trait(BlockScaledMmaTraits):
@@ -3564,37 +3570,7 @@ class MmaMXF4Op(BlockScaledMmaOp):
         ip: Optional[ir.InsertionPoint] = None,
         **kwargs: Any,
     ) -> "MmaMXF4Trait":
-        shape_mnk = _pack_shape(self.shape_mnk, loc=loc, ip=ip)
-        ty = _cute_nvgpu_ir.MmaAtomSM100UMMABlockScaledType.get(
-            shape_mnk.type.attribute,
-            self.cta_group.value,
-            self.a_major_mode._to_ir(),
-            self.b_major_mode._to_ir(),
-            self.a_dtype.mlir_type,
-            self.b_dtype.mlir_type,
-            self.acc_dtype.mlir_type,
-            self.sf_dtype.mlir_type,
-            self.a_src._to_ir(),
-            self.sf_vec_size,
-        )
-        return MmaMXF4Trait(
-            make_atom(
-                ty,
-                [
-                    Boolean(False).ir_value(loc=loc, ip=ip),
-                    Boolean(False).ir_value(loc=loc, ip=ip),
-                    Boolean(False).ir_value(loc=loc, ip=ip),
-                    core.make_ptr(
-                        self.sf_dtype, 0, AddressSpace.tmem, loc=loc, ip=ip
-                    ).value,
-                    core.make_ptr(
-                        self.sf_dtype, 0, AddressSpace.tmem, loc=loc, ip=ip
-                    ).value,
-                ],
-                loc=loc,
-                ip=ip,
-            )
-        )
+        return MmaMXF4Trait(_make_sm10x_umma_bs_atom(self, loc=loc, ip=ip))
 
 
 class MmaMXF4Trait(BlockScaledMmaTraits):
@@ -3702,37 +3678,7 @@ class MmaMXF4NVF4Op(BlockScaledMmaOp):
         ip: Optional[ir.InsertionPoint] = None,
         **kwargs: Any,
     ) -> "MmaMXF4NVF4Trait":
-        shape_mnk = _pack_shape(self.shape_mnk, loc=loc, ip=ip)
-        ty = _cute_nvgpu_ir.MmaAtomSM100UMMABlockScaledType.get(
-            shape_mnk.type.attribute,
-            self.cta_group.value,
-            self.a_major_mode._to_ir(),
-            self.b_major_mode._to_ir(),
-            self.a_dtype.mlir_type,
-            self.b_dtype.mlir_type,
-            self.acc_dtype.mlir_type,
-            self.sf_dtype.mlir_type,
-            self.a_src._to_ir(),
-            self.sf_vec_size,
-        )
-        return MmaMXF4NVF4Trait(
-            make_atom(
-                ty,
-                [
-                    Boolean(False).ir_value(loc=loc, ip=ip),
-                    Boolean(False).ir_value(loc=loc, ip=ip),
-                    Boolean(False).ir_value(loc=loc, ip=ip),
-                    core.make_ptr(
-                        self.sf_dtype, 0, AddressSpace.tmem, loc=loc, ip=ip
-                    ).value,
-                    core.make_ptr(
-                        self.sf_dtype, 0, AddressSpace.tmem, loc=loc, ip=ip
-                    ).value,
-                ],
-                loc=loc,
-                ip=ip,
-            )
-        )
+        return MmaMXF4NVF4Trait(_make_sm10x_umma_bs_atom(self, loc=loc, ip=ip))
 
 
 class MmaMXF4NVF4Trait(BlockScaledMmaTraits):
