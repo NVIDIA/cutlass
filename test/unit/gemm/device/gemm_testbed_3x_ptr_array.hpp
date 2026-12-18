@@ -2211,6 +2211,85 @@ struct Testbed3x {
   }
 };
 
+// The grouped scheduler launches at least one cluster. Check descriptor capacity
+// on the host before launching any kernel with a reduced SM count.
+template <class Gemm>
+void TestGroupedClusterWorkspace() {
+  using Kernel = typename Gemm::GemmKernel;
+  using Scheduler = typename Kernel::TileScheduler;
+  constexpr int cluster_size = cute::size(typename Kernel::ClusterShape{});
+  typename Kernel::ProblemShape::UnderlyingProblemShape shapes[] = {{256, 256, 128}, {512, 256, 128}};
+  typename Gemm::Arguments args{};
+  args.mode = cutlass::gemm::GemmUniversalMode::kGrouped;
+  args.problem_shape = {2, nullptr, shapes};
+  args.hw_info.sm_count = cluster_size;
+  auto const cluster_bytes = Gemm::get_workspace_size(args);
+  for (int sms = 1; sms < cluster_size; ++sms) {
+    args.hw_info.sm_count = sms;
+    EXPECT_EQ(Gemm::can_implement(args), cutlass::Status::kSuccess);
+    auto grid = Scheduler::get_grid_shape({}, args.problem_shape, typename Kernel::TileShape{},
+        typename Kernel::ClusterShape{}, args.hw_info, args.scheduler);
+    EXPECT_EQ(grid.x * grid.y * grid.z, cluster_size);
+    ASSERT_EQ(Gemm::get_workspace_size(args), cluster_bytes);
+  }
+}
+
+template <class Gemm>
+void TestGroupedClusterOutput() {
+  using Kernel = typename Gemm::GemmKernel;
+  using ProblemShape = typename Kernel::ProblemShape;
+  using Shape = typename ProblemShape::UnderlyingProblemShape;
+  constexpr int cluster_size = cute::size(typename Kernel::ClusterShape{});
+  ASSERT_NO_FATAL_FAILURE(TestGroupedClusterWorkspace<Gemm>());
+
+  // Use multiple waves and group transitions so CTAs must update their tensor maps.
+  Shape shapes[] = {{256, 256, 128}, {512, 256, 128}, {128, 128, 128}};
+  constexpr int groups = sizeof(shapes) / sizeof(Shape);
+  cutlass::DeviceAllocation<Shape> device_shapes(groups);
+  device_shapes.copy_from_host(shapes);
+  ProblemShape problems{groups, device_shapes.get(), shapes};
+  detail::TestbedImpl<Gemm> testbed(CheckEquality::EXACT);
+  ASSERT_TRUE(testbed.sufficient());
+  ASSERT_TRUE(testbed.initialize(problems, 1.f, 0.f));
+  typename Gemm::Arguments args{
+    cutlass::gemm::GemmUniversalMode::kGrouped, problems,
+    testbed.collective_mma_inputs.to_args(problems),
+    testbed.collective_epilogue.to_args(problems)};
+  ASSERT_EQ(cudaGetDevice(&args.hw_info.device_id), cudaSuccess);
+
+  // The inputs are identical for every SM count. Compute each reference only once.
+  for (int i = 0; i < groups; ++i) {
+    auto mainloop = testbed.collective_mma_inputs.to_host_args(problems, i);
+    auto epilogue = testbed.collective_epilogue.to_host_args(problems, i);
+    cutlass::reference::host::Gemm3x(mainloop, epilogue);
+  }
+
+  for (int sms : {0, 4, 5, 8, 1, 2, 3}) {
+    SCOPED_TRACE(sms);
+    args.hw_info.sm_count = sms;
+    ASSERT_EQ(Gemm::can_implement(args), cutlass::Status::kSuccess);
+    // Poison D with NaNs so an unwritten tile cannot pass using a previous result.
+    for (auto& d : testbed.collective_epilogue.tensors_D) {
+      ASSERT_EQ(cudaMemset(d.device_data(), 0xff, d.size() * sizeof(typename Kernel::ElementD)), cudaSuccess);
+    }
+    size_t const bytes = Gemm::get_workspace_size(args);
+    std::vector<uint8_t> guard(4096);
+    cutlass::DeviceAllocation<uint8_t> workspace(bytes + guard.size());
+    ASSERT_EQ(cudaMemset(workspace.get() + bytes, 0xa5, guard.size()), cudaSuccess);
+
+    Gemm gemm;
+    ASSERT_EQ(gemm.initialize(args, workspace.get()), cutlass::Status::kSuccess);
+    ASSERT_GE(gemm.params().hw_info.sm_count, cluster_size);
+    ASSERT_EQ(gemm.run(), cutlass::Status::kSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(guard.data(), workspace.get() + bytes, guard.size(), cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_TRUE(std::all_of(guard.begin(), guard.end(), [](uint8_t b) { return b == 0xa5; }));
+    for (int i = 0; i < groups; ++i) {
+      EXPECT_TRUE(testbed.compare_reference(problems, 1.f, 0.f, i)) << "group " << i;
+    }
+  }
+}
+
 template <
   typename Gemm,
   template <class T> class ActivationFunctor = cutlass::epilogue::thread::Identity
