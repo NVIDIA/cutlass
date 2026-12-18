@@ -7735,7 +7735,7 @@ def _pyir_attr_keysets(
 
 def _pyir_record_born_attr_first_defs(
     before: "dict[int, tuple[Any, frozenset, dict[str, Any]]]", roots: "list"
-) -> "tuple[dict[int, tuple[Any, frozenset, dict[str, Any]]], list[tuple[Any, Any]]]":
+) -> "list[tuple[Any, Any]]":
     """Arm-end fallback for the attr first-def record: an attribute that is on
     a reachable holder now but was not at the previous arm boundary *before*
     was first bound on the arm just traced, whatever spelling bound it (a
@@ -7750,10 +7750,16 @@ def _pyir_record_born_attr_first_defs(
     attribute sets between arms, so an attribute born on one arm is still
     present when the next arm ends, and diffing that arm against the entry
     would attribute the birth to it as well.  Must run INSIDE the arm's
-    region scope so the record carries the arm's path.  Returns the current
-    key-sets (the *before* of the next arm) and the ``(holder, attr)`` births
-    whose record already lives on a sibling arm; the caller binds those
-    through :func:`_pyir_bind_sibling_first_def`."""
+    region scope so the record carries the arm's path.  Returns the
+    ``(holder, attr)`` births whose record already lives on a sibling arm; the
+    caller binds those through :func:`_pyir_bind_sibling_first_def`."""
+    # A birth is a public key of a holder in *before* that its key-set lacks.
+    # Without one, skip rebuilding every key-set: that rebuild visits every
+    # registered object, at the end of every arm.
+    if not any(
+        _pyir_has_key_outside(holder, keys) for holder, keys, _metas in before.values()
+    ):
+        return []
     now = _pyir_attr_keysets(roots)
     sibling_births: "list[tuple[Any, Any]]" = []
     for hid, (holder, keys, _metas) in now.items():
@@ -7782,7 +7788,18 @@ def _pyir_record_born_attr_first_defs(
                 # as a sibling-arm write (value rule) and that write appends
                 # this arm's path.
                 sibling_births.append((holder, attr))
-    return now, sibling_births
+    return sibling_births
+
+
+def _pyir_has_key_outside(holder: Any, keys: frozenset) -> bool:
+    """Whether *holder*'s instance storage has a public string key not in *keys*."""
+    storage = _instance_storage_items(holder)
+    if storage is None:
+        return False
+    for k in storage:
+        if isinstance(k, str) and not k.startswith("_") and k not in keys:
+            return True
+    return False
 
 
 def _pyir_update_cf_attr_first_def_on_write(owner: Any, slot_name: Any) -> bool:

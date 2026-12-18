@@ -1081,7 +1081,7 @@ class PyIRScfGenerator(ScfGenerator):
                                 0,  # full_write_args_count: 0
                             )
                             if _arm_keysets is not None:
-                                _, _sibling_births = _pyir_record_born_attr_first_defs(
+                                _sibling_births = _pyir_record_born_attr_first_defs(
                                     _arm_keysets, mix_iter_args
                                 )
                                 for _h, _a in _sibling_births:
