@@ -1849,7 +1849,7 @@ class GqaDecodeTcgen05:
                     o_handle.release()
 
                     # Correct colsum of s-2
-                    colsum_s *= correction
+                    colsum_s *= correction.reshape(blk_tile_n)
 
                     # Compute correction of s-1
                     correction_lane = exp2(sM_lane_prev - sM_lane)
@@ -1883,7 +1883,7 @@ class GqaDecodeTcgen05:
                 colsum_final = colsum_total.load()
                 colsum_final += colsum_load(prev_index ^ 1)
                 if iters_s > 1:
-                    colsum_final += colsum_load(prev_index) * correction
+                    colsum_final += colsum_load(prev_index) * correction.reshape(blk_tile_n)
                 # Reduce colsum in warp RF
                 rL_lane = Float32(0.0)
                 for n in cutlass.range_constexpr(blk_tile_n):

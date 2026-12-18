@@ -1857,7 +1857,7 @@ class GqaDecodePagedTcgen05:
                     correction = correction.load()
 
                     # Correct total colsum and accumulate colsum s-2
-                    colsum_total.store(correction * colsum_total.load() + colsum_s)
+                    colsum_total.store(correction * colsum_total.load().reshape(blk_tile_n) + colsum_s)
 
                     # Shift the running maxes only after both corrections have used them
                     sM_lane_prev_prev, sM_lane_prev = sM_lane_prev, sM_lane
