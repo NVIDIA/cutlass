@@ -170,7 +170,7 @@ public:
       typename LayoutC::Stride::Index ldd_real,
       typename LayoutC::Stride::Index ldd_imag)
     :
-      UniversalArgumentsBase(mode, problem_size, batch_count, batch_stride_D),
+      UniversalArgumentsBase(GemmUniversalMode::kArray, problem_size, batch_count, 0),
       epilogue(epilogue),
       ptr_M(ptr_M),
       ptr_N(ptr_N),
