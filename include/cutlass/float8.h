@@ -1240,8 +1240,12 @@ struct float_ue8m0_t : public float_exmy_base<cutlass::detail::FpEncoding::UE8M0
         : "=h"(out) : "f"(flt));      
     return bitcast(*reinterpret_cast<uint8_t *>(&out));
   #else
-    if (CUTLASS_CMATH_NAMESPACE::isnan(flt) || CUTLASS_CMATH_NAMESPACE::isinf(flt)) {
+    if (CUTLASS_CMATH_NAMESPACE::isnan(flt)) {
       return bitcast(0xFF);
+    }
+    // Like cvt.rp.satfinite, saturate +-inf to the largest finite value (2^127).
+    if (CUTLASS_CMATH_NAMESPACE::isinf(flt)) {
+      return bitcast(0xFE);
     }
     uint32_t flt_uint32 = cutlass::detail::copy_bits<float, uint32_t>(flt);
     uint8_t exp = (flt_uint32 >> 23) & 0xff;  // Extract the 8 bit exponent

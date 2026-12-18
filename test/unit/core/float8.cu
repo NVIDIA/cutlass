@@ -37,6 +37,7 @@
 #include "cutlass/numeric_types.h"
 #include "cutlass/numeric_conversion.h"
 #include <bitset>
+#include <limits>
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -123,6 +124,37 @@ TEST(float_e5m2_t, host_arithmetic) {
 
       EXPECT_TRUE(static_cast<int>(x + y) == (i + j));
     }
+  }
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+TEST(float_ue8m0_t, host_conversion_matches_satfinite) {
+  // Expected encodings are those of cvt.rp.satfinite.ue8m0x2.f32, which the
+  // device path uses: +-inf saturates to 0xFE (2^127), only NaN is 0xFF.
+  struct Case {
+    float value;
+    uint8_t bits;
+  };
+  Case const cases[] = {
+    {0.0f, 0x00},
+    {-0.0f, 0x00},
+    {1.40129846e-45f, 0x00},   // 2^-149
+    {5.87747175e-39f, 0x00},   // 2^-127
+    {1.17549421e-38f, 0x01},   // largest subnormal
+    {1.17549435e-38f, 0x01},   // 2^-126
+    {1.0f, 0x7f},
+    {-1.0f, 0x7f},
+    {1.5f, 0x80},
+    {-1.5f, 0x80},
+    {3.40282347e38f, 0xfe},    // FLT_MAX
+    {std::numeric_limits<float>::infinity(), 0xfe},
+    {-std::numeric_limits<float>::infinity(), 0xfe},
+    {std::numeric_limits<float>::quiet_NaN(), 0xff},
+  };
+
+  for (Case const &c : cases) {
+    EXPECT_EQ(cutlass::float_ue8m0_t(c.value).storage, c.bits) << "value " << c.value;
   }
 }
 
