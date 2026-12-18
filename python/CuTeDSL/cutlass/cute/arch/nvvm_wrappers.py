@@ -464,6 +464,7 @@ def cluster_idx(
     """
     Returns the cluster identifier within a grid.
     """
+    cutlass_dsl.BaseDSL._get_dsl().check_arch(lambda arch: arch >= base_dsl.Arch.sm_90)
     return (
         Int32(nvvm.read_ptx_sreg_clusterid_x(T.i32(), loc=loc, ip=ip)),
         Int32(nvvm.read_ptx_sreg_clusterid_y(T.i32(), loc=loc, ip=ip)),
@@ -478,6 +479,7 @@ def cluster_dim(
     """
     Returns the number of clusters in each dimension of the grid.
     """
+    cutlass_dsl.BaseDSL._get_dsl().check_arch(lambda arch: arch >= base_dsl.Arch.sm_90)
     return (
         Int32(nvvm.read_ptx_sreg_nclusterid_x(T.i32(), loc=loc, ip=ip)),
         Int32(nvvm.read_ptx_sreg_nclusterid_y(T.i32(), loc=loc, ip=ip)),
@@ -492,6 +494,7 @@ def block_in_cluster_idx(
     """
     Returns the CTA index within a cluster across all dimensions.
     """
+    cutlass_dsl.BaseDSL._get_dsl().check_arch(lambda arch: arch >= base_dsl.Arch.sm_90)
     return (
         Int32(nvvm.read_ptx_sreg_cluster_ctaid_x(T.i32(), loc=loc, ip=ip)),
         Int32(nvvm.read_ptx_sreg_cluster_ctaid_y(T.i32(), loc=loc, ip=ip)),
@@ -506,6 +509,7 @@ def block_in_cluster_dim(
     """
     Returns the dimensions of the cluster.
     """
+    cutlass_dsl.BaseDSL._get_dsl().check_arch(lambda arch: arch >= base_dsl.Arch.sm_90)
     return (
         Int32(nvvm.read_ptx_sreg_cluster_nctaid_x(T.i32(), loc=loc, ip=ip)),
         Int32(nvvm.read_ptx_sreg_cluster_nctaid_y(T.i32(), loc=loc, ip=ip)),
@@ -520,6 +524,7 @@ def cluster_size(
     """
     Returns the number of CTA within the cluster.
     """
+    cutlass_dsl.BaseDSL._get_dsl().check_arch(lambda arch: arch >= base_dsl.Arch.sm_90)
     return Int32(nvvm.read_ptx_sreg_cluster_nctarank(T.i32(), loc=loc, ip=ip))
 
 
@@ -530,6 +535,7 @@ def block_idx_in_cluster(
     """
     Returns the linearized identifier of the CTA within the cluster.
     """
+    cutlass_dsl.BaseDSL._get_dsl().check_arch(lambda arch: arch >= base_dsl.Arch.sm_90)
     return Int32(nvvm.read_ptx_sreg_cluster_ctarank(T.i32(), loc=loc, ip=ip))
 
 
@@ -1074,6 +1080,7 @@ def cp_async_bulk_commit_group(
 
     See the `PTX documentation <https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-cp-async-bulk-commit-group>`__.
     """
+    cutlass_dsl.BaseDSL._get_dsl().check_arch(lambda arch: arch >= base_dsl.Arch.sm_90)
     nvvm.cp_async_bulk_commit_group(loc=loc, ip=ip)
 
 
@@ -1090,6 +1097,7 @@ def cp_async_bulk_wait_group(
 
     See the `PTX documentation <https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-cp-async-bulk-wait-group>`__.
     """
+    cutlass_dsl.BaseDSL._get_dsl().check_arch(lambda arch: arch >= base_dsl.Arch.sm_90)
     nvvm.cp_async_bulk_wait_group(group, read=read, loc=loc, ip=ip)
 
 
@@ -1100,6 +1108,7 @@ def cluster_wait(
     """
     A cluster-wide wait operation.
     """
+    cutlass_dsl.BaseDSL._get_dsl().check_arch(lambda arch: arch >= base_dsl.Arch.sm_90)
     nvvm.cluster_wait(loc=loc, ip=ip)
 
 
@@ -1113,6 +1122,7 @@ def cluster_arrive(
     """
     A cluster-wide arrive operation.
     """
+    cutlass_dsl.BaseDSL._get_dsl().check_arch(lambda arch: arch >= base_dsl.Arch.sm_90)
     nvvm.cluster_arrive(aligned=aligned, loc=loc, ip=ip)
 
 
@@ -1126,6 +1136,7 @@ def cluster_arrive_relaxed(
     """
     A cluster-wide arrive operation with relaxed semantics.
     """
+    cutlass_dsl.BaseDSL._get_dsl().check_arch(lambda arch: arch >= base_dsl.Arch.sm_90)
     nvvm.cluster_arrive_relaxed(aligned=aligned, loc=loc, ip=ip)
 
 
@@ -1157,6 +1168,11 @@ def fence_proxy(
     :type space: Optional[Literal["cta", "cluster"]]
     :param use_intrinsic: Whether to use intrinsic version
     """
+    if kind.startswith("async"):
+        # The async proxies exist from sm_90; the alias proxy is older.
+        cutlass_dsl.BaseDSL._get_dsl().check_arch(
+            lambda arch: arch >= base_dsl.Arch.sm_90
+        )
     from cutlass._mlir.dialects.nvvm import (
         SharedSpace,
         ProxyKind,
@@ -1356,6 +1372,11 @@ def fence_view_async_tmem_op(
     :param kind: The kind of fence operation to perform ("load", "store").
     :type kind: Literal["load", "store"]
     """
+    # tcgen05 exists on the arch- and family-specific sm_10x and sm_110 targets.
+    cutlass_dsl.BaseDSL._get_dsl().check_arch(
+        lambda arch: arch.is_family_of(base_dsl.Arch.sm_100f)
+        or arch.is_family_of(base_dsl.Arch.sm_110f)
+    )
     from cutlass._mlir.dialects.nvvm import Tcgen05WaitKind
 
     # Enhance enum and convert string literal to enum type
@@ -1385,8 +1406,16 @@ def fence_view_async_shared(
 
         This function is usually used for async execution unit (like TMA, UMMA) after the load/store operations.
     """
+    cutlass_dsl.BaseDSL._get_dsl().check_arch(lambda arch: arch >= base_dsl.Arch.sm_90)
     # Use the fence_proxy wrapper function with string literals
     fence_proxy(kind="async.shared", space="cta", loc=loc, ip=ip)
+
+
+def _check_setmaxnreg_arch() -> None:
+    # setmaxnreg exists on sm_90a and the later "a" and "f" targets.
+    cutlass_dsl.BaseDSL._get_dsl().check_arch(
+        lambda arch: arch >= base_dsl.Arch.sm_90 and arch.suffix in ("a", "f")
+    )
 
 
 @dsl_user_op
@@ -1396,6 +1425,7 @@ def setmaxregister_increase(
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> None:
+    _check_setmaxnreg_arch()
     from cutlass._mlir.dialects.nvvm import SetMaxRegisterAction
 
     return nvvm.setmaxregister(reg_count, SetMaxRegisterAction.increase, loc=loc, ip=ip)
@@ -1408,6 +1438,7 @@ def setmaxregister_decrease(
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> None:
+    _check_setmaxnreg_arch()
     from cutlass._mlir.dialects.nvvm import SetMaxRegisterAction
 
     return nvvm.setmaxregister(reg_count, SetMaxRegisterAction.decrease, loc=loc, ip=ip)
@@ -1421,6 +1452,7 @@ def warpgroup_reg_alloc(
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> None:
+    _check_setmaxnreg_arch()
     from cutlass._mlir.dialects.nvvm import SetMaxRegisterAction
 
     nvvm.setmaxregister(reg_count, SetMaxRegisterAction.increase, loc=loc, ip=ip)
@@ -1434,6 +1466,7 @@ def warpgroup_reg_dealloc(
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> None:
+    _check_setmaxnreg_arch()
     from cutlass._mlir.dialects.nvvm import SetMaxRegisterAction
 
     nvvm.setmaxregister(reg_count, SetMaxRegisterAction.decrease, loc=loc, ip=ip)
@@ -2621,6 +2654,11 @@ def fmax(
     :param ftz: When True, flush denormal inputs and outputs to zero
         (FMNMX.FTZ); default False preserves denormals.
     """
+    if c is not None:
+        # The three-input form exists from sm_100.
+        cutlass_dsl.BaseDSL._get_dsl().check_arch(
+            lambda arch: arch >= base_dsl.Arch.sm_100
+        )
     return Float32(
         nvvm.fmax(
             Float32(a).ir_value(loc=loc, ip=ip),
@@ -3585,6 +3623,7 @@ def griddepcontrol_wait(
     the instruction after this instruction will not be issued until the previous
     grid has finished.
     """
+    cutlass_dsl.BaseDSL._get_dsl().check_arch(lambda arch: arch >= base_dsl.Arch.sm_90)
     llvm.inline_asm(
         res=None,
         operands_=[],
@@ -3607,6 +3646,7 @@ def griddepcontrol_launch_dependents(
     Launching a dependent kernel too early can compete with current kernels,
     while launching too late can lead to a long latency.
     """
+    cutlass_dsl.BaseDSL._get_dsl().check_arch(lambda arch: arch >= base_dsl.Arch.sm_90)
     llvm.inline_asm(
         res=None,
         operands_=[],
