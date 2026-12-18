@@ -1551,6 +1551,8 @@ class CompileOptions:
         ``<dump_dir>/<function_name>.<arch>.<ext>``. Shared by the PTX/CUBIN dump
         blocks (identical shape, differing only in extension / attribute name).
         """
+        # The compiler pass does not create the directory (save_ir does, for IR).
+        os.makedirs(dump_dir, exist_ok=True)
         option.dump_path = os.path.join(dump_dir, f"{function_name}")
         setattr(
             option,
