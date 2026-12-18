@@ -791,6 +791,14 @@ def _tree_flatten(
     elif isinstance(x, ArithValue):
         return [x], [ir.DictAttr.get({})], create_leaf_for_value(x, is_numeric=True)
 
+    elif isinstance(x, type) and implements_dynamic_expression(x, partial=True):
+        # A class (e.g. a dtype such as cutlass.Float32) has the protocol
+        # methods as unbound functions: it is not a dynamic value.
+        raise DSLTreeFlattenError(
+            f"`{x.__name__}` is a type, not a value",
+            get_fully_qualified_class_name(x),
+        )
+
     elif (
         implements_dynamic_expression(x)
         and implements_jit_argument(x)
