@@ -37,6 +37,7 @@
 
 #include "cutlass/cutlass.h"
 #include "cutlass/workspace.h"
+#include "cutlass/detail/layout.hpp"
 
 #include "cute/tensor.hpp"
 #include "sm90_visitor_tma_warpspecialized.hpp"
@@ -160,7 +161,22 @@ struct Sm90AuxStore {
   template <class ProblemShape>
   static bool
   can_implement(ProblemShape const& problem_shape, Arguments const& args) {
-    return true;
+    if constexpr (EnableNullptr) {
+      if (args.ptr_aux == nullptr) {
+        return true;
+      }
+    }
+
+    auto problem_shape_mnkl = append<4>(problem_shape, 1);
+    auto [M, N, K, L] = problem_shape_mnkl;
+
+    constexpr int tma_alignment_bits = cutlass::detail::get_output_alignment_bits<Element>();
+    constexpr int min_tma_aligned_elements = tma_alignment_bits / cutlass::sizeof_bits<Element>::value;
+    bool implementable = cutlass::detail::check_alignment<min_tma_aligned_elements>(cute::make_shape(M, N, L), args.dAux);
+    if (!implementable) {
+      CUTLASS_TRACE_HOST("  CAN IMPLEMENT: [EVT Sm90AuxStore] Aux tensor doesn't meet the minimum alignment requirements for TMA.\n");
+    }
+    return implementable;
   }
 
   template <class ProblemShape>

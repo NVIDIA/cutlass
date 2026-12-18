@@ -39,6 +39,7 @@
 #include "cutlass/arch/barrier.h"
 #include "cutlass/epilogue/collective/detail.hpp"
 #include "cutlass/detail/helper_macros.hpp"
+#include "cutlass/detail/layout.hpp"
 
 #include "cute/tensor.hpp"
 #include "sm90_visitor_tma_warpspecialized.hpp"
@@ -259,12 +260,15 @@ struct Sm90AuxLoad {
     auto M_AUX =
         size(M)
       ;
-    Tensor tensor_aux = make_tensor(make_gmem_ptr(args.ptr_aux), make_layout(make_shape(M_AUX,N,L), append<3>(args.dAux, _0{})));
-    typename Params::TMA_Aux tma_load_aux = make_tma_copy(CopyOpG2S{}, tensor_aux, take<0,2>(SmemLayoutTma{}));
-
     bool use_default = false;
     if constexpr (EnableNullptr) {
       use_default = args.ptr_aux == nullptr;
+    }
+
+    typename Params::TMA_Aux tma_load_aux{};
+    if (not use_default) {
+      Tensor tensor_aux = make_tensor(make_gmem_ptr(args.ptr_aux), make_layout(make_shape(M_AUX,N,L), append<3>(args.dAux, _0{})));
+      tma_load_aux = make_tma_copy(CopyOpG2S{}, tensor_aux, take<0,2>(SmemLayoutTma{}));
     }
 
     return Params{tma_load_aux, args.null_default, use_default};
@@ -273,7 +277,26 @@ struct Sm90AuxLoad {
   template <class ProblemShape>
   static bool
   can_implement(ProblemShape const& problem_shape, Arguments const& args) {
-    return true;
+    if constexpr (EnableNullptr) {
+      if (args.ptr_aux == nullptr) {
+        return true;
+      }
+    }
+
+    auto problem_shape_mnkl = append<4>(problem_shape, 1);
+    auto [M, N, K, L] = problem_shape_mnkl;
+    auto M_AUX =
+        size(M)
+      ;
+
+    constexpr int tma_alignment_bits = cutlass::detail::get_input_alignment_bits<Element>();
+    constexpr int min_tma_aligned_elements = tma_alignment_bits / cutlass::sizeof_bits<Element>::value;
+    bool implementable = cutlass::detail::check_alignment<min_tma_aligned_elements>(
+        cute::make_shape(M_AUX, N, L), append<3>(args.dAux, _0{}));
+    if (!implementable) {
+      CUTLASS_TRACE_HOST("  CAN IMPLEMENT: [EVT Sm90AuxLoad] Aux tensor doesn't meet the minimum alignment requirements for TMA.\n");
+    }
+    return implementable;
   }
 
   template <class ProblemShape>

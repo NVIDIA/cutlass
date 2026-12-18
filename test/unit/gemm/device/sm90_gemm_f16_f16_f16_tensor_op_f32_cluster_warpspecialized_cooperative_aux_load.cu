@@ -285,4 +285,74 @@ TEST(SM90_Device_Gemm_f16t_f16n_f32t_tensor_op_gmma_f32_cooperative_epilogue, 12
   bool passed = test::gemm::device::TestAllEVT<Gemm, HostReference>();
   EXPECT_TRUE(passed);
 }
+
+TEST(SM90_Device_Gemm_f16t_f16n_f32t_tensor_op_gmma_f32_cooperative_epilogue, AuxLoadCanImplementAlignment) {
+  using bf16 = cutlass::bfloat16_t;
+  using TileShape_MNK = Shape<_128, _128, _64>;
+  using ClusterShape_MNK = Shape<_1, _1, _1>;
+
+  auto check_aux_load = [](auto layout_aux_tag, auto layout_cd_tag, int M, int N, int K, bool null_aux, int ld_pad = 0) {
+    using LayoutAux = decltype(layout_aux_tag);
+    using LayoutCD = decltype(layout_cd_tag);
+    using FusionOp = cutlass::epilogue::fusion::LinCombDeEltActDePerRowBias<
+        LayoutAux, cutlass::epilogue::thread::dGELU, bf16, float, bf16, float, bf16, float>;
+    using CollectiveEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
+        cutlass::arch::Sm90, cutlass::arch::OpClassTensorOp,
+        TileShape_MNK, ClusterShape_MNK,
+        cutlass::epilogue::collective::EpilogueTileAuto,
+        float, float,
+        bf16, LayoutCD, 8,
+        bf16, LayoutCD, 8,
+        cutlass::epilogue::TmaWarpSpecializedCooperative,
+        FusionOp>::CollectiveOp;
+    using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
+        cutlass::arch::Sm90, cutlass::arch::OpClassTensorOp,
+        bf16, cutlass::layout::RowMajor, 8,
+        bf16, cutlass::layout::ColumnMajor, 8,
+        float, TileShape_MNK, ClusterShape_MNK,
+        cutlass::gemm::collective::StageCountAutoCarveout<static_cast<int>(sizeof(typename CollectiveEpilogue::SharedStorage))>,
+        cutlass::gemm::KernelTmaWarpSpecializedCooperative>::CollectiveOp;
+    using GemmKernel = cutlass::gemm::kernel::GemmUniversal<Shape<int, int, int, int>, CollectiveMainloop, CollectiveEpilogue>;
+    using Gemm = cutlass::gemm::device::GemmUniversalAdapter<GemmKernel>;
+
+    auto sA = cutlass::make_cute_packed_stride(typename GemmKernel::StrideA{}, make_shape(M, K, 1));
+    auto sB = cutlass::make_cute_packed_stride(typename GemmKernel::StrideB{}, make_shape(N, K, 1));
+    auto sC = cutlass::make_cute_packed_stride(typename GemmKernel::StrideC{}, make_shape(M, N, 1));
+    auto sD = cutlass::make_cute_packed_stride(typename GemmKernel::StrideD{}, make_shape(M, N, 1));
+
+    bf16 dummy_cd{};
+    bf16 dummy_aux{};
+    typename Gemm::Arguments args{
+        cutlass::gemm::GemmUniversalMode::kGemm, {M, N, K, 1},
+        {nullptr, sA, nullptr, sB}, {{}, &dummy_cd, sC, &dummy_cd, sD}};
+    args.epilogue.thread.aux_ptr = null_aux ? nullptr : &dummy_aux;
+    args.epilogue.thread.dAux = cutlass::make_cute_packed_stride(
+        decltype(args.epilogue.thread.dAux){}, make_shape(M, N, 1));
+    if (ld_pad != 0) {
+      if constexpr (cute::is_same_v<LayoutAux, cutlass::layout::RowMajor>) {
+        get<0>(args.epilogue.thread.dAux) += ld_pad;
+      }
+      else {
+        get<1>(args.epilogue.thread.dAux) += ld_pad;
+      }
+    }
+    return Gemm::can_implement(args);
+  };
+
+  // Column-major bf16 AuxLoad requires 8-element (16B) M alignment and col-stride alignment when active
+  EXPECT_EQ(check_aux_load(cutlass::layout::ColumnMajor{}, cutlass::layout::RowMajor{}, 1004, 4096, 4096, false), cutlass::Status::kInvalid);
+  EXPECT_EQ(check_aux_load(cutlass::layout::ColumnMajor{}, cutlass::layout::RowMajor{}, 33, 4096, 4096, false), cutlass::Status::kInvalid);
+  EXPECT_EQ(check_aux_load(cutlass::layout::ColumnMajor{}, cutlass::layout::RowMajor{}, 7, 4096, 4096, false), cutlass::Status::kInvalid);
+  EXPECT_EQ(check_aux_load(cutlass::layout::ColumnMajor{}, cutlass::layout::RowMajor{}, 1, 4096, 4096, false), cutlass::Status::kInvalid);
+  EXPECT_EQ(check_aux_load(cutlass::layout::ColumnMajor{}, cutlass::layout::RowMajor{}, 1000, 4096, 4096, false, 4), cutlass::Status::kInvalid);
+  EXPECT_EQ(check_aux_load(cutlass::layout::ColumnMajor{}, cutlass::layout::RowMajor{}, 1000, 4096, 4096, false), cutlass::Status::kSuccess);
+  EXPECT_EQ(check_aux_load(cutlass::layout::ColumnMajor{}, cutlass::layout::RowMajor{}, 8, 4096, 4096, false), cutlass::Status::kSuccess);
+  EXPECT_EQ(check_aux_load(cutlass::layout::ColumnMajor{}, cutlass::layout::RowMajor{}, 7, 4096, 4096, true), cutlass::Status::kSuccess);
+
+  // Row-major bf16 AuxLoad requires 8-element (16B) N alignment and row-stride alignment when active
+  EXPECT_EQ(check_aux_load(cutlass::layout::RowMajor{}, cutlass::layout::ColumnMajor{}, 1000, 1364, 4096, false), cutlass::Status::kInvalid);
+  EXPECT_EQ(check_aux_load(cutlass::layout::RowMajor{}, cutlass::layout::ColumnMajor{}, 1000, 1368, 4096, false, 4), cutlass::Status::kInvalid);
+  EXPECT_EQ(check_aux_load(cutlass::layout::RowMajor{}, cutlass::layout::ColumnMajor{}, 1000, 1368, 4096, false), cutlass::Status::kSuccess);
+  EXPECT_EQ(check_aux_load(cutlass::layout::RowMajor{}, cutlass::layout::ColumnMajor{}, 1000, 1364, 4096, true), cutlass::Status::kSuccess);
+}
 #endif // defined(CUTLASS_ARCH_MMA_SM90_SUPPORTED)
