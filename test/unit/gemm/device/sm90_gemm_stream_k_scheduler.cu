@@ -32,6 +32,14 @@
     \brief Tests that the stream-K scheduler covers the entire problem space.
 */
 
+#include <algorithm>
+#include <type_traits>
+#include <vector>
+
+#include "cutlass/gemm/device/gemm_universal_adapter.h"
+#include "cutlass/gemm/kernel/gemm_universal.hpp"
+#include "cutlass/gemm/collective/collective_builder.hpp"
+#include "cutlass/epilogue/collective/collective_builder.hpp"
 #include "cutlass/cluster_launch.hpp"
 #include "cutlass/kernel_hardware_info.hpp"
 #include "cutlass/gemm/kernel/sm90_tile_scheduler_stream_k.hpp"
@@ -332,6 +340,87 @@ TEST(SM90_Device_Gemm_stream_k_scheduler, 128x128x64_2x1x1) {
 
   EXPECT_TRUE(test_scheduler({128, 512, 2048, 1}, tile_shape, cluster_shape, 114));
 }
+
+
+#if defined(CUTLASS_ARCH_MMA_SM90_SUPPORTED)
+namespace {
+
+// The scheduler sees N x M on these TF32 mainloops. Compare both workspace
+// sizing and the bytes initialized by the kernel against that scheduler.
+template <bool Tma>
+void check_swap_ab_workspace() {
+  using namespace cutlass;
+  using Tile = Shape<_128, _256, _32>;
+  using Cluster = Shape<Int<Tma ? 2 : 1>, _1, _1>;
+  using Schedule = std::conditional_t<Tma, gemm::KernelTmaWarpSpecializedCooperative,
+                                      gemm::KernelCpAsyncWarpSpecializedCooperative>;
+  constexpr int Alignment = Tma ? 4 : 1;
+  using Epilogue = typename epilogue::collective::CollectiveBuilder<
+      arch::Sm90, arch::OpClassTensorOp, Tile, Cluster, epilogue::collective::EpilogueTileAuto,
+      float, float, float, layout::ColumnMajor, Alignment, float, layout::ColumnMajor, Alignment,
+      gemm::EpilogueTransposed>::CollectiveOp;
+  using Mainloop = typename gemm::collective::CollectiveBuilder<
+      arch::Sm90, arch::OpClassTensorOp, tfloat32_t, layout::RowMajor, Alignment,
+      tfloat32_t, layout::RowMajor, Alignment, float, Tile, Cluster,
+      gemm::collective::StageCountAutoCarveout<sizeof(typename Epilogue::SharedStorage)>,
+      Schedule>::CollectiveOp;
+  static_assert(gemm::kernel::detail::Has_SwapAB_v<Mainloop>);
+  using Kernel = gemm::kernel::GemmUniversal<ProblemShape_MNKL, Mainloop, Epilogue, gemm::StreamKScheduler>;
+  using Scheduler = typename Kernel::TileScheduler;
+  using Mode = gemm::kernel::detail::PersistentTileSchedulerSm90StreamKParams::DecompositionMode;
+
+  constexpr int M = Tma ? 36 : 16;
+  constexpr int N = Tma ? 24576 : 4096;
+  constexpr int K = Tma ? 1536 : 1024;
+  typename Kernel::Arguments args{};
+  args.mode = gemm::GemmUniversalMode::kGemm;
+  args.problem_shape = ProblemShape_MNKL{M, N, K, 1};
+  // Use a fixed scheduler geometry to exercise the heuristic deterministically.
+  // This test initializes workspace only; it does not launch a GEMM.
+  args.hw_info.sm_count = 132;
+  args.scheduler.decomposition_mode = Tma ? Mode::Heuristic : Mode::StreamK;
+  if constexpr (Tma) {
+    args.scheduler.max_swizzle_size = 2;
+    args.scheduler.raster_order = Scheduler::RasterOrderOptions::AlongN;
+  }
+
+  constexpr int Subtiles = Tma ? Epilogue::get_store_pipe_increment(Tile{}) : 1;
+  auto workspace_bytes = [&](ProblemShape_MNKL const& shape) {
+    return Scheduler::template get_workspace_size<ProblemShape_MNKL, float>(
+        args.scheduler, shape, args.hw_info, Kernel::NumMmaWarpGroups, Subtiles);
+  };
+  ProblemShape_MNKL scheduled{N, M, K, 1};
+  size_t const original = workspace_bytes(args.problem_shape);
+  size_t const expected = workspace_bytes(scheduled);
+  size_t const actual = Kernel::get_workspace_size(args);
+  ASSERT_GT(expected, original);
+  EXPECT_EQ(actual, expected);
+
+  // Allocate enough for either shape even when running against an old kernel.
+  size_t const bytes = std::max(actual, expected);
+  ASSERT_LE(bytes, 64u << 20);
+  DeviceAllocation<uint8_t> workspace(bytes);
+  std::vector<uint8_t> reference(bytes), initialized(bytes);
+  ASSERT_EQ(cudaMemset(workspace.get(), 1, bytes), cudaSuccess);
+  ASSERT_EQ((Scheduler::template initialize_workspace<ProblemShape_MNKL, float>(
+      args.scheduler, workspace.get(), nullptr, scheduled, args.hw_info,
+      Kernel::NumMmaWarpGroups, Subtiles)), Status::kSuccess);
+  ASSERT_EQ(cudaMemcpy(reference.data(), workspace.get(), bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+  ASSERT_NE(std::find(reference.begin(), reference.end(), uint8_t(0)), reference.end());
+
+  ASSERT_EQ(cudaMemset(workspace.get(), 1, bytes), cudaSuccess);
+  ASSERT_EQ(Kernel::initialize_workspace(args, workspace.get()), Status::kSuccess);
+  ASSERT_EQ(cudaMemcpy(initialized.data(), workspace.get(), bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+  EXPECT_TRUE(initialized == reference);
+}
+
+} // namespace
+
+TEST(SM90_Device_Gemm_stream_k_scheduler, SwapAB_workspace) {
+  check_swap_ab_workspace<false>();
+  check_swap_ab_workspace<true>();
+}
+#endif // defined(CUTLASS_ARCH_MMA_SM90_SUPPORTED)
 
 #endif // defined(CUTLASS_SM90_CLUSTER_LAUNCH_ENABLED)
 
