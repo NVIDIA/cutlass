@@ -470,6 +470,9 @@ class TVMFFICuteCallProvider(DynamicParamPackCallProvider):
     def __init__(self, target_func: str, has_gpu_module: bool = True):
         super().__init__(target_func, struct_call=True)
         self.cuda_global_state_symbol = f"__{target_func}_cuda_state"
+        # Bit d is set once the library is set up for device d (see
+        # ensure_cuda_loaded_to_device).
+        self.cuda_loaded_devices_symbol = f"__{target_func}_cuda_loaded_devices"
         self.cuda_device_index = None
         self.cuda_error_handle_block = None
         self.has_gpu_module = has_gpu_module
@@ -540,6 +543,11 @@ class TVMFFICuteCallProvider(DynamicParamPackCallProvider):
                 self.i32_type,
             )
             context.builder.find_or_declare_extern_func(
+                "_cudaGetDeviceCount",
+                [self.ptr_type],
+                self.i32_type,
+            )
+            context.builder.find_or_declare_extern_func(
                 "_cudaSetDevice",
                 [self.i32_type],
                 self.i32_type,
@@ -570,24 +578,37 @@ class TVMFFICuteCallProvider(DynamicParamPackCallProvider):
         """Declare the CUDA library handle shared by all TVM-FFI entries."""
         assert context.builder is not None
         with ir.InsertionPoint(context.module.body):
-            parsed_op = ir.Operation.parse(
-                f"llvm.mlir.global private @{self.cuda_global_state_symbol}(0 : i64) : i64"
-            )
-            context.module.body.append(parsed_op)
+            for symbol in (
+                self.cuda_global_state_symbol,
+                self.cuda_loaded_devices_symbol,
+            ):
+                parsed_op = ir.Operation.parse(
+                    f"llvm.mlir.global private @{symbol}(0 : i64) : i64"
+                )
+                context.module.body.append(parsed_op)
 
     def call_cuda_module_initializer(
         self, current_block: ir.Block, context: CallContext
     ) -> ir.Block:
-        """Initialize the shared CUDA library state, returning the success block."""
+        """Initialize the shared CUDA library state, returning the success block.
+
+        Only the library handle is created here. The devices are set up
+        separately, since ``cuda_dialect_init_library_once`` does nothing once
+        the handle exists: each entry sets up the device it is about to run on
+        (``ensure_cuda_loaded_to_device``) and the explicit, eager
+        ``module_init`` sets up all of them (``load_cuda_to_all_devices``).
+        Setting a device up waits for the work already running on it, so a call
+        must not do it for other devices.
+        """
         assert context.builder is not None
         with ir.InsertionPoint(current_block):
             cuda_global_state_ptr = self.address_of(
                 self.cuda_global_state_symbol, self.ptr_type
             )
             cuda_init_ptr = self.address_of("cuda_init", self.ptr_type)
-            cuda_load_to_device_ptr = self.address_of(
-                "cuda_load_to_device", self.ptr_type
-            )
+            # No per-device callback: cuda_dialect_init_library_once then only
+            # loads the library.
+            cuda_load_to_device_ptr = llvm.inttoptr(self.ptr_type, self.i64(0))
             set_error_ptr = self.address_of(
                 "TVMFFIErrorSetRaisedFromCStr", self.ptr_type
             )
@@ -625,6 +646,176 @@ class TVMFFICuteCallProvider(DynamicParamPackCallProvider):
         """Declare and lazily initialize the shared CUDA library state."""
         self.declare_cuda_module_state(context)
         return self.call_cuda_module_initializer(current_block, context)
+
+    def _cuda_device_bit(self, device: ir.Value) -> ir.Value:
+        """Bit of ``device`` (an i32 index) in the loaded-devices mask, 0 past bit 63."""
+        device_i64 = llvm.zext(self.i64_type, device)
+        in_range = llvm.icmp(llvm.ICmpPredicate.ult, device_i64, self.i64(64))
+        return llvm.select(
+            in_range,
+            llvm.shl(self.i64(1), self.and_(device_i64, self.i64(63)), 0),
+            self.i64(0),
+        )
+
+    def _call_cuda_load_to_device(self, device: ir.Value) -> ir.Value:
+        """Call ``cuda_load_to_device`` for ``device``, returning its error code."""
+        return llvm.call(
+            result=self.i32_type,
+            callee="cuda_load_to_device",
+            callee_operands=[
+                self.address_of(self.cuda_global_state_symbol, self.ptr_type),
+                device,
+            ],
+            op_bundle_sizes=[],
+            op_bundle_operands=[],
+        )
+
+    def _mark_cuda_device_loaded(self, device_bit: ir.Value) -> None:
+        """Record a device in the loaded-devices mask."""
+        llvm.atomicrmw(
+            llvm.AtomicBinOp._or,
+            self.address_of(self.cuda_loaded_devices_symbol, self.ptr_type),
+            device_bit,
+            llvm.AtomicOrdering.seq_cst,
+        )
+
+    def load_cuda_to_all_devices(
+        self, current_block: ir.Block, context: CallContext
+    ) -> ir.Block:
+        """Set the library up for every visible device not set up yet.
+
+        As in ``cuda_dialect_init_library_once``, a device that cannot be set
+        up does not fail the initialization: it is an error only when no device
+        could be set up, and the last error is then reported. A device that
+        failed here is not recorded, so a call that runs on it retries the
+        setup and reports the error itself.
+        """
+        assert context.builder is not None
+        device_count_alloca = context.builder.create_alloca(
+            context.entry_block, self.i32_type, array_size=1
+        )
+        device_alloca = context.builder.create_alloca(
+            context.entry_block, self.i32_type, array_size=1
+        )
+        failed_count_alloca = context.builder.create_alloca(
+            context.entry_block, self.i32_type, array_size=1
+        )
+        last_error_alloca = context.builder.create_alloca(
+            context.entry_block, self.i32_type, array_size=1
+        )
+        with ir.InsertionPoint(current_block):
+            result = llvm.call(
+                result=self.i32_type,
+                callee="_cudaGetDeviceCount",
+                callee_operands=[device_count_alloca],
+                op_bundle_sizes=[],
+                op_bundle_operands=[],
+            )
+        current_block = self.check_cuda_error(result, current_block, context)
+
+        header_block = current_block.create_after()
+        check_block = header_block.create_after()
+        load_block = check_block.create_after()
+        loaded_block = load_block.create_after()
+        failed_block = loaded_block.create_after()
+        next_block = failed_block.create_after()
+        done_block = next_block.create_after()
+        with ir.InsertionPoint(current_block):
+            device_count = llvm.load(self.i32_type, device_count_alloca)
+            llvm.store(value=self.i32(0), addr=device_alloca)
+            llvm.store(value=self.i32(0), addr=failed_count_alloca)
+            llvm.store(value=self.i32(0), addr=last_error_alloca)
+            self.br(header_block)
+
+        with ir.InsertionPoint(header_block):
+            device = llvm.load(self.i32_type, device_alloca)
+            self.cond_br(
+                cond=llvm.icmp(llvm.ICmpPredicate.slt, device, device_count),
+                true_block=check_block,
+                false_block=done_block,
+            )
+
+        with ir.InsertionPoint(check_block):
+            loaded = llvm.load(
+                self.i64_type,
+                self.address_of(self.cuda_loaded_devices_symbol, self.ptr_type),
+            )
+            device_bit = self._cuda_device_bit(device)
+            self.cond_br(
+                cond=self.not_equal(self.and_(loaded, device_bit), self.i64(0)),
+                true_block=next_block,
+                false_block=load_block,
+            )
+
+        with ir.InsertionPoint(load_block):
+            result = self._call_cuda_load_to_device(device)
+            self.cond_br(
+                cond=self.equal(result, self.i32(0)),
+                true_block=loaded_block,
+                false_block=failed_block,
+                branch_weights=self.BRANCH_WEIGHTS_LIKELY,
+            )
+
+        with ir.InsertionPoint(loaded_block):
+            self._mark_cuda_device_loaded(device_bit)
+            self.br(next_block)
+
+        with ir.InsertionPoint(failed_block):
+            failed_count = llvm.load(self.i32_type, failed_count_alloca)
+            llvm.store(
+                value=llvm.add(failed_count, self.i32(1), 0),
+                addr=failed_count_alloca,
+            )
+            llvm.store(value=result, addr=last_error_alloca)
+            self.br(next_block)
+
+        with ir.InsertionPoint(next_block):
+            llvm.store(value=llvm.add(device, self.i32(1), 0), addr=device_alloca)
+            self.br(header_block)
+
+        # Devices set up earlier by a call are skipped above and count as set
+        # up, so this is an error only when every device failed.
+        with ir.InsertionPoint(done_block):
+            all_failed = self.equal(
+                llvm.load(self.i32_type, failed_count_alloca), device_count
+            )
+            error = llvm.select(
+                all_failed, llvm.load(self.i32_type, last_error_alloca), self.i32(0)
+            )
+        return self.check_cuda_error(error, done_block, context)
+
+    def ensure_cuda_loaded_to_device(
+        self, current_block: ir.Block, context: CallContext, device: ir.Value
+    ) -> ir.Block:
+        """Set the library up for ``device`` (an i32 index) unless already done.
+
+        ``cuda_load_to_device`` resolves the kernels and applies the device scoped
+        attributes; it is idempotent, so two threads racing here only repeat it.
+        Devices past bit 63 are not recorded and are set up on every call.
+        """
+        with ir.InsertionPoint(current_block):
+            loaded = llvm.load(
+                self.i64_type,
+                self.address_of(self.cuda_loaded_devices_symbol, self.ptr_type),
+            )
+            device_bit = self._cuda_device_bit(device)
+            load_block = current_block.create_after()
+            continuation_block = load_block.create_after()
+            self.cond_br(
+                cond=self.not_equal(self.and_(loaded, device_bit), self.i64(0)),
+                true_block=continuation_block,
+                false_block=load_block,
+                branch_weights=self.BRANCH_WEIGHTS_LIKELY,
+            )
+
+        with ir.InsertionPoint(load_block):
+            result = self._call_cuda_load_to_device(device)
+        load_block = self.check_cuda_error(result, load_block, context)
+        with ir.InsertionPoint(load_block):
+            self._mark_cuda_device_loaded(device_bit)
+            self.br(continuation_block)
+
+        return continuation_block
 
     def attach_module_initializer(self, module: ir.Module) -> None:
         """Expose controlled eager initialization through a TVM-FFI safe call."""
@@ -670,6 +861,11 @@ class TVMFFICuteCallProvider(DynamicParamPackCallProvider):
             ["Expects 0 parameters when calling: `module_init()`"],
         )
         current_block = self.call_cuda_module_initializer(current_block, context)
+        self.cuda_error_handle_block = self.create_shared_cuda_error_block(
+            current_block, context
+        )
+        current_block = self.load_cuda_to_all_devices(current_block, context)
+        self.cuda_error_handle_block = None
 
         with ir.InsertionPoint(current_block):
             fields = (
@@ -834,9 +1030,11 @@ class TVMFFICuteCallProvider(DynamicParamPackCallProvider):
         """Generate the LLVM call operation and check if the call is successful."""
         assert context.builder is not None
         old_cuda_device_index: Optional[ir.Value] = None
+        current_cuda_device_index: Optional[ir.Value] = None
 
-        # If we need to manage CUDA device context
-        if self.cuda_device_index is not None:
+        # The current device is needed to manage the CUDA device context, and to
+        # know which device the kernels are about to run on.
+        if self.cuda_device_index is not None or self.has_gpu_module:
             # Create an alloca in the entry block to store the current device index
             device_index_alloca = context.builder.create_alloca(
                 context.entry_block, self.i32_type, array_size=1
@@ -857,7 +1055,26 @@ class TVMFFICuteCallProvider(DynamicParamPackCallProvider):
 
             # Load the current device index from the alloca
             with ir.InsertionPoint(current_block):
-                old_cuda_device_index = llvm.load(self.i32_type, device_index_alloca)
+                current_cuda_device_index = llvm.load(
+                    self.i32_type, device_index_alloca
+                )
+
+        # Set the library up for the device the call runs on, and only for it.
+        # Done before the device switch so that an error leaves nothing to restore.
+        if self.has_gpu_module:
+            target_device = (
+                self.cuda_device_index
+                if self.cuda_device_index is not None
+                else current_cuda_device_index
+            )
+            assert target_device is not None
+            current_block = self.ensure_cuda_loaded_to_device(
+                current_block, context, target_device
+            )
+
+        # If we need to manage CUDA device context
+        if self.cuda_device_index is not None:
+            old_cuda_device_index = current_cuda_device_index
 
             # Switch to target device if different
             current_block = self.set_cuda_device_if_mismatch(
