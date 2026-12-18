@@ -272,7 +272,6 @@ public:
   }
 
   /// In-place multiplication
-  template <typename T>
   CUTLASS_HOST_DEVICE
   Quaternion<Element> &operator*=(Quaternion<Element> const &rhs) {
     *this = (*this * rhs);
@@ -280,7 +279,6 @@ public:
   }
 
   /// Scalar multiplication
-  template <typename T>
   CUTLASS_HOST_DEVICE
   Quaternion<Element> &operator*=(Element s) {
     *this = (*this * s);
@@ -288,7 +286,6 @@ public:
   }
 
   /// In-place Division
-  template <typename T>
   CUTLASS_HOST_DEVICE
   Quaternion<Element> &operator/=(Quaternion<Element> const &rhs) {
     *this = (*this / rhs);
@@ -296,7 +293,6 @@ public:
   }
 
   /// In-place Division
-  template <typename T>
   CUTLASS_HOST_DEVICE
   Quaternion<Element> &operator/=(Element s) {
     *this = (*this / s);
@@ -449,12 +445,14 @@ Quaternion<Element> exp(Quaternion<Element> const &q) {
   
   Element exp_ = fast_exp(q.w());
   Element imag_norm = fast_sqrt(q.x() * q.x() + q.y() * q.y() + q.z() * q.z());
-  Element sin_norm = fast_sin(imag_norm);
+
+  // A real quaternion has no imaginary part to scale (sin(v) / v -> 1 as v -> 0).
+  Element s = imag_norm > Element(0) ? exp_ * fast_sin(imag_norm) / imag_norm : exp_;
 
   return make_Quaternion(
-    exp_ * q.x() * sin_norm / imag_norm,
-    exp_ * q.y() * sin_norm / imag_norm,
-    exp_ * q.z() * sin_norm / imag_norm,
+    q.x() * s,
+    q.y() * s,
+    q.z() * s,
     exp_ * fast_cos(imag_norm)
   );
 }
@@ -464,14 +462,26 @@ template <typename Element>
 CUTLASS_HOST_DEVICE
 Quaternion<Element> log(Quaternion<Element> const &q) {
   
+  Element norm = abs(q);
   Element v = fast_sqrt(q.x() * q.x() + q.y() * q.y() + q.z() * q.z());
-  Element s = fast_acos(q.w() / abs(q)) / v;
-  
+
+  // Rounding can push w / |q| just outside [-1, 1], where acos is NaN.
+  Element cos_angle = q.w() / norm;
+  if (cos_angle > Element(1)) {
+    cos_angle = Element(1);
+  }
+  if (cos_angle < Element(-1)) {
+    cos_angle = Element(-1);
+  }
+
+  // A real quaternion has no axis: its logarithm is real.
+  Element s = v > Element(0) ? fast_acos(cos_angle) / v : Element(0);
+
   return make_Quaternion(
     q.x() * s,
     q.y() * s,
     q.z() * s,
-    fast_log(q.w())
+    fast_log(norm)
   );
 }
 
@@ -606,11 +616,21 @@ Quaternion<Element> operator/(Element s, Quaternion<Element> const &q) {
   return s * reciprocal(q);
 }
 
-/// Comparison 
+/// Comparison. Quaternions have no natural order: this is the lexicographic order of
+/// (x, y, z, w), a strict weak order for use in sorted containers and algorithms.
 template <typename Element>
 CUTLASS_HOST_DEVICE
 bool operator<(Quaternion<Element> const &lhs, Quaternion<Element> const &rhs) {
-  return true; 
+  CUTLASS_PRAGMA_UNROLL
+  for (int i = 0; i < 4; ++i) {
+    if (lhs[i] < rhs[i]) {
+      return true;
+    }
+    if (rhs[i] < lhs[i]) {
+      return false;
+    }
+  }
+  return false;
 }
 
 /// Rotates a 3-vector assuming this is a unit quaternion (a spinor). This avoids computing
