@@ -1022,6 +1022,7 @@ struct CollectiveMma<
         mainloop_pipeline_tma.consumer_wait(mainloop_pipe_tma_consumer_state);
       }
       mainloop_pipeline_cpasync.consumer_wait(mainloop_pipe_cpasync_consumer_state);
+      cutlass::arch::fence_view_async_shared();
 
       int read_stage_tma = mainloop_pipe_tma_consumer_state.index();
       int read_stage_cpasync = mainloop_pipe_cpasync_consumer_state.index();
