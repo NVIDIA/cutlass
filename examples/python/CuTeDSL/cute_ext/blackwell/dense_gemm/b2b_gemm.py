@@ -481,7 +481,6 @@ class B2BGemmKernel:
                 mD,
                 cta_d_tile_coord,
                 epi2tmastore_pipe,
-                tma_store_warp_id,
                 self.epilogue_op,
             )
             # Single output tile: drain the TMA store pipeline here since the

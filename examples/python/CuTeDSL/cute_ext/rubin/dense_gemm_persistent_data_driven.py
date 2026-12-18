@@ -1261,7 +1261,6 @@ class SM107DDSGemmKernel(BlackwellPersistentDenseGemmKernel):
                     mC_mnl,
                     cur_tile_coord,
                     c_pipeline,
-                    self.epilogue_warp_id[0],
                     epilogue_op,
                     d_major_mode=self.c_layout,
                     tid_x_in_group=tidx,

@@ -434,7 +434,6 @@ class PersistentDenseGemmKernel:
                     mD,
                     work_tile.tile_idx,
                     tma_store_pipe,
-                    tma_store_warp_id,
                     self.epilogue_op,
                     unroll_full=self.epilogue_unroll,
                 )
