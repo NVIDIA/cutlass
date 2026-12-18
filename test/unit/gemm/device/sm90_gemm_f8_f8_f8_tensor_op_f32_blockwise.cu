@@ -35,6 +35,7 @@
 
 #include <iostream>
 
+#include <vector>
 #include <thrust/universal_vector.h>
 #include <thrust/generate.h>
 #include <thrust/random.h>
@@ -290,6 +291,99 @@ TEST(SM90_Device_Gemm_e4m3t_e4m3n_e4m3t_tensorop_f32_align16_blockwise, 128x128x
 
   EXPECT_TRUE(passed);
 
+}
+
+TEST(SM90_Device_Gemm_e4m3t_e4m3n_bf16t_tensorop_f32_blockwise, SplitK_1x2x1_scale_stage_reuse) {
+  using Input = cutlass::float_e4m3_t;
+  using Output = cutlass::bfloat16_t;
+  using Row = cutlass::layout::RowMajor;
+  using Column = cutlass::layout::ColumnMajor;
+  using Tile = Shape<_128, _128, _128>;
+  using Cluster = Shape<_1, _2, _1>;
+  using Scale = cutlass::detail::Sm90BlockwiseScaleConfig<1, 128, 128, GMMA::Major::MN, GMMA::Major::K>;
+  using Epilogue = cutlass::epilogue::collective::CollectiveBuilder<
+      cutlass::arch::Sm90, cutlass::arch::OpClassTensorOp, Tile, Cluster, Shape<_128, _128>,
+      float, float, void, Column, 1, Output, Row, 8,
+      cutlass::epilogue::TmaWarpSpecializedCooperative,
+      cutlass::epilogue::fusion::Sm90EVT<cutlass::epilogue::fusion::Sm90AccFetch>>::CollectiveOp;
+  using Mainloop = cutlass::gemm::collective::CollectiveBuilder<
+      cutlass::arch::Sm90, cutlass::arch::OpClassTensorOp,
+      Input, tuple<Row, decltype(Scale::deduce_layoutSFA())>, 16,
+      Input, tuple<Column, decltype(Scale::deduce_layoutSFB())>, 16,
+      float, Tile, Cluster,
+      cutlass::gemm::collective::StageCountAutoCarveout<sizeof(Epilogue::SharedStorage)>,
+      cutlass::gemm::KernelTmaWarpSpecializedCooperativeFP8Blockwise>::CollectiveOp;
+  using Kernel = cutlass::gemm::kernel::GemmUniversal<
+      Shape<int, int, int, int>, Mainloop, Epilogue, cutlass::gemm::StreamKScheduler>;
+  using Gemm = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
+
+  // One K tile per split. Tag both scale arrays by spatial tile and split.
+  constexpr int M = 1000, N = 16384, K = 512;
+  auto problem = make_shape(M, N, K, 1);
+  auto mn = make_shape(M, N, 1);
+  auto layout_a = Scale::tile_atom_to_shape_SFA(problem);
+  auto layout_b = Scale::tile_atom_to_shape_SFB(problem);
+  cutlass::device_memory::allocation<Input> a(M * K), b(N * K);
+  cutlass::device_memory::allocation<float> sa(M * 4), sb((N / 128) * 4);
+  cutlass::device_memory::allocation<Output> d(M * N);
+  std::vector<Output> result(M * N);
+  std::vector<float> scales_a(M * 4), scales_b((N / 128) * 4);
+  for (int g = 0; g < 4; ++g) {
+    for (int m = 0; m < M; ++m) {
+      scales_a[layout_a(m, g * 128, 0)] = float(1 + m / 128 + 8 * g);
+    }
+    for (int n = 0; n < N; n += 128) {
+      // Offset B and reverse its split order so a wrong split on either side survives BF16 rounding.
+      scales_b[layout_b(n, g * 128, 0)] = float(33 + n / 128 + (N / 128) * (3 - g));
+    }
+  }
+  a.copy_from_host(std::vector<Input>(M * K, Input(1.0f)).data());
+  b.copy_from_host(std::vector<Input>(N * K, Input(1.0f)).data());
+  sa.copy_from_host(scales_a.data());
+  sb.copy_from_host(scales_b.data());
+
+  // The integer sums are exact in FP32. Round once per tile to match the epilogue.
+  Output expected[(M + 127) / 128][N / 128];
+  for (int m = 0; m < M; m += 128) {
+    for (int n = 0; n < N; n += 128) {
+      float sum = 0;
+      for (int g = 0; g < 4; ++g) {
+        sum += 128 * scales_a[layout_a(m, g * 128, 0)] * scales_b[layout_b(n, g * 128, 0)];
+      }
+      expected[m / 128][n / 128] = Output(sum);
+    }
+  }
+
+  using cutlass::make_cute_packed_stride;
+  Gemm::Arguments args{
+      cutlass::gemm::GemmUniversalMode::kGemm, problem,
+      {a.get(), make_cute_packed_stride(Kernel::StrideA{}, make_shape(M, K, 1)),
+       b.get(), make_cute_packed_stride(Kernel::StrideB{}, make_shape(N, K, 1)),
+       sa.get(), layout_a, sb.get(), layout_b},
+      {{}, nullptr, make_cute_packed_stride(Kernel::StrideC{}, mn),
+       d.get(), make_cute_packed_stride(Kernel::StrideD{}, mn)}};
+  args.scheduler.decomposition_mode = decltype(args.scheduler.decomposition_mode)::SplitK;
+  args.scheduler.splits = 4;
+  Gemm gemm;
+  ASSERT_EQ(gemm.can_implement(args), cutlass::Status::kSuccess);
+  cutlass::device_memory::allocation<uint8_t> workspace(Gemm::get_workspace_size(args));
+  for (int trial = 0; trial < 20; ++trial) {
+    ASSERT_EQ(cudaMemset(d.get(), 0xff, M * N * sizeof(Output)), cudaSuccess);
+    ASSERT_EQ(gemm.initialize(args, workspace.get()), cutlass::Status::kSuccess);
+    ASSERT_EQ(gemm.params().scheduler.divmod_splits_.divisor, 4);
+    ASSERT_EQ(gemm.run(), cutlass::Status::kSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    d.copy_to_host(result.data());
+    for (int m = 0; m < M; ++m) {
+      for (int n = 0; n < N; ++n) {
+        Output reference = expected[m / 128][n / 128];
+        if (result[m * N + n] != reference) {
+          FAIL() << "Trial " << trial << " at (" << m << ", " << n << ") expected "
+                 << float(reference) << " got " << float(result[m * N + n]);
+        }
+      }
+    }
+  }
 }
 
 #endif // #if defined(CUTLASS_ARCH_MMA_SM90_SUPPORTED)
