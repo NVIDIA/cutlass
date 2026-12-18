@@ -42,6 +42,11 @@
 #include "cutlass/numeric_types.h"
 #include "cutlass/detail/collective.hpp"
 
+#if !defined(__CUDACC_RTC__)
+#include <cuda_runtime.h>
+#include <vector>
+#endif
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 namespace cutlass::detail {
@@ -417,6 +422,92 @@ bool
 check_alignment(Shape const& shape, Stride const& stride) {
   return check_alignment<Alignment>(cute::make_layout(shape, stride));
 }
+
+// Helper to access per-group strides on the host in can_implement(), supporting
+// both value strides (Ptr-Array GEMM) and device- or host-resident stride arrays (Grouped GEMM).
+template <class Stride, class Enable = void>
+struct HostPerGroupStrides {
+  Stride stride_{};
+  Stride default_stride_{};
+
+  constexpr HostPerGroupStrides(Stride const& s, int /* num_groups */) : stride_(s) {}
+
+  template <class Shape>
+  constexpr Stride const& at(int /* group_idx */, Shape const& shape) const {
+    return cute::size(shape) == 0 ? default_stride_ : stride_;
+  }
+};
+
+template <class StridePtr>
+struct HostPerGroupStrides<
+    StridePtr,
+    cute::enable_if_t<!cute::is_same_v<cute::remove_pointer_t<StridePtr>, StridePtr>>> {
+  using InternalStride = cute::remove_cv_t<cute::remove_pointer_t<StridePtr>>;
+
+  InternalStride default_stride_{};
+  InternalStride const* host_ptr_{nullptr};
+  int num_groups_{0};
+#if !defined(__CUDACC_RTC__)
+  std::vector<InternalStride> host_buf_;
+#endif
+
+  HostPerGroupStrides(StridePtr ptr, int num_groups) : num_groups_(num_groups) {
+#if !defined(__CUDACC_RTC__)
+    if (ptr == nullptr || num_groups <= 0) {
+      return;
+    }
+    cudaPointerAttributes attr{};
+    cudaError_t err = cudaPointerGetAttributes(&attr, ptr);
+    if (err == cudaErrorNoDevice || err == cudaErrorInsufficientDriver) {
+      (void)cudaGetLastError();
+      host_ptr_ = ptr;
+      return;
+    }
+    if (err != cudaSuccess) {
+      (void)cudaGetLastError();
+      return;
+    }
+    if (attr.type == cudaMemoryTypeDevice) {
+      host_buf_.resize(static_cast<size_t>(num_groups));
+      cudaStreamCaptureMode capture_mode = cudaStreamCaptureModeRelaxed;
+      (void)cudaThreadExchangeStreamCaptureMode(&capture_mode);
+      cudaStream_t copy_stream = nullptr;
+      cudaError_t copy_err = cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking);
+      if (copy_err == cudaSuccess) {
+        copy_err = cudaMemcpyAsync(
+            host_buf_.data(),
+            ptr,
+            sizeof(InternalStride) * static_cast<size_t>(num_groups),
+            cudaMemcpyDeviceToHost,
+            copy_stream);
+        if (copy_err == cudaSuccess) {
+          copy_err = cudaStreamSynchronize(copy_stream);
+        }
+        (void)cudaStreamDestroy(copy_stream);
+      }
+      (void)cudaThreadExchangeStreamCaptureMode(&capture_mode);
+      if (copy_err == cudaSuccess) {
+        host_ptr_ = host_buf_.data();
+      }
+      else {
+        (void)cudaGetLastError();
+        host_buf_.clear();
+      }
+    }
+    else {
+      host_ptr_ = ptr;
+    }
+#endif
+  }
+
+  template <class Shape>
+  InternalStride const& at(int group_idx, Shape const& shape) const {
+    if (host_ptr_ == nullptr || group_idx < 0 || group_idx >= num_groups_ || cute::size(shape) == 0) {
+      return default_stride_;
+    }
+    return host_ptr_[group_idx];
+  }
+};
 
 template<int B, int M, int S>
 CUTLASS_HOST_DEVICE constexpr

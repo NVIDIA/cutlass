@@ -480,11 +480,15 @@ struct CollectiveMma<
     bool implementable = true;
     if (problem_shapes.is_host_problem_shape_available()) {
       // Check alignment for all problem sizes
+      cutlass::detail::HostPerGroupStrides<StrideA> strides_A(args.dA, problem_shapes.groups());
+      cutlass::detail::HostPerGroupStrides<StrideB> strides_B(args.dB, problem_shapes.groups());
       for (int i = 0; i < problem_shapes.groups(); i++) {
         auto problem_shape_MNKL = append<4>(problem_shapes.get_host_problem_shape(i), 1);
         auto [M,N,K,L] = problem_shape_MNKL;
-        implementable = implementable && cutlass::detail::check_alignment<min_tma_aligned_elements_A>(cute::make_shape(M,K,L), InternalStrideA{});
-        implementable = implementable && cutlass::detail::check_alignment<min_tma_aligned_elements_B>(cute::make_shape(N,K,L), InternalStrideB{});
+        auto shape_A = cute::make_shape(M,K,L);
+        auto shape_B = cute::make_shape(N,K,L);
+        implementable = implementable && cutlass::detail::check_alignment<min_tma_aligned_elements_A>(shape_A, strides_A.at(i, shape_A));
+        implementable = implementable && cutlass::detail::check_alignment<min_tma_aligned_elements_B>(shape_B, strides_B.at(i, shape_B));
       }
     }
 

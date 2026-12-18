@@ -258,9 +258,9 @@ public:
   struct Arguments {
     typename FusionCallbacks::Arguments thread{};
     ElementC const** ptr_C = nullptr;
-    StrideC dC;
+    StrideC dC{};
     ElementD ** ptr_D = nullptr;
-    StrideD dD;
+    StrideD dD{};
   };
 
   // Device side epilogue params
@@ -398,20 +398,23 @@ public:
     bool fusion_implementable = true;
 
     if (problem_shape.is_host_problem_shape_available()) {
+      cutlass::detail::HostPerGroupStrides<StrideD> strides_D(args.dD, is_destination_supported ? problem_shape.groups() : 0);
+      cutlass::detail::HostPerGroupStrides<StrideC> strides_C(args.dC, is_source_supported ? problem_shape.groups() : 0);
       for (int i = 0; i < problem_shape.groups(); ++i) {
         auto problem_shape_MNKL = append<4>(problem_shape.get_host_problem_shape(i), 1);
         auto [M,N,K,L] = problem_shape_MNKL;
 
+        auto shape_MNL = cute::make_shape(M,N,L);
         if constexpr (is_destination_supported) {
           constexpr int tma_alignment_bits_D = cutlass::detail::get_output_alignment_bits<ElementD>();
           constexpr int min_tma_aligned_elements_D = tma_alignment_bits_D / cutlass::sizeof_bits<ElementD>::value;
-          implementable = implementable && cutlass::detail::check_alignment<min_tma_aligned_elements_D>(cute::make_shape(M,N,L), InternalStrideD{});
+          implementable = implementable && cutlass::detail::check_alignment<min_tma_aligned_elements_D>(shape_MNL, strides_D.at(i, shape_MNL));
         }
 
         if constexpr (is_source_supported) {
           constexpr int tma_alignment_bits_C = cutlass::detail::get_input_alignment_bits<ElementC>();
           constexpr int min_tma_aligned_elements_C = tma_alignment_bits_C / cutlass::sizeof_bits<ElementC>::value;
-          implementable = implementable && cutlass::detail::check_alignment<min_tma_aligned_elements_C>(cute::make_shape(M,N,L), InternalStrideC{});
+          implementable = implementable && cutlass::detail::check_alignment<min_tma_aligned_elements_C>(shape_MNL, strides_C.at(i, shape_MNL));
         }
 
         fusion_implementable = fusion_implementable && FusionCallbacks::can_implement(problem_shape_MNKL, args.thread);
