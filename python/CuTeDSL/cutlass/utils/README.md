@@ -527,23 +527,23 @@ The `examples/block_api/` directory contains complete working examples:
 
 | Example | Description | Key Concepts |
 |---------|-------------|--------------|
-| [`blackwell/tutorial_gemm/fp16_gemm_0.py`](../examples/block_api/blackwell/tutorial_gemm/fp16_gemm_0.py) | Simple GEMM mainloop | `block_copy`, `TmemAllocator` |
+| [`blackwell/tutorial_gemm/fp16_gemm_0.py`](../../../../examples/python/CuTeDSL/cute/blackwell/tutorial/tutorial_gemm/fp16_gemm_0.py) | Simple GEMM mainloop | `block_copy`, `TmemAllocator` |
 | [`hopper/elementwise_apply_tma.py`](../examples/hopper/elementwise_apply_tma.py) | TMA for elementwise ops | Basic `block_copy` usage |
 
 ### Intermediate Examples
 
 | Example | Description | Key Concepts |
 |---------|-------------|--------------|
-| [`blackwell/tutorial_gemm/fp16_gemm_1.py`](../examples/block_api/blackwell/tutorial_gemm/fp16_gemm_1.py) | GEMM with TMA multicast | `tma_multicast`, 2-CTA MMA |
-| [`blackwell/tutorial_gemm/fp16_gemm_2.py`](../examples/block_api/blackwell/tutorial_gemm/fp16_gemm_2.py) | Full pipeline + epilogue | Advanced pipeline integration |
+| [`blackwell/tutorial_gemm/fp16_gemm_1.py`](../../../../examples/python/CuTeDSL/cute/blackwell/tutorial/tutorial_gemm/fp16_gemm_1.py) | GEMM with TMA multicast | `tma_multicast`, 2-CTA MMA |
+| [`blackwell/tutorial_gemm/fp16_gemm_2.py`](../../../../examples/python/CuTeDSL/cute/blackwell/tutorial/tutorial_gemm/fp16_gemm_2.py) | Full pipeline + epilogue | Advanced pipeline integration |
 
 ### Advanced Examples
 
 | Example | Description | Key Concepts |
 |---------|-------------|--------------|
-| [`blackwell/tutorial_gemm/nvfp4_gemm_0.py`](../examples/blackwell/tutorial_gemm/nvfp4_gemm_0.py) | NVFP4 block-scaled GEMM | S2T copy, scale factors |
-| [`blackwell/dense_gemm_persistent.py`](../examples/blackwell/dense_gemm_persistent.py) | Persistent GEMM | Full production pattern |
-| [`hopper/dense_gemm_persistent.py`](../examples/hopper/dense_gemm_persistent.py) | Hopper persistent GEMM | WGMMA with pipelines |
+| [`blackwell/tutorial_gemm/nvfp4_gemm_0.py`](../../../../examples/python/CuTeDSL/cute/blackwell/tutorial/tutorial_gemm/nvfp4_gemm_0.py) | NVFP4 block-scaled GEMM | S2T copy, scale factors |
+| [`blackwell/dense_gemm_persistent.py`](../../../../examples/python/CuTeDSL/cute/blackwell/kernel/dense_gemm/dense_gemm_persistent.py) | Persistent GEMM | Full production pattern |
+| [`hopper/dense_gemm_persistent.py`](../../../../examples/python/CuTeDSL/cute/hopper/kernel/dense_gemm/dense_gemm_persistent.py) | Hopper persistent GEMM | WGMMA with pipelines |
 
 ### Comparing Block API vs. Manual Implementation
 
