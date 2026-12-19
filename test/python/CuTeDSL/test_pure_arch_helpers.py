@@ -10,7 +10,7 @@
 # is strictly prohibited.
 
 """
-Unit tests for the ``cute.arch`` helpers built on pure inline PTX.
+Unit tests for the ``cute.arch`` and ``prims`` helpers built on pure inline PTX.
 
 Each helper is checked against a host reference, and its PTX is checked to
 hold no more of its instruction when the kernel calls it twice on the same
@@ -20,7 +20,6 @@ tests need a CUDA GPU and skip without one, and the bf16x2 cases need sm_90.
 
 import tempfile
 import unittest
-import warnings
 from unittest import mock
 
 import numpy as np
@@ -33,7 +32,7 @@ from cutlass._mlir import ir
 from cutlass._mlir.dialects import arith, llvm, vector
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import CuTeDSL
-from cutlass.experimental.primitives import nvvm_wrapper as experimental
+from cutlass.experimental import primitives as prims
 
 
 def _bytes(x, n):
@@ -73,12 +72,6 @@ def _f32x2_to_bf16x2(x):
     return Int32(llvm.bitcast(Int32.mlir_type, cute.arch.cvt_f32x2_bf16x2(pair)))
 
 
-def _exp2(x):
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        return Int32(cute.arch.exp2(Float32(x & Int32(15))))
-
-
 def _add_bf16x2(x):
     return cute.arch.add_packed_bf16x2(x, x)
 
@@ -96,7 +89,7 @@ def _exp2_f16x2(x):
 
 
 def _mul_bf16x2(x):
-    return experimental.mul_bf16x2(x, x)
+    return prims.mul_bf16x2(x, x)
 
 
 @cute.kernel
@@ -171,20 +164,6 @@ _CASES = {
         _ref_f32x2_to_bf16x2,
         "bits",
     ),
-    "exp2": (
-        _exp2,
-        _WORDS,
-        "ex2.approx.ftz.f32",
-        lambda w: 2 ** (w.astype(np.int64) & 15),
-        "bits",
-    ),
-    "add_packed_bf16x2": (
-        _add_bf16x2,
-        _BF16,
-        "add.bf16x2",
-        lambda w: _unpacked(w, torch.bfloat16) * 2,
-        torch.bfloat16,
-    ),
     "sub_packed_f16x2": (
         _sub_f16x2,
         _F16,
@@ -199,7 +178,17 @@ _CASES = {
         lambda w: 2 ** _unpacked(w, torch.float16),
         torch.float16,
     ),
-    "experimental.mul_bf16x2": (
+}
+
+_SM90_CASES = {
+    "add_packed_bf16x2": (
+        _add_bf16x2,
+        _BF16,
+        "add.bf16x2",
+        lambda w: _unpacked(w, torch.bfloat16) * 2,
+        torch.bfloat16,
+    ),
+    "prims.mul_bf16x2": (
         _mul_bf16x2,
         _BF16,
         "mul.bf16x2",
@@ -207,13 +196,13 @@ _CASES = {
         torch.bfloat16,
     ),
 }
-
-_SM90_CASES = {"add_packed_bf16x2", "experimental.mul_bf16x2"}
 _HAS_SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability() >= (9, 0)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA GPU")
 class TestPureArchHelpers(unittest.TestCase):
+    cases = _CASES
+
     def setUp(self):
         dump_dir = tempfile.TemporaryDirectory()
         self.addCleanup(dump_dir.cleanup)
@@ -222,10 +211,6 @@ class TestPureArchHelpers(unittest.TestCase):
         )
         patcher.start()
         self.addCleanup(patcher.stop)
-
-    def skip_unless_supported(self, name):
-        if name in _SM90_CASES and not _HAS_SM90:
-            self.skipTest(f"{name} needs sm_90")
 
     def run_op(self, op, words, twice):
         src = torch.from_numpy(words.copy()).cuda()
@@ -236,9 +221,8 @@ class TestPureArchHelpers(unittest.TestCase):
         return compiled.artifacts.PTX, dst.cpu().numpy()
 
     def test_matches_reference(self):
-        for name, (op, words, _, reference, compare) in _CASES.items():
+        for name, (op, words, _, reference, compare) in self.cases.items():
             with self.subTest(name):
-                self.skip_unless_supported(name)
                 _, out = self.run_op(op, words, twice=False)
                 if compare == "bits":
                     np.testing.assert_array_equal(out, reference(words))
@@ -249,15 +233,18 @@ class TestPureArchHelpers(unittest.TestCase):
                     )
 
     def test_second_call_is_merged(self):
-        for name, (op, words, marker, _, _) in _CASES.items():
+        for name, (op, words, marker, _, _) in self.cases.items():
             with self.subTest(name):
-                self.skip_unless_supported(name)
                 once, _ = self.run_op(op, words, twice=False)
                 twice, _ = self.run_op(op, words, twice=True)
                 self.assertGreater(once.count(marker), 0)
                 self.assertEqual(twice.count(marker), once.count(marker))
 
-    @unittest.skipUnless(_HAS_SM90, "add.bf16x2 needs sm_90")
+
+@unittest.skipUnless(_HAS_SM90, "bf16x2 needs sm_90")
+class TestPureArchHelpersSm90(TestPureArchHelpers):
+    cases = _SM90_CASES
+
     def test_predicated_call_is_kept(self):
         once, _ = self.run_op(_add_bf16x2_predicated, _BF16, twice=False)
         twice, _ = self.run_op(_add_bf16x2_predicated, _BF16, twice=True)

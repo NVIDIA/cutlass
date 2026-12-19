@@ -29,7 +29,7 @@ import cutlass.cute as cute
 from cutlass import Boolean, Float32, Int32
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import CuTeDSL
-from cutlass.experimental.primitives import nvvm_wrapper as experimental
+from cutlass.experimental import primitives as prims
 
 _EX2 = "ex2.approx.ftz.f32 {$w0}, {$r0};"
 
@@ -95,7 +95,7 @@ def _with_predicate(t: cute.Tensor):
 @cute.kernel
 def _with_experimental_pred(t: cute.Tensor):
     tidx, _, _ = cute.arch.thread_idx()
-    t[tidx] = experimental._hl_inline_ptx(
+    t[tidx] = prims.inline_ptx_hl(
         _EX2,
         write_only_types=[Float32],
         read_only_args=[t[tidx]],
