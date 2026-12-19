@@ -601,6 +601,9 @@ public:
           implementable = implementable && (args.ptr_S != nullptr);
           if constexpr (KernelConversionMode == ConversionMode::ConvertAndScale) {
             implementable = implementable && (args.ptr_Z == nullptr);
+            if constexpr (!IsGroupedGemmKernel) {
+              implementable = implementable && (scale_k <= 1 || args.dS != nullptr);
+            }
           }
           else if constexpr (KernelConversionMode == ConversionMode::ConvertAndScaleWithZero) {
             constexpr int min_tma_aligned_elements_zero = tma_alignment_bits / cutlass::sizeof_bits<ElementZero>::value;
@@ -1207,7 +1210,7 @@ public:
     }
   }
 
-  // Replace dim and strides for the global tensor - used only for Grouped GEMM (to be done by single thread)
+  // Replace dimensions and strides supplied on device (to be done by a single thread).
   template <class ProblemShape_MNKL>
   CUTLASS_DEVICE
   void
@@ -1231,16 +1234,18 @@ public:
     cute::array<uint32_t, MaxTensorRank> prob_shape_zero   = {1,1,1,1,1};
     cute::array<uint64_t, MaxTensorRank> prob_stride_zero  = {0,0,0,0,0};
 
-    SwappedElementA const* ptr_A = nullptr;
-    Tensor tensor_a = make_tensor(ptr_A, detail::get_gmem_layout(make_shape(M,K,Int<1>{}), mainloop_params.ptr_dA[next_group]));
+    if constexpr (IsGroupedGemmKernel) {
+      SwappedElementA const* ptr_A = nullptr;
+      Tensor tensor_a = make_tensor(ptr_A, detail::get_gmem_layout(make_shape(M,K,Int<1>{}), mainloop_params.ptr_dA[next_group]));
 
-    SwappedElementB const* ptr_B = nullptr;
-    Tensor tensor_b = make_tensor(ptr_B, detail::get_gmem_layout(make_shape(N,K,Int<1>{}), mainloop_params.ptr_dB[next_group]));
+      SwappedElementB const* ptr_B = nullptr;
+      Tensor tensor_b = make_tensor(ptr_B, detail::get_gmem_layout(make_shape(N,K,Int<1>{}), mainloop_params.ptr_dB[next_group]));
 
-    cute::detail::fill_tma_gmem_shape_stride(mainloop_params.tma_load_a, tensor_a,
-                                             prob_shape_A, prob_stride_A);
-    cute::detail::fill_tma_gmem_shape_stride(mainloop_params.tma_load_b, tensor_b,
-                                             prob_shape_B, prob_stride_B);
+      cute::detail::fill_tma_gmem_shape_stride(mainloop_params.tma_load_a, tensor_a,
+                                               prob_shape_A, prob_stride_A);
+      cute::detail::fill_tma_gmem_shape_stride(mainloop_params.tma_load_b, tensor_b,
+                                               prob_shape_B, prob_stride_B);
+    }
 
     if constexpr (KernelConversionMode == ConversionMode::ConvertAndScale) {
       NonVoidElementScale const* ptr_S = nullptr;
@@ -1261,26 +1266,27 @@ public:
     }
 
     // Convert strides to byte strides
-    for (uint64_t& stride : prob_stride_A) {
-      stride = (stride * sizeof_bits_v<SwappedElementA>) / 8;
-    }
-    for (uint64_t& stride : prob_stride_B) {
-      stride = (stride * sizeof_bits_v<SwappedElementB>) / 8;
-    }
     for (uint64_t& stride : prob_stride_scale) {
       stride = (stride * sizeof_bits_v<NonVoidElementScale>) / 8;
     }
     for (uint64_t& stride : prob_stride_zero) {
       stride = (stride * sizeof_bits_v<NonVoidElementScale>) / 8;
     }
+    if constexpr (IsGroupedGemmKernel) {
+      for (uint64_t& stride : prob_stride_A) {
+        stride = (stride * sizeof_bits_v<SwappedElementA>) / 8;
+      }
+      for (uint64_t& stride : prob_stride_B) {
+        stride = (stride * sizeof_bits_v<SwappedElementB>) / 8;
+      }
 
-
-    cute::tma_descriptor_replace_dims_strides_in_shared_mem(shared_tensormaps.smem_tensormap_A,
-                                                            prob_shape_A,
-                                                            prob_stride_A);
-    cute::tma_descriptor_replace_dims_strides_in_shared_mem(shared_tensormaps.smem_tensormap_B,
-                                                            prob_shape_B,
-                                                            prob_stride_B);
+      cute::tma_descriptor_replace_dims_strides_in_shared_mem(shared_tensormaps.smem_tensormap_A,
+                                                              prob_shape_A,
+                                                              prob_stride_A);
+      cute::tma_descriptor_replace_dims_strides_in_shared_mem(shared_tensormaps.smem_tensormap_B,
+                                                              prob_shape_B,
+                                                              prob_stride_B);
+    }
 
     if constexpr (KernelConversionMode == ConversionMode::ConvertAndScale) {
       cute::tma_descriptor_replace_dims_strides_in_shared_mem(shared_tensormaps.smem_tensormap_scale,
@@ -1314,6 +1320,13 @@ public:
         // Replacing global dims and strides for the next batch
         tensormaps_replace_global_tensor_properties(shared_tensormaps,
           mainloop_params, next_batch, problem_shape_mnkl);
+      }
+      else if constexpr (KernelConversionMode == ConversionMode::ConvertAndScale) {
+        // Ptr-array A/B strides are fixed, but each batch supplies its scale column stride on device.
+        if (mainloop_params.scale_k > 1) {
+          tensormaps_replace_global_tensor_properties(shared_tensormaps,
+            mainloop_params, next_batch, problem_shape_mnkl);
+        }
       }
     }
   }
