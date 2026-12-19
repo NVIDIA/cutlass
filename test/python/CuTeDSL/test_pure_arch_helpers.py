@@ -15,9 +15,10 @@ Unit tests for the ``cute.arch`` helpers built on pure inline PTX.
 Each helper is checked against a host reference, and its PTX is checked to
 hold no more of its instruction when the kernel calls it twice on the same
 input. A predicated packed-half add stays volatile and keeps both calls. The
-tests need a CUDA GPU and skip without one.
+tests need a CUDA GPU and skip without one, and the bf16x2 cases need sm_90.
 """
 
+import tempfile
 import unittest
 import warnings
 from unittest import mock
@@ -180,7 +181,7 @@ _CASES = {
     "add_packed_bf16x2": (
         _add_bf16x2,
         _BF16,
-        "add.bf16x2 ",
+        "add.bf16x2",
         lambda w: _unpacked(w, torch.bfloat16) * 2,
         torch.bfloat16,
     ),
@@ -207,13 +208,24 @@ _CASES = {
     ),
 }
 
+_SM90_CASES = {"add_packed_bf16x2", "experimental.mul_bf16x2"}
+_HAS_SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability() >= (9, 0)
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA GPU")
 class TestPureArchHelpers(unittest.TestCase):
     def setUp(self):
-        patcher = mock.patch.object(CuTeDSL._get_dsl().envar, "keep_ptx", True)
+        dump_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(dump_dir.cleanup)
+        patcher = mock.patch.multiple(
+            CuTeDSL._get_dsl().envar, keep_ptx=True, dump_dir=dump_dir.name
+        )
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def skip_unless_supported(self, name):
+        if name in _SM90_CASES and not _HAS_SM90:
+            self.skipTest(f"{name} needs sm_90")
 
     def run_op(self, op, words, twice):
         src = torch.from_numpy(words.copy()).cuda()
@@ -226,6 +238,7 @@ class TestPureArchHelpers(unittest.TestCase):
     def test_matches_reference(self):
         for name, (op, words, _, reference, compare) in _CASES.items():
             with self.subTest(name):
+                self.skip_unless_supported(name)
                 _, out = self.run_op(op, words, twice=False)
                 if compare == "bits":
                     np.testing.assert_array_equal(out, reference(words))
@@ -238,15 +251,18 @@ class TestPureArchHelpers(unittest.TestCase):
     def test_second_call_is_merged(self):
         for name, (op, words, marker, _, _) in _CASES.items():
             with self.subTest(name):
+                self.skip_unless_supported(name)
                 once, _ = self.run_op(op, words, twice=False)
                 twice, _ = self.run_op(op, words, twice=True)
                 self.assertGreater(once.count(marker), 0)
                 self.assertEqual(twice.count(marker), once.count(marker))
 
+    @unittest.skipUnless(_HAS_SM90, "add.bf16x2 needs sm_90")
     def test_predicated_call_is_kept(self):
         once, _ = self.run_op(_add_bf16x2_predicated, _BF16, twice=False)
         twice, _ = self.run_op(_add_bf16x2_predicated, _BF16, twice=True)
-        self.assertEqual(twice.count("add.bf16x2 "), 2 * once.count("add.bf16x2 "))
+        self.assertGreater(once.count("add.bf16x2"), 0)
+        self.assertEqual(twice.count("add.bf16x2"), 2 * once.count("add.bf16x2"))
 
 
 if __name__ == "__main__":

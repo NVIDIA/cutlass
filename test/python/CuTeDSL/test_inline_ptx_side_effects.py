@@ -18,6 +18,7 @@ every call. The tests read the PTX of small kernels, so they need a CUDA GPU
 and skip without one.
 """
 
+import tempfile
 import unittest
 from unittest import mock
 
@@ -60,7 +61,7 @@ def _unused(t: cute.Tensor, pure: cutlass.Constexpr[bool]):
 def _two_outputs(t: cute.Tensor, s: cute.Tensor, f: cute.Tensor):
     tidx, _, _ = cute.arch.thread_idx()
     total, as_float = cute.arch.inline_ptx(
-        "{ add.s32 {$w0}, {$r0}, {$r1}; cvt.rn.f32.s32 {$w1}, {$r0}; }",
+        "{ cvt.rn.f32.s32 {$w1}, {$r0}; add.s32 {$w0}, {$r0}, {$r1}; }",
         write_only_types=[Int32, Float32],
         read_only_args=[t[tidx], Int32(100)],
         has_side_effects=False,
@@ -128,7 +129,11 @@ def _launch_one(kernel: cutlass.Constexpr, t: cute.Tensor):
 @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA GPU")
 class TestInlinePtxSideEffects(unittest.TestCase):
     def setUp(self):
-        patcher = mock.patch.object(CuTeDSL._get_dsl().envar, "keep_ptx", True)
+        dump_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(dump_dir.cleanup)
+        patcher = mock.patch.multiple(
+            CuTeDSL._get_dsl().envar, keep_ptx=True, dump_dir=dump_dir.name
+        )
         patcher.start()
         self.addCleanup(patcher.stop)
         self.x = torch.full((32,), 3.0, dtype=torch.float32, device="cuda")
@@ -166,19 +171,21 @@ class TestInlinePtxSideEffects(unittest.TestCase):
         torch.testing.assert_close(f, src.float())
 
     def test_pure_call_rejects_predicate(self):
-        with self.assertRaisesRegex(Exception, "takes no predicate"):
+        with self.assertRaisesRegex(ValueError, "takes no predicate"):
             cute.compile(_launch_one, _with_predicate, self.t)
 
     def test_pure_experimental_call_rejects_pred(self):
-        with self.assertRaisesRegex(Exception, "takes no pred"):
+        with self.assertRaisesRegex(ValueError, "takes no pred"):
             cute.compile(_launch_one, _with_experimental_pred, self.t)
 
     def test_pure_call_rejects_read_write_args(self):
-        with self.assertRaisesRegex(Exception, "takes no predicate or read_write_args"):
+        with self.assertRaisesRegex(
+            ValueError, "takes no predicate or read_write_args"
+        ):
             cute.compile(_launch_one, _with_read_write, self.t)
 
     def test_pure_call_needs_outputs(self):
-        with self.assertRaisesRegex(Exception, "needs write_only_types"):
+        with self.assertRaisesRegex(ValueError, "needs write_only_types"):
             cute.compile(_launch_one, _without_outputs, self.t)
 
 
