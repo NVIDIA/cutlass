@@ -188,7 +188,11 @@ class PredicatedScaleBiasVectorAccessIterator<ThreadblockShape_,
   void add_tile_offset(
       TensorCoord const &tile_offset) {
 
-    guard_ = threadIdx.x < kThreads * 2;
+    // Only the transition out of the residue tile recomputes the mask; for the
+    // steady-state tiles it must stay cleared once clear_mask() disables it.
+    if (is_residue_tile_) {
+      guard_ = threadIdx.x < kThreads * 2;
+    }
 
     TensorCoord offset = is_residue_tile_ ?
       TensorCoord(residue_size_ + ThreadblockShape::kContiguous * (tile_offset.contiguous() - 1), 0)
