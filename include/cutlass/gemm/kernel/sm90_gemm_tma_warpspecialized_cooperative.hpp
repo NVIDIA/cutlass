@@ -87,7 +87,8 @@ public:
   using MainloopArguments = typename CollectiveMainloop::Arguments;
   using MainloopParams = typename CollectiveMainloop::Params;
   // Epilogue derived types
-  using CollectiveEpilogue = CollectiveEpilogue_;
+  using CollectiveEpilogue = epilogue::collective::detail::Sm90Epilogue_t<
+    CollectiveMainloop, CollectiveEpilogue_>;
   using ElementC = typename CollectiveEpilogue::ElementC;
   using StrideC  = typename CollectiveEpilogue::StrideC;
   using ElementD = typename CollectiveEpilogue::ElementD;
