@@ -1115,10 +1115,17 @@ class HopperGroupedGemmPersistentKernel:
                     _tile_k = self.tile_shape_mnk[2]
                     _tile_m = self.tile_shape_mnk[0]
                     _tile_n = self.tile_shape_mnk[1]
+                    # The direct NVVM load issues one box per operand at (k, m/n, l), which is
+                    # the K-major TMA coordinate order. An MN-major operand has the
+                    # coordinates swapped and may need more than one box, so it takes the
+                    # cute.copy path, which derives both from the TMA atom.
+                    k_major = cute.nvgpu.warpgroup.OperandMajorMode.K
                     use_nvvm_non_mcast_load = cutlass.const_expr(
                         _ENABLE_NVVM_NON_MCAST_LOAD
                         and not self.is_a_mcast
                         and not self.is_b_mcast
+                        and self.a_layout.sm90_mma_major_mode() == k_major
+                        and self.b_layout.sm90_mma_major_mode() == k_major
                     )
                     mainloop_producer_state.reset_count()
                     for k_tile in cutlass.range(0, cur_k_tile_cnt, 1, unroll=1):
