@@ -288,7 +288,7 @@ private:
 
   Index stride_;
 
-  Index batch_stride_;
+  LongIndex batch_stride_;
   
 public:
   //
@@ -303,7 +303,7 @@ public:
     D3_ = extent.column();
 
     stride_ = stride * D1;
-    batch_stride_ = D2 * stride_;
+    batch_stride_ = LongIndex(D2) * stride_;
   }
 
   /// Constructor
@@ -348,7 +348,7 @@ private:
 
   Index stride_;
 
-  Index batch_stride_;
+  LongIndex batch_stride_;
   
 public:
   //
@@ -366,7 +366,7 @@ public:
 
     stride_ = stride / D1;
 
-    batch_stride_ = D2 * stride_;
+    batch_stride_ = LongIndex(D2) * stride_;
   }
 
   /// Constructor
@@ -424,7 +424,7 @@ private:
 
   Index stride_;
 
-  Index batch_stride_;
+  LongIndex batch_stride_;
   
 public:
   //
@@ -439,7 +439,7 @@ public:
     Index D3 = extent.column();
 
     stride_ = stride * D1;
-    batch_stride_ = stride_ * D3;
+    batch_stride_ = LongIndex(stride_) * D3;
   }
 
   /// Constructor
@@ -483,7 +483,7 @@ private:
 
   Index stride_;
 
-  Index batch_stride_;
+  LongIndex batch_stride_;
   
 public:
   //
@@ -500,7 +500,7 @@ public:
     Index D3 = extent.column();
 
     stride_ = stride / D1;
-    batch_stride_ = stride_ * D3;
+    batch_stride_ = LongIndex(stride_) * D3;
   }
 
   /// Constructor
