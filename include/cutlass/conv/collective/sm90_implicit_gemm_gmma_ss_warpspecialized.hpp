@@ -358,6 +358,18 @@ public:
       return false;
     }
 
+    // Dgrad kernels only support unit traversal strides
+    if constexpr (ConvOp == conv::Operator::kDgrad) {
+      for (auto stride : problem_shape.traversal_stride) {
+        implementable &= (stride == 1);
+      }
+
+      if (!implementable) {
+        CUTLASS_TRACE_HOST("  CAN IMPLEMENT: Dgrad kernels don't support traversal strides > 1.\n");
+        return false;
+      }
+    }
+
     // Check valid padding values for TMA_LOAD_IM2COL
     constexpr int padding_limit = (ProblemShape::RankS == 1) ? 65536 : (ProblemShape::RankS == 2 ? 256 : 16);
     for (int i = 0; i < problem_shape.RankS; ++i) {
