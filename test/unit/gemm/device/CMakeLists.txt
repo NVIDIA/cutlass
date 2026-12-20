@@ -640,6 +640,12 @@ cutlass_test_unit_gemm_device_add_executable(
 )
 
 cutlass_test_unit_gemm_device_add_executable(
+  cutlass_test_unit_gemm_device_ell_gemm
+
+  gemm_ell_gemm_sm80.cu
+)
+
+cutlass_test_unit_gemm_device_add_executable(
   cutlass_test_unit_gemv_device
 
   BATCH_SOURCES ON
