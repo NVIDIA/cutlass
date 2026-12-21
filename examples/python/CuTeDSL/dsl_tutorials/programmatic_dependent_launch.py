@@ -158,10 +158,6 @@ def elementwise_add_kernel(
     frgA = cute.make_fragment_like(thrA)
     frgB = cute.make_fragment_like(thrB)
     frgC = cute.make_fragment_like(thrC)
-    # Predicated copies leave out-of-bounds elements untouched. The packed
-    # add reads the entire fragment, including these elements.
-    frgA.fill(0)
-    frgB.fill(0)
 
     thrCrd = thr_copy_C.partition_S(blkCrd)
     frgPred = cute.make_rmem_tensor(thrCrd.shape, cutlass.Boolean)
