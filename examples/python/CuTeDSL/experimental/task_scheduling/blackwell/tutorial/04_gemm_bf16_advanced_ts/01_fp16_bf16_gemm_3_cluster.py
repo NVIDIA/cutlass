@@ -668,10 +668,16 @@ class TmemCResource(MemoryResource):
         # step2: get TMEM pointer and load data as Float32
         tmem_ptr = prims.make_tmem_ptr(curr_tmem_raw_subtile_addr, cutlass.Float32)
 
+        # Order the whole subtile loop between the accumulator wait and release.
+        if cutlass.const_expr(subtile_idx == 0):
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         t2r_rmem = prims.tcgen05_ld(
             self.t2r_inst_shape, tmem_ptr, num=self.t2r_inst_repx
         )
         cute.arch.fence_view_async_tmem_load()
+        subtile_cnt = mma_tiler_mnk[1] // self.t2r_inst_repx
+        if cutlass.const_expr(subtile_idx == subtile_cnt - 1):
+            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
         return t2r_rmem
 
     @producer_work
@@ -694,6 +700,8 @@ class TmemCResource(MemoryResource):
                 addrspace=6,
             )
 
+            # The SMEM stages and accumulator are acquired by mbarrier waits.
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             # Execute one K-block worth of MMA instructions
             num_k_blocks = mma_tiler_mnk[2] // mma_inst_shape_mnk[2]
             for k_block_idx in cutlass.range_constexpr(num_k_blocks):
@@ -1562,10 +1570,10 @@ def _run_gemm_execution(
         peer_cta_rank = cta_rank_in_cluster ^ 1
 
         peer_mbar = prims.mapa(tmem_dealloc_mbar_ptr, peer_cta_rank)
-        prims.mbarrier_arrive(peer_mbar, count=1, scope=prims.MemScope.CTA)
+        prims.mbarrier_arrive(peer_mbar, count=1, scope=prims.MemScope.CLUSTER)
 
         while not prims.mbarrier_try_wait_parity(
-            tmem_dealloc_mbar_ptr, 0, time_limit=10000000
+            tmem_dealloc_mbar_ptr, 0, scope=prims.MBarrierScope.CLUSTER
         ):
             pass
 

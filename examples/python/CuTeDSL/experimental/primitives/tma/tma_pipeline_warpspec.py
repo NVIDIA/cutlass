@@ -253,7 +253,11 @@ def kernel(
                     dst_idx = (coord_m + row) * (k_tiles * TILE_K) + k_offset + col
                     (dst_ptr + dst_idx).store((smem_ptr + smem_idx).load())
 
-            # Release: signal slot s is free for the producer to reuse.
+            # Finish all lanes' reads before the elected lane permits TMA refill.
+            prims.fence_proxy(
+                prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta
+            )
+            prims.bar_warp_sync(cute.arch.FULL_MASK)
             if prims.elect_sync():
                 prims.mbarrier_arrive(empty_bar.subview(s))
 

@@ -181,6 +181,8 @@ def kernel(
 
             smem_result[lane] = smem_result[lane] + smem_buf[s * _TILE + lane]
 
+            # The elected lane releases the slot on behalf of all readers.
+            prims.bar_warp_sync(cute.arch.FULL_MASK)
             if prims.elect_sync():
                 prims.mbarrier_arrive(empty_bar.subview(s))
 

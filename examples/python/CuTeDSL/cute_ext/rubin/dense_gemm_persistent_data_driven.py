@@ -41,6 +41,7 @@ from cutlass import testing
 from cutlass.cute import experimental as cute_ext
 import cutlass.utils as utils
 import cutlass.pipeline as pipeline
+from cutlass._mlir.dialects.nvvm import MemScopeKind
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
@@ -600,6 +601,7 @@ class SM107DDSGemmKernel(BlackwellPersistentDenseGemmKernel):
                 barrier_storage=storage.retry_cluster_mbar_ptr.data_ptr(),
                 num_stages=self.num_ab_stage,
                 agent=(pipeline.PipelineOp.AsyncThread, retry_sync_group),
+                cluster_scope=True,
             )
             # Compute DSMEM routing: which remote CTAs to signal (exclude self)
             cta_layout_for_retry = (
@@ -897,6 +899,7 @@ class SM107DDSGemmKernel(BlackwellPersistentDenseGemmKernel):
                                                     ),
                                                     retry_dst_rank,
                                                     num_mcast - 1,
+                                                    scope=MemScopeKind.CLUSTER,
                                                 )
                                             retry_sync_states[stage_idx, 1] = 1
 

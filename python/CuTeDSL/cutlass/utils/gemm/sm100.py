@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Optional, Tuple, Union
 import cutlass
 import cutlass.cute as cute
+from cutlass.experimental import primitives as prims
 from cutlass._mlir.dialects import math as math_ir
 from cutlass.cutlass_dsl import Int32, Boolean, Constexpr, const_expr
 import cutlass.pipeline as pipeline
@@ -432,6 +433,7 @@ def epilogue_tma_store(
     # Wait for accumulator buffer full
     #
     acc_pipeline.consumer_wait(acc_consumer_state)
+    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
     tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
     bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
@@ -539,7 +541,7 @@ def epilogue_tma_store(
             "async.shared",
             space="cta",
         )
-        epilog_sync_barrier.arrive_and_wait()
+        epilog_sync_barrier.wait_unaligned()
 
         #
         # TMA store C to global memory
@@ -553,9 +555,12 @@ def epilogue_tma_store(
             # Fence and barrier to make sure shared memory store is visible to TMA store
             c_pipeline.producer_commit()
             c_pipeline.producer_acquire()
-        epilog_sync_barrier.arrive_and_wait()
+        epilog_sync_barrier.wait_unaligned()
 
-    epilog_sync_barrier.arrive_and_wait()
+    # Complete every warp's reads before the elected lanes return the stage.
+    cute.arch.fence_view_async_tmem_load()
+    prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
+    epilog_sync_barrier.wait_unaligned()
 
     #
     # Async arrive accumulator buffer empty
@@ -712,6 +717,7 @@ def epilogue(
     # Wait for accumulator buffer full
     #
     acc_pipeline.consumer_wait(acc_consumer_state)
+    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
     tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
     tTR_gC = cute.group_modes(tTR_gC, 3, cute.rank(tTR_gC))
@@ -743,12 +749,17 @@ def epilogue(
             # overlapping region (SF columns) so they can be reused
             if subtile_idx == gemm_kernel.iter_acc_early_release_in_epilogue:
                 cute.arch.fence_view_async_tmem_load()
+                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
+                cute.arch.sync_warp()
                 with cute.arch.elect_one():
                     acc_pipeline.consumer_release(acc_consumer_state)
                 acc_consumer_state.advance()
         else:
             # Release early for perf at the last subtile
             if subtile_idx == subtile_cnt - 1:
+                cute.arch.fence_view_async_tmem_load()
+                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
+                cute.arch.sync_warp()
                 with cute.arch.elect_one():
                     acc_pipeline.consumer_release(acc_consumer_state)
                 acc_consumer_state.advance()

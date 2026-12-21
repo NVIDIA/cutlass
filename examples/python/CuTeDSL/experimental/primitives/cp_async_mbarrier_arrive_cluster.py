@@ -127,6 +127,9 @@ def kernel(src: cute.Tensor, dst_arr: cutlass.Array):
             "cg",
         )
         prims.cp_async_mbarrier_arrive(local_mbar, noinc=True)
+        # Keep the issuing lanes live until their copies have completed.
+        while not prims.mbarrier_try_wait_parity(local_mbar, 0, time_limit=10_000_000):
+            pass
 
     if warp_idx == _FORWARDER_WARP:
         while not prims.mbarrier_try_wait_parity(local_mbar, 0, time_limit=10_000_000):
@@ -164,6 +167,9 @@ def kernel(src: cute.Tensor, dst_arr: cutlass.Array):
 
         while not prims.mbarrier_try_wait_parity(empty_mbar, 0, time_limit=10_000_000):
             pass
+
+    # Keep both CTAs' storage live until the consumer finishes the peer read.
+    prims.barrier_cta_sync(0)
 
 
 # ---------------------------------------------------------------------------

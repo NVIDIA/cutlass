@@ -112,6 +112,9 @@ def kernel(src: cute.Tensor, dst: cute.Tensor):
         # No commit_group/wait_group here: this arrive ties this lane's prior
         # cp.async copy to mbar, and the consumer waits on that mbarrier.
         prims.cp_async_mbarrier_arrive(mbar, noinc=True)
+        # Keep the issuing lanes live until their copies have completed.
+        while not prims.mbarrier_try_wait_parity(mbar, 0, time_limit=10_000_000):
+            pass
 
     if warp_idx == _CONSUMER_WARP:
         # phase=0 waits for the first completion of a freshly initialized

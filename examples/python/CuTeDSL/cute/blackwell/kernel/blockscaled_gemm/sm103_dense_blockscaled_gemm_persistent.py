@@ -33,6 +33,7 @@ import cuda.bindings.driver as cuda
 
 import cutlass
 import cutlass.cute as cute
+from cutlass.experimental import primitives as prims
 from cutlass.cute.nvgpu import cpasync, tcgen05
 import cutlass.utils as utils
 import cutlass.pipeline as pipeline
@@ -1334,6 +1335,7 @@ class Sm103BlockScaledPersistentDenseGemmKernel:
                         # Conditionally load SFA/SFB for MMA0/MMA1 depending on sf_vec_size
                         if 0 % MmasPerSfBuffer == 0:
                             sf_full = sf_consumer.wait_and_advance(peek_sf_full_status)
+                            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                             s2t_stage_coord = (
                                 None,
                                 None,
@@ -1366,6 +1368,7 @@ class Sm103BlockScaledPersistentDenseGemmKernel:
                         if is_first_iteration:
                             acc_pipeline.producer_acquire(acc_producer_state)
                             is_first_iteration = False
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                         # MMA0
                         k_block_coord_cur = (None, 0, 0, ab_full0.index)
@@ -1411,6 +1414,7 @@ class Sm103BlockScaledPersistentDenseGemmKernel:
                         # Conditionally load SFA/SFB for MMA2/MMA3
                         if 2 % MmasPerSfBuffer == 0:
                             sf_full = sf_consumer.wait_and_advance(peek_sf_full_status)
+                            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                             s2t_stage_coord = (
                                 None,
                                 None,
@@ -1434,6 +1438,7 @@ class Sm103BlockScaledPersistentDenseGemmKernel:
 
                         # Wait for A/B data to be ready(MMA2, MMA3, MMA4, part of MMA5)
                         ab_full1 = ab_consumer.wait_and_advance(peek_ab_full_status)
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                         # peek for next stage (part of MMA5, MMA6, MMA7)
                         peek_ab_full_status = cutlass.Boolean(1)
@@ -1485,6 +1490,7 @@ class Sm103BlockScaledPersistentDenseGemmKernel:
                         # Conditionally load SFA/SFB for MMA4/MMA5
                         if 4 % MmasPerSfBuffer == 0:
                             sf_full = sf_consumer.wait_and_advance(peek_sf_full_status)
+                            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                             s2t_stage_coord = (
                                 None,
                                 None,
@@ -1528,6 +1534,7 @@ class Sm103BlockScaledPersistentDenseGemmKernel:
 
                         # Wait for A/B data to be ready(part of MMA5, MMA6, MMA7)
                         ab_full2 = ab_consumer.wait_and_advance(peek_ab_full_status)
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                         # peek for next loop's first stage (MMA0, MMA1, part of MMA2)
                         peek_ab_full_status = cutlass.Boolean(1)
@@ -1557,6 +1564,7 @@ class Sm103BlockScaledPersistentDenseGemmKernel:
                         # Conditionally load SFA/SFB for MMA6/MMA7
                         if 6 % MmasPerSfBuffer == 0:
                             sf_full = sf_consumer.wait_and_advance(peek_sf_full_status)
+                            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                             s2t_stage_coord = (
                                 None,
                                 None,

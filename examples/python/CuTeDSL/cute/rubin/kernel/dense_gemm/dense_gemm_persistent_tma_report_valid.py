@@ -40,7 +40,7 @@ import cutlass.utils as utils
 import cutlass.pipeline as pipeline
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.cute.nvgpu import cpasync, tcgen05
-from cutlass._mlir.dialects.nvvm import MBarrierScopeKind
+from cutlass._mlir.dialects.nvvm import MemScopeKind
 from cutlass.experimental.primitives.nvvm_wrapper import fence_sync_restrict, MemOrder
 from pathlib import Path
 
@@ -596,6 +596,7 @@ class SM107TmaReportValidGemmKernel(BlackwellPersistentDenseGemmKernel):
                 barrier_storage=storage.retry_cluster_mbar_ptr.data_ptr(),
                 num_stages=self.num_ab_stage,
                 agent=(pipeline.PipelineOp.AsyncThread, retry_sync_group),
+                cluster_scope=True,
             )
             cta_layout_for_retry = (
                 cute.make_layout(cluster_layout_vmnk.shape)
@@ -917,6 +918,7 @@ class SM107TmaReportValidGemmKernel(BlackwellPersistentDenseGemmKernel):
                                                     ),
                                                     retry_dst_rank,
                                                     num_mcast - 1,
+                                                    scope=MemScopeKind.CLUSTER,
                                                 )
                                             retry_cluster_arrived[stage_idx] = 1
 
@@ -948,7 +950,9 @@ class SM107TmaReportValidGemmKernel(BlackwellPersistentDenseGemmKernel):
                                         if cutlass.const_expr(need_peer_retry):
                                             # Acquire: wait for peer to free the dsmem buffer.
                                             cute.arch.mbarrier_wait(
-                                                empty_mbar_ptr, empty_phase
+                                                empty_mbar_ptr,
+                                                empty_phase,
+                                                scope=MemScopeKind.CLUSTER,
                                             )
                                             empty_phase ^= 1
                                             with cute.arch.elect_one():
@@ -957,7 +961,7 @@ class SM107TmaReportValidGemmKernel(BlackwellPersistentDenseGemmKernel):
                                                     peer_retry_coord_buf_type.size_in_bytes,
                                                     peer_cta_rank,
                                                     relaxed=True,
-                                                    scope=MBarrierScopeKind.CLUSTER,
+                                                    scope=MemScopeKind.CLUSTER,
                                                 )
                                                 cute.arch.store_async_dsmem(
                                                     local_coord_ptr,
@@ -1000,7 +1004,9 @@ class SM107TmaReportValidGemmKernel(BlackwellPersistentDenseGemmKernel):
                 # -1 in stage_idx tells the peer CTA to exit.
                 if cutlass.const_expr(need_peer_retry):
                     # Acquire: wait for peer to free the dsmem buffer.
-                    cute.arch.mbarrier_wait(empty_mbar_ptr, empty_phase)
+                    cute.arch.mbarrier_wait(
+                        empty_mbar_ptr, empty_phase, scope=MemScopeKind.CLUSTER
+                    )
                     empty_phase ^= 1
                     with cute.arch.elect_one():
                         cute.arch.mbarrier_arrive_and_expect_tx(
@@ -1008,14 +1014,16 @@ class SM107TmaReportValidGemmKernel(BlackwellPersistentDenseGemmKernel):
                             cutlass.Int32.width / 8,
                             peer_cta_rank,
                             relaxed=True,
-                            scope=MBarrierScopeKind.CLUSTER,
+                            scope=MemScopeKind.CLUSTER,
                         )
                         cute.arch.store_async_dsmem(
                             local_coord_ptr, -1, full_mbar_ptr, peer_cta_rank
                         )
                     # Tail: drain the peer's release of the final (-1) message so the
                     # empty_mbar has no dangling arrives after kernel exit.
-                    cute.arch.mbarrier_wait(empty_mbar_ptr, empty_phase)
+                    cute.arch.mbarrier_wait(
+                        empty_mbar_ptr, empty_phase, scope=MemScopeKind.CLUSTER
+                    )
 
             if cutlass.const_expr(need_peer_retry):
                 # Peer CTA simply waits for the leader to send re-issue coordinates through dsmem, and re-issues the copy
@@ -1036,7 +1044,7 @@ class SM107TmaReportValidGemmKernel(BlackwellPersistentDenseGemmKernel):
                         cute.arch.mbarrier_arrive(
                             empty_mbar_ptr,
                             peer_cta_rank,
-                            scope=MBarrierScopeKind.CLUSTER,
+                            scope=MemScopeKind.CLUSTER,
                             relaxed=True,
                         )
 

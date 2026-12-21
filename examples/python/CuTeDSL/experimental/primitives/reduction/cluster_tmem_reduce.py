@@ -210,21 +210,23 @@ def _kernel(
         alignment=16,
     )
 
-    src_ptr = src.iterator.raw_ptr()
-    for row_group in cutlass.range_constexpr(_S2T_ROWS // _WARP_SIZE):
-        row = row_group * _WARP_SIZE + lane_idx
-        for value_idx in cutlass.range_constexpr(_MAX_LAYOUT_REGS):
-            # Seed deterministic per-CTA accumulator values in SMEM. In a real
-            # epilogue, this block would be replaced by tcgen05.mma producing
-            # the same logical tile in TMEM.
-            src_offset = (
-                rank * _S2T_ROWS * _MAX_LAYOUT_REGS + row * _MAX_LAYOUT_REGS + value_idx
-            )
-            value = (src_ptr + src_offset).load()
-            smem_values[row * _MAX_LAYOUT_REGS + value_idx] = value
+    copy_done_mbar = cutlass.Array(cutlass.Int64, 1, space=cutlass.AddressSpace.smem)
+    if tx == 0:
+        prims.mbarrier_init(copy_done_mbar, 1)
+    prims.fence_mbarrier_init()
 
-    prims.barrier_cta_sync(0)
+    src_ptr = src.iterator.raw_ptr()
+    # Each of the 128 threads owns one row of the UTCCP source.
+    row = tx
+    for value_idx in cutlass.range_constexpr(_MAX_LAYOUT_REGS):
+        src_offset = (
+            rank * _S2T_ROWS * _MAX_LAYOUT_REGS + row * _MAX_LAYOUT_REGS + value_idx
+        )
+        value = (src_ptr + src_offset).load()
+        smem_values[row * _MAX_LAYOUT_REGS + value_idx] = value
+
     prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
+    prims.barrier_cta_sync(0)
 
     # Allocate a CTA-private TMEM tile and copy the SMEM seed tile into it with
     # UTCCP. Only one elected thread issues the asynchronous copy instruction.
@@ -252,7 +254,9 @@ def _kernel(
                 group=prims.CTAGroup.CTA_1,
                 multicast=s2t_multicast,
             )
-    prims.tcgen05_wait(prims.Tcgen05Wait.STORE)
+            # tcgen05.wait::st only tracks stores. Signal completion of the
+            # asynchronous copy so every lane can safely load the tile.
+            prims.tcgen05_commit(copy_done_mbar, group=prims.CTAGroup.CTA_1)
 
     rows_per_load = _layout_rows(TMEM_LAYOUT)
     regs_per_row = _layout_regs(TMEM_LAYOUT)
@@ -261,6 +265,9 @@ def _kernel(
     # warp owns this copied tile, so the same warp walks the rows in chunks
     # matching the selected TMEM load layout.
     if warp_idx == 0:
+        while not prims.mbarrier_try_wait_parity(copy_done_mbar, 0):
+            pass
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         for row_block in cutlass.range_constexpr(_TILE_ROWS // rows_per_load):
             row = row_block * rows_per_load + lane_idx
             tile_ptr = prims.TmemAddr.from_row_col(

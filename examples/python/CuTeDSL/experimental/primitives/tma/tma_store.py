@@ -33,15 +33,10 @@ Demonstrates the TMA store path — the reverse of TMA load.  The key API
 sequence that is easy to get wrong:
 
   1. All threads write computed results into shared memory
-  2. ``cutlass.primitives.barrier_cta_sync(0)`` — ensure all thread writes are complete
-  3. ``cutlass.primitives.fence_proxy(ProxyKind.async_shared, space=SharedSpace.shared_cta)``
-     — make generic-proxy (thread) shared-memory writes visible to the
-     async-proxy (TMA engine).  **Without this fence, TMA reads stale data.**
-  4. ``cutlass.primitives.cp_async_bulk_tensor_global_shared_cta(...)`` — elected thread
-     issues TMA store (shared memory → global)
-  5. ``cutlass.primitives.cp_async_bulk_commit_group()`` — group the pending TMA store(s)
-  6. ``cutlass.primitives.cp_async_bulk_wait_group(0)`` — **all 32 threads** wait for
-     completion.  NOT inside ``elect_sync``!
+  2. Each writer calls ``fence_proxy`` to publish its writes to the async proxy.
+  3. ``barrier_cta_sync(0)`` joins all writers before issuing the store.
+  4. One elected thread in warp 0 issues the TMA store.
+  5. Warp 0 commits the group and waits for completion.
 
 The kernel loads a tile via TMA, adds a constant in registers, writes back
 to shared memory, and stores the result to a separate output via TMA store.
@@ -158,32 +153,20 @@ def kernel(
     # ------------------------------------------------------------------
     # Step 3: fence_proxy → TMA store → commit → wait.
     #
-    # This is the critical TMA store sequence:
-    #
-    #   barrier()              — all thread writes to smem_out are done
-    #   fence_proxy(async_shared) — make thread shared-memory writes visible to TMA
-    #   TMA store              — elected thread issues shared-memory → global copy
-    #   commit_group()         — group the TMA store
-    #   wait_group(0)          — ALL 32 threads wait (warp-uniform!)
-    # ------------------------------------------------------------------
+    # Each writer must fence its own stores before joining the issuing warp.
+    prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
     prims.barrier_cta_sync(0)
 
-    dst_ptr = tma_dst_desc.get_ptr()
-
-    # fence_proxy: bridge generic proxy (thread stores) → async proxy (TMA reads)
-    prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
-
-    # TMA store: smem_out -> global dst
-    if prims.elect_sync():
-        prims.cp_async_bulk_tensor_global_shared_cta(
-            dst_ptr,
-            smem_out,
-            (coord_k, coord_m),
-        )
-
-    # Commit + wait: all threads must participate (NOT inside elect_sync!)
-    prims.cp_async_bulk_commit_group()
-    prims.cp_async_bulk_wait_group(0)
+    if warp_idx == 0:
+        dst_ptr = tma_dst_desc.get_ptr()
+        if prims.elect_sync():
+            prims.cp_async_bulk_tensor_global_shared_cta(
+                dst_ptr,
+                smem_out,
+                (coord_k, coord_m),
+            )
+        prims.cp_async_bulk_commit_group()
+        prims.cp_async_bulk_wait_group(0)
 
 
 # ---------------------------------------------------------------------------
