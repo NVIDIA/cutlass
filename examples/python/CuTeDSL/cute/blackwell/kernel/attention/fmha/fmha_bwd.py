@@ -1394,15 +1394,12 @@ class BlackwellFusedMultiHeadAttentionBackward:
             pipeline.PipelineUserType.Producer, self.load_compute_sum_OdO_stage
         )
 
-        # Only the first Q stage also carries K. Register both transfers
-        # with the same arrival before issuing either copy.
-        load_mma_Q_pipeline.producer_acquire(
-            load_mma_Q_producer_state,
-            expected_tx=Int32(self.tma_copy_Q_bytes + self.tma_copy_K_bytes),
-        )
+        load_mma_Q_pipeline.producer_acquire(load_mma_Q_producer_state)
         tma_barrier = load_mma_Q_pipeline.producer_get_barrier(
             load_mma_Q_producer_state
         )
+        with cute.arch.elect_one():
+            cute.arch.mbarrier_expect_tx(tma_barrier, self.tma_copy_K_bytes)
 
         # Load K
         cute.copy(
@@ -1460,15 +1457,12 @@ class BlackwellFusedMultiHeadAttentionBackward:
         load_compute_LSE_pipeline.producer_commit(load_compute_LSE_producer_state)
         load_compute_LSE_producer_state.advance()
 
-        # Only the first dO stage also carries V. Register both transfers
-        # with the same arrival before issuing either copy.
-        load_mma_dO_pipeline.producer_acquire(
-            load_mma_dO_producer_state,
-            expected_tx=Int32(self.tma_copy_dO_bytes + self.tma_copy_V_bytes),
-        )
+        load_mma_dO_pipeline.producer_acquire(load_mma_dO_producer_state)
         tma_barrier = load_mma_dO_pipeline.producer_get_barrier(
             load_mma_dO_producer_state
         )
+        with cute.arch.elect_one():
+            cute.arch.mbarrier_expect_tx(tma_barrier, self.tma_copy_V_bytes)
 
         # Load V
         cute.copy(

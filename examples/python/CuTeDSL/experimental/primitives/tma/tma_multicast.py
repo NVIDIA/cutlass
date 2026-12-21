@@ -179,9 +179,7 @@ def kernel(
             if prims.elect_sync():
                 # txcount = descriptor bytes × cluster_size: each receiving
                 # block contributes one complete_tx worth of bytes.
-                prims.mbarrier_arrive_expect_tx(
-                    mbar, leader_txcount, scope=prims.MemScope.CLUSTER
-                )
+                prims.mbarrier_arrive_expect_tx(mbar, leader_txcount)
             if prims.elect_sync():
                 # Multicast: delivers same tile into each block's shared memory.
                 # group=CTA_2 routes all complete_tx signals to the leader's
@@ -202,7 +200,7 @@ def kernel(
         if warp_idx == 0:
             parity = cutlass.Int32(0)
             while not prims.mbarrier_try_wait_parity(
-                mbar, parity, scope=prims.MBarrierScope.CLUSTER
+                mbar, parity, time_limit=10_000_000
             ):
                 pass
 

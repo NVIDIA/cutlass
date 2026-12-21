@@ -314,7 +314,6 @@ def mbarrier_try_wait_primary(
     mbar_ptr: Pointer,
     phase: Int,
     *,
-    scope: _nvvm.MemScopeKind = _nvvm.MemScopeKind.CTA,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> tuple[Boolean, Boolean] | tuple[Boolean, Boolean, Int32]:
@@ -331,7 +330,6 @@ def mbarrier_try_wait_primary(
     :type mbar_ptr:  Pointer
     :param phase:    The phase to wait for (either 0 or 1)
     :type phase:     Int
-    :param scope:    Use cluster scope when a peer CTA can complete the phase.
     """
     BaseDSL._get_dsl().check_arch(supports_report_valid)
 
@@ -342,7 +340,6 @@ def mbarrier_try_wait_primary(
     results = _nvvm.mbarrier_try_wait(
         mbar_ptr.to_llvm_ptr(loc=loc, ip=ip),
         Int32(phase).ir_value(loc=loc, ip=ip),
-        scope=scope,
         mbarrier_phase=_nvvm.MBarrierPhase.PRIMARY,
         results=[_mbarrier_primary_result_type(has_report)],
         loc=loc,
@@ -357,7 +354,6 @@ def mbarrier_wait_primary(
     mbar_ptr: Pointer,
     phase: Int,
     *,
-    scope: _nvvm.MemScopeKind = _nvvm.MemScopeKind.CTA,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> tuple[Boolean, Boolean] | tuple[Boolean, Boolean, Int32]:
@@ -372,7 +368,6 @@ def mbarrier_wait_primary(
     :type mbar_ptr:  Pointer
     :param phase:    The phase to wait for (either 0 or 1)
     :type phase:     Int
-    :param scope:    Use cluster scope when a peer CTA can complete the phase.
     """
     BaseDSL._get_dsl().check_arch(supports_report_valid)
 
@@ -395,7 +390,6 @@ def mbarrier_wait_primary(
             mbar_ptr.to_llvm_ptr(loc=loc, ip=ip),
             Int32(phase).ir_value(loc=loc, ip=ip),
             ticks=Int32(timeout_ns).ir_value(loc=loc, ip=ip),
-            scope=scope,
             mbarrier_phase=_nvvm.MBarrierPhase.PRIMARY,
             results=[_mbarrier_primary_result_type(has_report)],
             loc=loc,
@@ -415,7 +409,6 @@ def mbarrier_try_wait_conditional(
     mbar_ptr: Pointer,
     phase: Int,
     *,
-    scope: _nvvm.MemScopeKind = _nvvm.MemScopeKind.CTA,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> Boolean:
@@ -429,7 +422,6 @@ def mbarrier_try_wait_conditional(
     :type mbar_ptr:  Pointer
     :param phase:    The phase to wait for (either 0 or 1)
     :type phase:     Int
-    :param scope:    Use cluster scope when a peer CTA can complete the phase.
     :return:         A boolean indicating whether the conditional phase was completed (requires that both phase is complete AND data is valid).
     :rtype:          Boolean
     """
@@ -439,7 +431,6 @@ def mbarrier_try_wait_conditional(
         _nvvm.mbarrier_try_wait(
             mbar_ptr.to_llvm_ptr(loc=loc, ip=ip),
             Int32(phase).ir_value(loc=loc, ip=ip),
-            scope=scope,
             mbarrier_phase=_nvvm.MBarrierPhase.CONDITIONAL,
             loc=loc,
             ip=ip,
@@ -452,7 +443,6 @@ def mbarrier_test_wait_primary(
     mbar_ptr: Pointer,
     phase: Int,
     *,
-    scope: _nvvm.MemScopeKind = _nvvm.MemScopeKind.CTA,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> tuple[Boolean, Boolean]:
@@ -464,7 +454,6 @@ def mbarrier_test_wait_primary(
     :type mbar_ptr:  Pointer
     :param phase:    The phase to wait for (either 0 or 1)
     :type phase:     Int
-    :param scope:    Use cluster scope when a peer CTA can complete the phase.
     :return:         A tuple of booleans, where the first element indicates whether the primary phase was completed and the second element indicates whether the data was "invalid", according to the validatePattern specified by the TMA load operation.
     :rtype:          Tuple[Boolean, Boolean]
     """
@@ -473,7 +462,6 @@ def mbarrier_test_wait_primary(
     results = _nvvm.mbarrier_test_wait(
         mbar_ptr.to_llvm_ptr(loc=loc, ip=ip),
         Int32(phase).ir_value(loc=loc, ip=ip),
-        scope=scope,
         mbarrier_phase=_nvvm.MBarrierPhase.PRIMARY,
         results=[_mbarrier_primary_result_type(has_report=False)],
         loc=loc,
@@ -492,7 +480,6 @@ def mbarrier_wait_conditional(
     mbar_ptr: Pointer,
     phase: Int,
     *,
-    scope: _nvvm.MemScopeKind = _nvvm.MemScopeKind.CTA,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> None:
@@ -504,7 +491,6 @@ def mbarrier_wait_conditional(
     :type mbar_ptr:  Pointer
     :param phase:    The phase to wait for (either 0 or 1)
     :type phase:     Int
-    :param scope:    Use cluster scope when a peer CTA can complete the phase.
     """
     BaseDSL._get_dsl().check_arch(supports_report_valid)
 
@@ -517,7 +503,6 @@ def mbarrier_wait_conditional(
                 mbar_ptr.to_llvm_ptr(loc=loc, ip=ip),
                 Int32(phase).ir_value(loc=loc, ip=ip),
                 ticks=Int32(timeout_ns).ir_value(loc=loc, ip=ip),
-                scope=scope,
                 mbarrier_phase=_nvvm.MBarrierPhase.CONDITIONAL,
                 loc=loc,
                 ip=ip,
@@ -532,7 +517,6 @@ def mbarrier_wait(
     mbar_ptr: Pointer,
     phase: Int,
     *,
-    scope: _nvvm.MemScopeKind = _nvvm.MemScopeKind.CTA,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> None:
@@ -543,35 +527,10 @@ def mbarrier_wait(
     :type mbar_ptr:  Pointer
     :param phase:    The phase to wait for (either 0 or 1)
     :type phase:     Int
-    :param scope:    Use cluster scope when a peer CTA can complete the phase.
     """
     BaseDSL._get_dsl().check_arch(lambda arch: arch >= base_dsl.Arch.sm_90)
 
     timeout_ns = 10_000_000
-
-    # The blocking intrinsic only supports CTA scope. A remote arrival
-    # requires an acquire that includes the issuing CTA on every success path.
-    if _nvvm.MBarrierScopeKind(scope) == _nvvm.MBarrierScopeKind.CLUSTER:
-        done = Boolean(False)
-        loop = while_generate(
-            [done],
-            lambda done: done == False,  # noqa: E712 - emit a DSL comparison
-            loc=loc,
-            ip=ip,
-        )
-        with loop as [done]:  # type: ignore[assignment]
-            done = Boolean(
-                _nvvm.mbarrier_try_wait(
-                    mbar_ptr.to_llvm_ptr(loc=loc, ip=ip),
-                    Int32(phase).ir_value(loc=loc, ip=ip),
-                    ticks=Int32(timeout_ns).ir_value(loc=loc, ip=ip),
-                    scope=scope,
-                    loc=loc,
-                    ip=ip,
-                )
-            )
-            yield_out([done], loc=loc, ip=ip)
-        return
 
     # Using intrinsics is recommended by NVVM compiler for production; the prep
     # pass expands this to an explicit retry loop over nvvm.mbarrier.try_wait.
@@ -589,7 +548,6 @@ def mbarrier_try_wait(
     mbar_ptr: Pointer,
     phase: Int,
     *,
-    scope: _nvvm.MemScopeKind = _nvvm.MemScopeKind.CTA,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> Boolean:
@@ -602,7 +560,6 @@ def mbarrier_try_wait(
     :type mbar_ptr:  Pointer
     :param phase:    The phase to wait for (either 0 or 1)
     :type phase:     Int
-    :param scope:    Use cluster scope when a peer CTA can complete the phase.
     :return:         A boolean value indicating whether the wait operation was successful
     :rtype:          Boolean
     """
@@ -613,7 +570,6 @@ def mbarrier_try_wait(
             mbar_ptr.to_llvm_ptr(loc=loc, ip=ip),
             Int32(phase).ir_value(loc=loc, ip=ip),
             _nvvm.MBarrierWaitKind.TRY,
-            scope=_nvvm.MBarrierScopeKind(scope),
             loc=loc,
             ip=ip,
         )
@@ -625,7 +581,6 @@ def mbarrier_test_wait(
     mbar_ptr: Pointer,
     phase: Int,
     *,
-    scope: _nvvm.MemScopeKind = _nvvm.MemScopeKind.CTA,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> Boolean:
@@ -636,7 +591,6 @@ def mbarrier_test_wait(
     :type mbar_ptr:  Pointer
     :param phase:    The phase to wait for (either 0 or 1)
     :type phase:     Int
-    :param scope:    Use cluster scope when a peer CTA can complete the phase.
     :return:         A boolean value indicating whether the wait operation was successful
     :rtype:          Boolean
     """
@@ -647,7 +601,6 @@ def mbarrier_test_wait(
             mbar_ptr.to_llvm_ptr(loc=loc, ip=ip),
             Int32(phase).ir_value(loc=loc, ip=ip),
             _nvvm.MBarrierWaitKind.TEST,
-            scope=_nvvm.MBarrierScopeKind(scope),
             loc=loc,
             ip=ip,
         )

@@ -27,7 +27,6 @@ from cutlass.cutlass_dsl import (
 )
 import cutlass.cute as cute
 from cutlass._mlir import ir
-from cutlass._mlir.dialects import nvvm as _nvvm
 from cutlass.cute.nvgpu.tcgen05 import find_tmem_tensor_col_offset
 from cutlass.cute.arch import get_max_tmem_alloc_cols, get_min_tmem_alloc_cols
 from cutlass.cute.arch.constants import WARP_SIZE
@@ -679,16 +678,11 @@ class TmemAllocator:
                 cute.arch.mbarrier_arrive(
                     self._two_cta_tmem_dealloc_mbar_ptr,
                     _cta_rank_in_cluster ^ 1,
-                    scope=_nvvm.MemScopeKind.CLUSTER,
                     loc=loc,
                     ip=ip,
                 )
                 cute.arch.mbarrier_wait(
-                    self._two_cta_tmem_dealloc_mbar_ptr,
-                    0,
-                    scope=_nvvm.MemScopeKind.CLUSTER,
-                    loc=loc,
-                    ip=ip,
+                    self._two_cta_tmem_dealloc_mbar_ptr, 0, loc=loc, ip=ip
                 )
             arch = base_dsl.Arch.from_string(self._arch)
             exclusive_threshold = cute.arch.get_tmem_allocation_exclusive_threshold(

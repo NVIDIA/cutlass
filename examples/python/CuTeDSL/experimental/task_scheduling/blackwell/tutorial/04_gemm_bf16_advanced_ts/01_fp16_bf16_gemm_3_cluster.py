@@ -1570,10 +1570,10 @@ def _run_gemm_execution(
         peer_cta_rank = cta_rank_in_cluster ^ 1
 
         peer_mbar = prims.mapa(tmem_dealloc_mbar_ptr, peer_cta_rank)
-        prims.mbarrier_arrive(peer_mbar, count=1, scope=prims.MemScope.CLUSTER)
+        prims.mbarrier_arrive(peer_mbar, count=1, scope=prims.MemScope.CTA)
 
         while not prims.mbarrier_try_wait_parity(
-            tmem_dealloc_mbar_ptr, 0, scope=prims.MBarrierScope.CLUSTER
+            tmem_dealloc_mbar_ptr, 0, time_limit=10000000
         ):
             pass
 

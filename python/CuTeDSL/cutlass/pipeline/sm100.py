@@ -71,7 +71,6 @@ class PipelineTmaUmma(PipelineAsync):
         phase: Literal["", "full", "empty"] = "",
         *,
         defer_init: bool = False,
-        cluster_scope: bool = False,
         loc: Optional[ir.Location] = None,
         ip: Optional[ir.InsertionPoint] = None,
     ) -> SyncObject:
@@ -95,7 +94,6 @@ class PipelineTmaUmma(PipelineAsync):
                 mbarrier_layout=mbarrier_layout,
                 name=full_name,
                 defer_init=defer_init,
-                cluster_scope=cluster_scope,
                 loc=loc,
                 ip=ip,
             )
@@ -296,7 +294,6 @@ class PipelineTmaUmma(PipelineAsync):
             name=name,
             phase="full",
             defer_init=defer_init,
-            cluster_scope=cute.size(cta_layout_vmnk, loc=loc, ip=ip) > 1,
             loc=loc,
             ip=ip,
         )
@@ -307,7 +304,6 @@ class PipelineTmaUmma(PipelineAsync):
             name=name,
             phase="empty",
             defer_init=defer_init,
-            cluster_scope=cute.size(cta_layout_vmnk, loc=loc, ip=ip) > 1,
             loc=loc,
             ip=ip,
         )
@@ -565,7 +561,6 @@ class PipelineAsyncUmma(PipelineAsync):
             name=name,
             phase="full",
             defer_init=defer_init,
-            cluster_scope=cute.size(cta_layout_vmnk, loc=loc, ip=ip) > 1,
             loc=loc,
             ip=ip,
         )
@@ -576,7 +571,6 @@ class PipelineAsyncUmma(PipelineAsync):
             name=name,
             phase="empty",
             defer_init=defer_init,
-            cluster_scope=cute.size(cta_layout_vmnk, loc=loc, ip=ip) > 1,
             loc=loc,
             ip=ip,
         )
@@ -757,7 +751,6 @@ class PipelineUmmaAsync(PipelineAsync):
             name=name,
             phase="full",
             defer_init=defer_init,
-            cluster_scope=cute.size(cta_layout_vmnk, loc=loc, ip=ip) > 1,
             loc=loc,
             ip=ip,
         )
@@ -768,7 +761,6 @@ class PipelineUmmaAsync(PipelineAsync):
             name=name,
             phase="empty",
             defer_init=defer_init,
-            cluster_scope=cute.size(cta_layout_vmnk, loc=loc, ip=ip) > 1,
             loc=loc,
             ip=ip,
         )
@@ -971,7 +963,6 @@ class PipelineClcFetchAsync(PipelineAsync):
             name=name,
             phase="full",
             defer_init=defer_init,
-            cluster_scope=cute.size(cta_layout_vmnk) > 1,
         )
         sync_object_empty = PipelineTmaUmma._make_sync_object(
             barrier_storage.align(min_align=8) + offset_empty,
@@ -980,7 +971,6 @@ class PipelineClcFetchAsync(PipelineAsync):
             name=name,
             phase="empty",
             defer_init=defer_init,
-            cluster_scope=cute.size(cta_layout_vmnk) > 1,
         )
 
         if name:
@@ -1336,7 +1326,6 @@ class PipelineTmaMultiConsumersAsync(PipelineAsync):
             mbarrier_layout=full_barrier_layout,
             name=name,
             phase="full",
-            cluster_scope=cute.size(cta_layout_vmnk) > 1,
         )
         sync_object_empty = PipelineTmaUmma._make_sync_object(
             barrier_storage.align(min_align=8) + num_stages,
@@ -1344,7 +1333,6 @@ class PipelineTmaMultiConsumersAsync(PipelineAsync):
             consumer,
             name=name,
             phase="empty",
-            cluster_scope=cute.size(cta_layout_vmnk) > 1,
         )
 
         if name:

@@ -138,7 +138,6 @@ class PipelineAsync:
         name: str = "",
         phase: Literal["", "full", "empty"] = "",
         defer_init: bool = False,
-        cluster_scope: bool = False,
     ) -> SyncObject:
         """
         Returns a SyncObject corresponding to an agent's PipelineOp.
@@ -157,7 +156,6 @@ class PipelineAsync:
                 tx_count=tx_count,
                 name=full_name,
                 defer_init=defer_init,
-                cluster_scope=cluster_scope,
             )
         elif agent[0] is PipelineOp.TmaStore:
             # Path taken for AsyncTmaStore
@@ -685,7 +683,6 @@ class PipelineTmaAsync(PipelineAsync):
             name=name,
             phase="full",
             defer_init=defer_init,
-            cluster_scope=cute.size(cta_layout_vmnk) > 1,
         )
         sync_object_empty = PipelineAsync._make_sync_object(
             barrier_storage.align(min_align=8) + offset_empty,
@@ -694,7 +691,6 @@ class PipelineTmaAsync(PipelineAsync):
             name=name,
             phase="empty",
             defer_init=defer_init,
-            cluster_scope=cute.size(cta_layout_vmnk) > 1,
         )
 
         if name:

@@ -220,7 +220,7 @@ def kernel(
 
         for k_tile_idx in range(num_k_tiles):
             while not prims.mbarrier_try_wait_parity(
-                ab_empty_mbar, tma_empty_phase, scope=prims.MBarrierScope.CLUSTER
+                ab_empty_mbar, tma_empty_phase, time_limit=10_000_000
             ):
                 pass
             tma_empty_phase = tma_empty_phase ^ cutlass.Int32(1)
@@ -230,9 +230,7 @@ def kernel(
 
             if is_group_leader:
                 if prims.elect_sync():
-                    prims.mbarrier_arrive_expect_tx(
-                        ab_full_mbar, pair_leader_txcount, scope=prims.MemScope.CLUSTER
-                    )
+                    prims.mbarrier_arrive_expect_tx(ab_full_mbar, pair_leader_txcount)
 
             if prims.elect_sync():
                 prims.cp_async_bulk_tensor_shared_cluster_global(
@@ -257,7 +255,7 @@ def kernel(
 
             if is_group_leader:
                 while not prims.mbarrier_try_wait_parity(
-                    ab_full_mbar, tma_full_phase, scope=prims.MBarrierScope.CLUSTER
+                    ab_full_mbar, tma_full_phase, time_limit=10_000_000
                 ):
                     pass
 
@@ -299,7 +297,7 @@ def kernel(
     # barrier before the pair leader MMA warp starts the next work tile.
     prims.barrier_cta_sync(0)
     while not prims.mbarrier_try_wait_parity(
-        acc_done_mbar, cutlass.Int32(0), scope=prims.MBarrierScope.CLUSTER
+        acc_done_mbar, cutlass.Int32(0), time_limit=10_000_000
     ):
         pass
 
