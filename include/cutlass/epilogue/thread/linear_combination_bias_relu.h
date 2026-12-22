@@ -501,9 +501,8 @@ public:
     }
 
     if (k_partition != k_partition_count - 1) {
-      // set to NaN to make ReLU no-op for all except last k partitions
-      int64_t allones = -1;
-      threshold_ = reinterpret_cast<ElementZ const &>(allones);
+      // Make ReLU a no-op for all except the last k partition
+      threshold_ = platform::identity_for_maximum<ElementZ>();
     }
   }
 
