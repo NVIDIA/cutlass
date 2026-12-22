@@ -1262,6 +1262,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                     )
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
+            # PV releases its P stage with an asynchronous MMA commit.
+            p_mma_pipeline.producer_tail(p_mma_producer_state)
             p_cor_pipeline.producer_tail(p_cor_producer_state)
 
         # ///////////////////////////////////////////////////////////////////////////////
@@ -2561,13 +2563,15 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         # if warps in N is 2, reduce row_max across warps (0, 1) and (2, 3)
         if cutlass.const_expr(self.warps_in_n == 2):
             common_params.smem_exchange[tidx] = row_max_new
-            self.softmax_exchange_sync_bar.wait()
+            self.softmax_exchange_sync_bar.wait_unaligned()
             row_max_new = cute.arch.fmax(
                 row_max_new,
                 common_params.smem_exchange[
                     (tidx + 64) % (self.num_compute_warps * self.threads_per_warp)
                 ],
             )
+            # Finish the peer reads before the next tile reuses these slots.
+            self.softmax_exchange_sync_bar.wait_unaligned()
 
         # find correction factor
         correction_factor = cute.math.exp2(
@@ -2939,7 +2943,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         # exchange row_sum between warps (0, 1) and (2, 3)
         if cutlass.const_expr(self.warps_in_n == 2):
             common_params.smem_exchange[tidx] = row_sum
-            self.epilogue_exchange_sync_bar.wait()
+            self.epilogue_exchange_sync_bar.wait_unaligned()
             # (64, 2)
             row_sum = (
                 row_sum
@@ -2947,6 +2951,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                     (tidx + 64) % (self.num_compute_warps * self.threads_per_warp)
                 ]
             )
+            # Finish the peer reads before the next tile reuses these slots.
+            self.epilogue_exchange_sync_bar.wait_unaligned()
         # mma_o pipeline consumer wait
         for iter_n in cutlass.range_constexpr(self.iterations_pv_n):
             common_params.mma_o_pipeline.consumer_wait(mma_o_consumer_state)

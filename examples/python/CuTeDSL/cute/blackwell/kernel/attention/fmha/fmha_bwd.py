@@ -39,6 +39,7 @@ import cuda.bindings.driver as cuda
 
 import cutlass
 import cutlass.cute as cute
+from cutlass.experimental import primitives as prims
 import cutlass.cute.testing as testing
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.common import OperandMajorMode
@@ -194,7 +195,8 @@ class BlackwellFusedMultiHeadAttentionBackward:
         )
         self.epilogue_sync_barrier = pipeline.NamedBarrier(
             barrier_id=4,
-            num_threads=self.num_compute_warps * self.threads_per_warp,
+            num_threads=(self.num_compute_warps + self.num_reduce_warps + 1)
+            * self.threads_per_warp,
         )
         self.reduce_sync_barrier = pipeline.NamedBarrier(
             barrier_id=5,
@@ -1141,6 +1143,8 @@ class BlackwellFusedMultiHeadAttentionBackward:
                         mma_compute_dKdV_pipeline,
                     ),
                 )
+                # Publish the allocation pointer to the warp that frees TMEM.
+                self.epilogue_sync_barrier.arrive_unaligned()
 
             # ///////////////////////////////////////////////////////////////////////////////
             #  Compute
@@ -1184,7 +1188,7 @@ class BlackwellFusedMultiHeadAttentionBackward:
                     ),
                 )
 
-                self.epilogue_sync_barrier.arrive_and_wait()
+                self.epilogue_sync_barrier.wait_unaligned()
 
                 if warp_idx % self.num_compute_warps == 0:
                     tmem_ptr = cute.arch.retrieve_tmem_ptr(
@@ -1215,6 +1219,9 @@ class BlackwellFusedMultiHeadAttentionBackward:
                     trip_end,
                     (mma_reduce_dQ_pipeline, reduce_tma_store_pipeline),
                 )
+                # The compute warp frees the entire TMEM allocation, including
+                # dQ. Signal it only after the final reduction loads complete.
+                self.epilogue_sync_barrier.arrive_unaligned()
 
             else:
                 cute.arch.setmaxregister_decrease(self.num_regs_empty)
@@ -1618,29 +1625,33 @@ class BlackwellFusedMultiHeadAttentionBackward:
             iter_count -= 1
             iter_index += 1
 
+        # The LSE and sum_OdO copies use separate cp.async completion barriers.
+        load_compute_LSE_pipeline.producer_tail(load_compute_LSE_producer_state)
+        load_compute_sum_OdO_pipeline.producer_tail(load_compute_sum_OdO_producer_state)
+
     @cute.jit
     def load_reduce_tma_sync_arrive(self, phase: Int32):
         phase_mod = phase % 4
         if phase_mod == 0:
-            self.load_reduce_tma_sync_barrier_0.arrive()
+            self.load_reduce_tma_sync_barrier_0.arrive_unaligned()
         elif phase_mod == 1:
-            self.load_reduce_tma_sync_barrier_1.arrive()
+            self.load_reduce_tma_sync_barrier_1.arrive_unaligned()
         elif phase_mod == 2:
-            self.load_reduce_tma_sync_barrier_2.arrive()
+            self.load_reduce_tma_sync_barrier_2.arrive_unaligned()
         else:
-            self.load_reduce_tma_sync_barrier_3.arrive()
+            self.load_reduce_tma_sync_barrier_3.arrive_unaligned()
 
     @cute.jit
     def load_reduce_tma_sync_wait(self, phase: Int32):
         phase_mod = phase % 4
         if phase_mod == 0:
-            self.load_reduce_tma_sync_barrier_0.arrive_and_wait()
+            self.load_reduce_tma_sync_barrier_0.wait_unaligned()
         elif phase_mod == 1:
-            self.load_reduce_tma_sync_barrier_1.arrive_and_wait()
+            self.load_reduce_tma_sync_barrier_1.wait_unaligned()
         elif phase_mod == 2:
-            self.load_reduce_tma_sync_barrier_2.arrive_and_wait()
+            self.load_reduce_tma_sync_barrier_2.wait_unaligned()
         else:
-            self.load_reduce_tma_sync_barrier_3.arrive_and_wait()
+            self.load_reduce_tma_sync_barrier_3.wait_unaligned()
 
     @cute.jit
     def mma(
@@ -1683,7 +1694,7 @@ class BlackwellFusedMultiHeadAttentionBackward:
         # Alloc tmem buffer
         tmem_alloc_cols = cutlass.Int32(self.tmem_alloc_cols)
         cute.arch.alloc_tmem(tmem_alloc_cols, tmem_holding_buf)
-        self.tmem_alloc_barrier.arrive_and_wait()
+        self.tmem_alloc_barrier.wait_unaligned()
         load_mma_Q_consumer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Consumer, self.load_mma_Q_stage
         )
@@ -1713,6 +1724,7 @@ class BlackwellFusedMultiHeadAttentionBackward:
 
         load_mma_Q_pipeline.consumer_wait(load_mma_Q_consumer_state)
         mma_compute_S_pipeline.producer_acquire(mma_compute_S_producer_state)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
         # S = K * Q
         KQ_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
@@ -1731,9 +1743,9 @@ class BlackwellFusedMultiHeadAttentionBackward:
         mma_compute_S_producer_state.advance()
 
         load_mma_dO_pipeline.consumer_wait(load_mma_dO_consumer_state)
-
         mma_compute_dP_pipeline.producer_acquire(mma_compute_dP_producer_state)
         mma_reduce_dQ_pipeline.producer_acquire(mma_reduce_dQ_producer_state)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
         # dP = V * dO
         VdO_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
@@ -1751,6 +1763,7 @@ class BlackwellFusedMultiHeadAttentionBackward:
         mma_compute_dP_producer_state.advance()
 
         compute_mma_P_pipeline.consumer_wait(compute_mma_P_consumer_state)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
         # dV = P * dO
         for k_block in cutlass.range(0, cute.size(tdVrP, mode=[2]), unroll_full=True):
@@ -1774,6 +1787,7 @@ class BlackwellFusedMultiHeadAttentionBackward:
         while iter_count > 0:
             load_mma_Q_pipeline.consumer_wait(load_mma_Q_consumer_state)
             mma_compute_S_pipeline.producer_acquire(mma_compute_S_producer_state)
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
             # S = K * Q
             KQ_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
@@ -1797,6 +1811,7 @@ class BlackwellFusedMultiHeadAttentionBackward:
 
             # We need to acquire dP here, because tmem dQ == tmem dP
             mma_compute_dP_pipeline.producer_acquire(mma_compute_dP_producer_state)
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
             # dQ = dS * K
             dSK_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
@@ -1847,6 +1862,7 @@ class BlackwellFusedMultiHeadAttentionBackward:
             # We grab dQ here, because in tmem dQ == dP
             mma_reduce_dQ_pipeline.producer_acquire(mma_reduce_dQ_producer_state)
             load_mma_dO_pipeline.consumer_wait(load_mma_dO_consumer_state)
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
             # dP = V * dO
             VdO_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
@@ -1866,6 +1882,7 @@ class BlackwellFusedMultiHeadAttentionBackward:
             mma_compute_dP_producer_state.advance()
 
             compute_mma_P_pipeline.consumer_wait(compute_mma_P_consumer_state)
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
             # dV = P * dO
             for k_block in cutlass.range(
@@ -1896,6 +1913,7 @@ class BlackwellFusedMultiHeadAttentionBackward:
         mma_compute_dKdV_pipeline.producer_acquire(mma_compute_dKdV_producer_state)
 
         compute_mma_dS_pipeline.consumer_wait(compute_mma_dS_consumer_state)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
         # dK = dS * Q
         for k_block in cutlass.range(0, cute.size(tdKrdST, mode=[2]), unroll_full=True):
@@ -2074,9 +2092,9 @@ class BlackwellFusedMultiHeadAttentionBackward:
         )
 
         while iter_count > 0:
-            # Wait for S and P
+            # Wait for S
             mma_compute_S_pipeline.consumer_wait(mma_compute_S_consumer_state)
-            compute_mma_P_pipeline.producer_acquire(compute_mma_P_producer_state)
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             # Wait for LSE
             load_compute_LSE_pipeline.consumer_wait(load_compute_LSE_consumer_state)
 
@@ -2142,17 +2160,23 @@ class BlackwellFusedMultiHeadAttentionBackward:
             )
 
             cute.arch.fence_view_async_tmem_load()
-            self.compute_sync_barrier.arrive_and_wait()
+            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
+            self.compute_sync_barrier.wait_unaligned()
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
             cute.copy(tiled_r2t, tRT_rST_reshaped, tRT_tP)
 
             cute.arch.fence_view_async_tmem_store()
+            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
 
             # Notify for P
             compute_mma_P_pipeline.producer_commit(compute_mma_P_producer_state)
             compute_mma_P_producer_state.advance()
 
-            # Release S
+            # P aliases S in TMEM. Wait for the dV MMA to finish reading P
+            # before allowing the next KQ MMA to overwrite S. Both pipelines
+            # have one stage, so this also acquires P for the next iteration.
+            compute_mma_P_pipeline.producer_acquire(compute_mma_P_producer_state)
             mma_compute_S_pipeline.consumer_release(mma_compute_S_consumer_state)
             mma_compute_S_consumer_state.advance()
 
@@ -2169,6 +2193,7 @@ class BlackwellFusedMultiHeadAttentionBackward:
 
             # Wait for dS
             compute_mma_dS_pipeline.producer_acquire(compute_mma_dS_producer_state)
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
             # Compute dS = dsoftmax(P, dP, sum_OdO)
             cute.copy(tiled_t2r, tTR_tdPT, tTR_rdPT)
@@ -2195,6 +2220,7 @@ class BlackwellFusedMultiHeadAttentionBackward:
 
             # Release dP
             cute.arch.fence_view_async_tmem_load()
+            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
             mma_compute_dP_pipeline.consumer_release(mma_compute_dP_consumer_state)
             mma_compute_dP_consumer_state.advance()
 
@@ -2306,6 +2332,7 @@ class BlackwellFusedMultiHeadAttentionBackward:
         load_reduce_tma_sync_phase = Int32(0)
         while iter_count > 0:
             mma_reduce_dQ_pipeline.consumer_wait(mma_reduce_dQ_consumer_state)
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
             tTR_rdQ = cute.make_rmem_tensor(tTR_cdQ.shape, self.acc_dtype)
 
@@ -2313,6 +2340,7 @@ class BlackwellFusedMultiHeadAttentionBackward:
             cute.copy(tiled_t2r, tTR_tdQ, tTR_rdQ)
 
             cute.arch.fence_view_async_tmem_load()
+            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
 
             mma_reduce_dQ_pipeline.consumer_release(mma_reduce_dQ_consumer_state)
             mma_reduce_dQ_consumer_state.advance()
@@ -2322,7 +2350,7 @@ class BlackwellFusedMultiHeadAttentionBackward:
                 if warp_idx == 0:
                     reduce_tma_store_pipeline.producer_acquire()
                 # Wait in all threads for the acquire to complete
-                self.reduce_sync_barrier.arrive_and_wait()
+                self.reduce_sync_barrier.wait_unaligned()
 
                 cute.autovec_copy(
                     tTR_rdQ[None, None, i],
@@ -2334,7 +2362,7 @@ class BlackwellFusedMultiHeadAttentionBackward:
                     "async.shared",
                     space="cta",
                 )
-                self.reduce_sync_barrier.arrive_and_wait()
+                self.reduce_sync_barrier.wait_unaligned()
 
                 if warp_idx == 0:
                     if iter_count > 1 and i == 0:
@@ -2532,6 +2560,7 @@ class BlackwellFusedMultiHeadAttentionBackward:
         tTR_tdV = self.split_wg(tTR_tdV, num_warp_groups, wg_idx)
 
         mma_compute_dKdV_pipeline.consumer_wait(mma_compute_dKdV_consumer_state)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
         # Load tdVtdV
         cute.copy(tiled_t2r_dV, tTR_tdV, tTR_rdV)
@@ -2540,11 +2569,13 @@ class BlackwellFusedMultiHeadAttentionBackward:
         self.store(tTR_gdV, tTR_rdV, tTR_cdV, (K, D))
 
         cute.arch.fence_view_async_tmem_load()
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
 
         mma_compute_dKdV_pipeline.consumer_release(mma_compute_dKdV_consumer_state)
         mma_compute_dKdV_consumer_state.advance()
 
         mma_compute_dKdV_pipeline.consumer_wait(mma_compute_dKdV_consumer_state)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
         # Load tdKtdK
         cute.copy(tiled_t2r_dK, tTR_tdK, tTR_rdK)
@@ -2556,6 +2587,7 @@ class BlackwellFusedMultiHeadAttentionBackward:
         self.store(tTR_gdK, tTR_rdK, tTR_cdK, (K, D))
 
         cute.arch.fence_view_async_tmem_load()
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
         mma_compute_dKdV_pipeline.consumer_release(mma_compute_dKdV_consumer_state)
         mma_compute_dKdV_consumer_state.advance()
 

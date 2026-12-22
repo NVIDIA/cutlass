@@ -669,14 +669,16 @@ class MixedInputPersistentDenseGemmKernel:
                         copy_atom_a=None,
                     )
 
-                    a_load2trans_pipeline.consumer_release(a_load2trans_consumer_state)
-                    a_load2trans_consumer_state.advance()
-                    # Make the generic-proxy SMEM stores of transformed A visible
-                    # to the async proxy (UMMA) before releasing the consumer.
+                    # Order each lane's quantized A reads before TMA refill and
+                    # its transformed A writes before UMMA. Only signaling lanes
+                    # release the input stage, so first join the whole warp.
                     primitives.fence_proxy(
                         kind=primitives.Proxy.ASYNC_SHARED,
                         space=primitives.SharedSpace.shared_cta,
                     )
+                    cute.arch.sync_warp()
+                    a_load2trans_pipeline.consumer_release(a_load2trans_consumer_state)
+                    a_load2trans_consumer_state.advance()
                     trans2mma_pipeline.producer_commit(trans2mma_producer_state)
                     trans2mma_producer_state.advance()
                 # Advance to next tile

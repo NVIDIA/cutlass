@@ -845,6 +845,7 @@ class Sm120BlockScaledGemmKernelPingpong:
                             # nonblocking peek lets the prefetched k_block_next-1
                             # MMA below overlap with the wait when the producer
                             # is already ahead.
+                            cute.arch.fence_view_async_shared()
                             consumer_release(raw_pipe, consumer_state)
                             consumer_state = pipeline_advance_iterator(
                                 raw_pipe, consumer_state
@@ -914,6 +915,7 @@ class Sm120BlockScaledGemmKernelPingpong:
                     if k_block_idx == num_k_blocks - 1:
                         # Release the final stage. No wait -- this was the last k_tile
                         # for this tile.
+                        cute.arch.fence_view_async_shared()
                         consumer_release(raw_pipe, consumer_state)
                         consumer_state = pipeline_advance_iterator(
                             raw_pipe, consumer_state

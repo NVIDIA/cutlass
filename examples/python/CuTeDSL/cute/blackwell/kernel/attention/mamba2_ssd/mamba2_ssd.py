@@ -1737,6 +1737,8 @@ class SSDKernel:
                     )
 
                     # Async arrive B/Delta/B_TMEM buffer empty/empty/full
+                    # Join all readers before the signaling lane releases this stage.
+                    cute.arch.sync_warp()
                     b_pipeline.consumer_release(
                         b_consumer_state, pipeline.PipelineOp.AsyncThread
                     )
@@ -1993,6 +1995,9 @@ class SSDKernel:
 
                     # Async arrive Delta/INTRA1_ACC buffer empty
                     intra1_acc_pipeline.consumer_release(intra1_acc_consumer_state)
+                    # TMA can refill these buffers as soon as the stage is released.
+                    cute.arch.fence_view_async_shared()
+                    cute.arch.sync_warp()
                     deltas_pipeline.consumer_release(deltas_consumer_state)
 
                     cute.arch.fence_view_async_tmem_store()

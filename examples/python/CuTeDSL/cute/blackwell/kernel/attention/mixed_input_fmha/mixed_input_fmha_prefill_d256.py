@@ -37,6 +37,7 @@ import torch
 
 import cutlass
 import cutlass.cute as cute
+from cutlass.experimental import primitives as prims
 import cutlass.cute.nvgpu.tcgen05 as tcgen05
 import cutlass.utils as utils
 import cutlass.pipeline as pipeline
@@ -1416,6 +1417,7 @@ class MixedInputFusedMultiHeadAttentionPrefillD256:
         thread_idx = tidx % (self.threads_per_warp * len(self.softmax_warp_ids))
 
         stats_handle = s_corr_consumer.wait_and_advance()
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         tStS_slice = tStS[(None, None), 0, 0, stats_handle.index]
         tScS_slice = tScS[(None, None), 0, 0]
         stats_layout = cute.composition(
@@ -1440,11 +1442,14 @@ class MixedInputFusedMultiHeadAttentionPrefillD256:
             tTMEM_LOADcStats.shape, self.qk_acc_dtype
         )
         cute.copy(tiled_tmem_load_stats, tTMEM_LOADtStats, tTMEM_LOADrStats)
+        cute.arch.fence_view_async_tmem_load()
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
 
         scale = scale_softmax_log2 * (tTMEM_LOADrStats[0] - tTMEM_LOADrStats[1])
         scale = cute.math.exp2(scale, fastmath=True)
         stats_handle.release()
         o_handle = mma_o_consumer.wait_and_advance()
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         for iter in cutlass.range(self.iterations_pv, unroll_full=True):
             tOtO = tOtO_staged[(None, None), 0, 0, iter]
             cO = cO_staged[None, None, iter]
@@ -1476,10 +1481,12 @@ class MixedInputFusedMultiHeadAttentionPrefillD256:
             )
             tTMEM_LOADtO_0 = tTMEM_LOADtO[None, 0, 0]
             cute.copy(tmem_tiled_load, tTMEM_LOADtO_0, tTMrO[None, 0])
+            cute.arch.fence_view_async_tmem_load()
             iter_num = cute.size(tTMEM_LOADtO, mode=[1])
             for i in cutlass.range(1, iter_num, unroll_full=True):
                 tTMEM_LOADtO_i = tTMEM_LOADtO[None, i, 0]
                 cute.copy(tmem_tiled_load, tTMEM_LOADtO_i, tTMrO[None, i % 2])
+                cute.arch.fence_view_async_tmem_load()
                 for j in cutlass.range(
                     cute.size(tTMrO, mode=[0]), unroll_full=True, vectorize=True
                 ):
@@ -1499,6 +1506,7 @@ class MixedInputFusedMultiHeadAttentionPrefillD256:
                 tTMEM_STOREtO[None, iter_num - 1, 0],
             )
         cute.arch.fence_view_async_tmem_store()
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
         o_handle.release()
         return mma_o_consumer, s_corr_consumer
 
@@ -1521,6 +1529,7 @@ class MixedInputFusedMultiHeadAttentionPrefillD256:
         sum_handle.release()
         scale = scale_output / row_sum
         o_handle = mma_o_consumer.wait_and_advance()
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         for iter in cutlass.range(self.iterations_pv):
             gO = gO_staged[None, None, iter]
             cO = cO_staged[None, None, iter]
@@ -1555,6 +1564,8 @@ class MixedInputFusedMultiHeadAttentionPrefillD256:
                 tSMrO.store(o_vec.to(self.o_dtype))
                 if cute.elem_less(tTMEM_LOADcO_i[0][0], seqlen_q):
                     cute.autovec_copy(tSMrO, tTMEM_LOADgO_i)
+        cute.arch.fence_view_async_tmem_load()
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
         o_handle.release()
         return mma_o_consumer, sum_consumer
 

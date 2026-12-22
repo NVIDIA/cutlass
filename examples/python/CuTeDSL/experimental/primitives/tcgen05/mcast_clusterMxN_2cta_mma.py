@@ -142,6 +142,8 @@ def kernel(
             prims.mbarrier_init(acc_done_mbar, 1)
     prims.fence_mbarrier_init()
     prims.barrier_cluster_arrive_relaxed()
+    # Both CTAs must be live before the paired TMEM allocation.
+    prims.barrier_cluster_wait()
 
     # Dense CTA_2 tcgen05 allocates a 512-column TMEM block.  The instruction
     # descriptor's n_dim selects the active columns for this pair tile.
@@ -149,7 +151,6 @@ def kernel(
     if warp_idx == 0:
         prims.tcgen05_alloc(tmem_ptr_i32, NUM_TMEM_COLS, group="cta_2")
 
-    prims.barrier_cluster_wait()
     prims.barrier_cta_sync(0)
     tmem_ptr = cutlass.inttoptr(tmem_ptr_i32.load(), 6, cutlass.Float32)
     if warp_idx == 0:
@@ -258,6 +259,7 @@ def kernel(
                 ):
                     pass
 
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 num_k_blocks: cutlass.Constexpr[int] = K_TILE // MMA_K_GRANULE
                 for k_block_idx in cutlass.range_constexpr(num_k_blocks):
                     offset_bytes: cutlass.Constexpr[int] = (
@@ -299,6 +301,7 @@ def kernel(
     ):
         pass
 
+    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
     tmem_raw_addr = tmem_ptr_i32.load()
     base_col_id = tmem_raw_addr & cutlass.Int32(0xFFFF)
     base_row_id = tmem_raw_addr >> cutlass.Int32(16)
