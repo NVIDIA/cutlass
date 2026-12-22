@@ -38,9 +38,11 @@
 #
 
 ###############################################################################
-# Example usage:
-# generator.py --operations all --generator-target kernel_listing \
-# --architectures "70;75;80" --kernels "*" --disable-cutlass-package-imports
+# Example usage from the repository root:
+# mkdir -p build/testlist
+# python3 python/cutlass_library/generator.py --operations gemm \
+#   --generator-target kernel_testlist_l0 --architectures 100a --cuda-version 12.8 \
+#   --curr-build-dir build/testlist --disable-cutlass-package-imports
 ###############################################################################
 
 import collections
