@@ -932,10 +932,13 @@ class GroupedGemmKernel:
             sched_pipeline.producer_commit(sched_producer_state)
             sched_producer_state.advance()
 
-            # Iterate remaining tiles starting from the first advance
-            work_tile_info = scheduler.advance_to_next_work()
+            # Publish every following work_tile_info, the first invalid one
+            # (expert_idx = -1) included: it makes the consumers exit. Each entry
+            # is followed by advance(), so producer_tail gets the next-buffer state.
             while work_tile_info.is_valid_tile:
-                ext.prefetch_for_expert(work_tile_info.expert_idx)
+                work_tile_info = scheduler.advance_to_next_work()
+                if work_tile_info.is_valid_tile:
+                    ext.prefetch_for_expert(work_tile_info.expert_idx)
                 sched_pipeline.producer_acquire(sched_producer_state)
                 rmem = work_tile_info.to_rmem_tensor()
                 cute.copy(
@@ -946,22 +949,6 @@ class GroupedGemmKernel:
                 cute.arch.fence_proxy("async.shared", space="cta")
                 sched_pipeline.producer_commit(sched_producer_state)
                 sched_producer_state.advance()
-
-                work_tile_info = scheduler.advance_to_next_work()
-
-            # Write invalid sentinel (expert_idx = -1) so consumers exit
-            sched_pipeline.producer_acquire(sched_producer_state)
-            sentinel = MoEWorkTileInfo(
-                cutlass.Int32(-1), cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0)
-            )
-            rmem = sentinel.to_rmem_tensor()
-            cute.copy(
-                sched_copy_atom,
-                rmem,
-                sched_buf_tensor[(None, sched_producer_state.index)],
-            )
-            cute.arch.fence_proxy("async.shared", space="cta")
-            sched_pipeline.producer_commit(sched_producer_state)
 
             sched_pipeline.producer_tail(sched_producer_state)
 
