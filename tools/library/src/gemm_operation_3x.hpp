@@ -191,18 +191,12 @@ private:
   // mutable because it needs to be set in initialize (see comment in initialize)
   mutable int max_active_clusters{};
 
-protected:
-
-  /// Constructs the arguments structure given the configuration and arguments
-  static Status construct_arguments_(
-      OperatorArguments &operator_args, GemmUniversalConfiguration const *configuration) {
-    // NOTE: GemmUniversalConfiguration does not contain problem shapes or batch strides
-    // Do nothing here and construct kernel arguments in update_arguments_ instead
-    // We also cannot construct TMA descriptors without all the arguments available
-
-    operator_args.mode = configuration->mode;
-    return Status::kSuccess;
+  static GemmUniversalMode get_mode_(void const *configuration_ptr) {
+    auto configuration = static_cast<GemmUniversalConfiguration const *>(configuration_ptr);
+    return configuration ? configuration->mode : GemmUniversalMode::kGemm;
   }
+
+protected:
 
   template<class FusionArgs, class = void>
   struct UpdateFusionArgs {
@@ -350,7 +344,20 @@ protected:
   Status update_arguments_(
     OperatorArguments& operator_args,
     GemmUniversalArguments const* arguments,
+    GemmUniversalMode mode,
     cudaStream_t stream = nullptr) const {
+    operator_args.mode = mode;
+    // In kGemm, batch_count specifies K partitions of a single output matrix.
+    bool const split_k = mode == GemmUniversalMode::kGemm && arguments->batch_count > 1;
+    int const batch_count = split_k ? 1 : arguments->batch_count;
+    using Scheduler = typename Operator::GemmKernel::TileSchedulerTag;
+    if constexpr (std::is_same_v<Scheduler, cutlass::gemm::StreamKScheduler>) {
+      operator_args.scheduler.splits = split_k ? arguments->batch_count : arguments->split_k_slices;
+    }
+    else if (split_k) {
+      return Status::kErrorNotSupported;
+    }
+
     Status status = Status::kSuccess;
 
     status = UpdateFusionArgs<decltype(operator_args.epilogue.thread)>::update_(
@@ -364,7 +371,7 @@ protected:
       arguments->problem_size.m(),
       arguments->problem_size.n(),
       arguments->problem_size.k(),
-      arguments->batch_count);
+      batch_count);
 
     // update arguments
 
@@ -430,7 +437,7 @@ protected:
       const int problem_m = arguments->problem_size.m();
       const int problem_n = arguments->problem_size.n();
       const int problem_k = arguments->problem_size.k();
-      const int options_l = arguments->batch_count;
+      const int options_l = batch_count;
 
       constexpr Sm90MixedInputWiderOperand wider_operand =
         (cutlass::sizeof_bits<ElementA>::value > cutlass::sizeof_bits<ElementB>::value) ?
@@ -608,10 +615,6 @@ protected:
       }
     }
 
-    if constexpr (std::is_same_v<typename Operator::GemmKernel::TileSchedulerTag, cutlass::gemm::StreamKScheduler>) {
-      operator_args.scheduler.splits = arguments->split_k_slices;
-    }
-
     if constexpr (Operator::ArchTag::kMinComputeCapability >= 100) {
       operator_args.hw_info.cluster_shape = dim3(
         arguments->cluster_shape.m(),
@@ -629,12 +632,12 @@ public:
 
   /// Returns success if the operation can proceed
   Status can_implement(
-      [[maybe_unused]] void const *configuration_ptr, void const *arguments_ptr) const override {
+      void const *configuration_ptr, void const *arguments_ptr) const override {
     GemmUniversalArguments const *arguments =
       static_cast<GemmUniversalArguments const *>(arguments_ptr);
     OperatorArguments args;
 
-    auto status = update_arguments_(args, arguments);
+    auto status = update_arguments_(args, arguments, get_mode_(configuration_ptr));
     if (status != Status::kSuccess) {
       return status;
     }
@@ -647,7 +650,7 @@ public:
 
   /// Gets the host-side workspace
   uint64_t get_host_workspace_size(void const *configuration) const override {
-    return sizeof(Operator);
+    return sizeof(GemmUniversalMode);
   }
 
   /// Gets the device-side workspace
@@ -656,7 +659,9 @@ public:
 
     OperatorArguments args;
     auto status = update_arguments_(
-      args, static_cast<GemmUniversalArguments const *>(arguments_ptr));
+      args,
+      static_cast<GemmUniversalArguments const *>(arguments_ptr),
+      get_mode_(configuration_ptr));
     if (status != Status::kSuccess) {
       return 0;
     }
@@ -686,7 +691,8 @@ public:
         threads_per_block,
         kernel_ptr);
     }
-    Operator *op = new (host_workspace) Operator;
+    // Only the mode must survive until run(), which receives no configuration.
+    new (host_workspace) GemmUniversalMode(get_mode_(configuration_ptr));
     return Status::kSuccess;
   }
 
@@ -698,16 +704,16 @@ public:
       cudaStream_t stream = nullptr) const override {
 
     OperatorArguments args;
-    Status status = update_arguments_(args, static_cast<GemmUniversalArguments const *>(arguments_ptr), stream);
+    auto arguments = static_cast<GemmUniversalArguments const *>(arguments_ptr);
+    auto mode = *static_cast<GemmUniversalMode const *>(host_workspace);
+    Status status = update_arguments_(args, arguments, mode, stream);
     if (status != Status::kSuccess) {
       return status;
     }
 
-    Operator *op = static_cast<Operator *>(host_workspace);
-    // We need to call initialize() since we have to rebuild TMA desc for every new set of args
-    status = op->run(args, device_workspace, stream, nullptr, 
-                     static_cast<GemmUniversalArguments const *>(arguments_ptr)->use_pdl);
-    return status;
+    // The adapter rebuilds TMA descriptors for each set of arguments.
+    Operator op;
+    return op.run(args, device_workspace, stream, nullptr, arguments->use_pdl);
   }
 };
 ///////////////////////////////////////////////////////////////////////////////////////////////////
