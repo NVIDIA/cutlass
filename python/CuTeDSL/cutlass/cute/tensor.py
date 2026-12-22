@@ -2997,7 +2997,7 @@ class TensorSSA(Vector):
             f"Only boolean type needs to be converted to int8, got {self.element_type}"
         )
 
-        if not hasattr(self, "_value_int8"):
+        if not hasattr(self, "_value_int8") or not value_reaches_current_ip(self._value_int8):
             self._value_int8 = arith.extsi(
                 T.vector(self.type.shape[0], T.i8()), self, loc=loc, ip=ip
             )
