@@ -171,7 +171,11 @@ struct CollectiveMma<
   using PipelineState  = typename cutlass::PipelineState<DispatchPolicy::Stages>;
 
   // One threads per CTA are producers (1 for operand tile)
-  static constexpr int NumProducerThreadEvents = 1;
+  static constexpr bool UseSmallMScaleGather =
+      size<0>(TileShape{}) == 64 && size<1>(TileShape{}) == 128 &&
+      size<2>(TileShape{}) == 128 && SFVecSize == 16 &&
+      cute::is_base_of_v<KernelPtrArrayTmaWarpSpecializedPingpong, KernelScheduleType>;
+  static constexpr int NumProducerThreadEvents = UseSmallMScaleGather ? 33 : 1;
 
   static_assert(rank(SmemLayoutAtomA{}) == 2, "SmemLayoutAtom must be rank 2 (M/N, K)");
   static_assert((size<0>(TileShape{}) % size<0>(SmemLayoutAtomA{})) == 0, "SmemLayoutAtom must evenly divide tile shape.");
@@ -218,6 +222,8 @@ struct CollectiveMma<
   using SmemLayoutSFB = cute::conditional_t<size<1>(TileShape{}) < 128,
     decltype(cute::logical_divide(SmemLayoutSFB_{}, select<1,2>(TileShape{}))),
     SmemLayoutSFB_>;
+  using TmaLayoutSFA = cute::conditional_t<UseSmallMScaleGather, SmemLayoutSFB, SmemLayoutSFA>;
+  using TmaTileSFA = cute::conditional_t<UseSmallMScaleGather, Shape<_128,_128>, decltype(make_shape(shape<0>(TileShape{}), shape<2>(TileShape{})))>;
 
   static_assert(rank(SmemLayoutA{}) == 3, "Smem layout must be rank 3.");
   static_assert(rank(SmemLayoutB{}) == 3, "Smem layout must be rank 3.");
@@ -257,7 +263,7 @@ struct CollectiveMma<
 
   // Set the bytes transferred in this TMA transaction (may involve multiple issues)
   static constexpr uint32_t TmaTransactionBytesMK = static_cast<uint32_t>(
-    cutlass::bits_to_bytes(cosize(take<0,2>(SmemLayoutSFA{})) * cute::sizeof_bits_v<ElementSF>) +
+    (UseSmallMScaleGather ? 0 : cutlass::bits_to_bytes(cosize(take<0,2>(SmemLayoutSFA{})) * cute::sizeof_bits_v<ElementSF>)) +
     cutlass::bits_to_bytes(size(take<0,2>(SmemLayoutA{})) * sizeof_bits<ElementA>::value));
 
   static constexpr uint32_t TmaTransactionBytesNK = static_cast<uint32_t>(
@@ -323,8 +329,8 @@ struct CollectiveMma<
     using TMA_SFA = decltype(make_tma_copy<uint16_t>(
         GmemTiledCopySFA{},
         make_tensor(static_cast<ElementSF const*>(nullptr), InternalLayoutSFA{}),
-        SmemLayoutSFA{}(_,_,cute::Int<0>{}),
-        make_shape(shape<0>(TileShape{}), shape<2>(TileShape{})),
+        TmaLayoutSFA{}(_,_,cute::Int<0>{}),
+        TmaTileSFA{},
         _1{}));  // No programmatic multicast
 
 
@@ -420,8 +426,8 @@ struct CollectiveMma<
     typename Params::TMA_SFA tma_load_sfa = make_tma_copy<uint16_t>(
         GmemTiledCopySFA{},
         tensor_sfa,
-        SmemLayoutSFA{}(_,_,cute::Int<0>{}),
-        make_shape(shape<0>(TileShape{}), shape<2>(TileShape{})),
+        TmaLayoutSFA{}(_,_,cute::Int<0>{}),
+        TmaTileSFA{},
         _1{}); // No programmatic multicast
 
     typename Params::TMA_SFB tma_load_sfb = make_tma_copy<uint16_t>(
@@ -672,10 +678,15 @@ struct CollectiveMma<
     Tensor gA_mkl = local_tile(mA_mkl, TileShape{}, make_coord(_,_,_), Step<_1, X,_1>{});        // (BLK_M,BLK_K,m,k,l)
     Tensor gB_nkl = local_tile(mB_nkl, TileShape{}, make_coord(_,_,_), Step< X,_1,_1>{});        // (BLK_N,BLK_K,n,k,l)
 
-    Tensor gSFA_mkl = local_tile(mSFA_mkl, TileShape{}, make_coord(_,_,_), Step<_1, X,_1>{});    // (TILE_M,TILE_K,m,k,l)
     Tensor gSFB_nkl = local_tile(mSFB_nkl, TileShape{}, make_coord(_,_,_), Step< X,_1,_1>{});    // (TILE_N,TILE_K,n,k,l)
-
-    return cute::make_tuple(gA_mkl, gB_nkl, gSFA_mkl, gSFB_nkl);
+    if constexpr (UseSmallMScaleGather) {
+      Tensor raw_sfa = make_tensor(make_gmem_ptr(static_cast<ElementSF const*>(nullptr)), layout_SFA);
+      return cute::make_tuple(gA_mkl, gB_nkl, cute::make_tuple(raw_sfa, int32_t(M)), gSFB_nkl);
+    }
+    else {
+      Tensor gSFA_mkl = local_tile(mSFA_mkl, TileShape{}, make_coord(_,_,_), Step<_1, X,_1>{});
+      return cute::make_tuple(gA_mkl, gB_nkl, gSFA_mkl, gSFB_nkl);
+    }
   }
 
   /// Perform a collective-scoped matrix multiply-accumulate
@@ -701,7 +712,55 @@ struct CollectiveMma<
       TensorStorage& shared_tensors) {
     int lane_predicate = cute::elect_one_sync();
 
-    if (lane_predicate) {
+    if constexpr (UseSmallMScaleGather) {
+      auto [gA_mkl, gB_nkl, sfa_info, gSFB_nkl] = load_inputs;
+      auto raw_sfa = get<0>(sfa_info);
+      int rows = get<1>(sfa_info);
+      auto [m_coord, n_coord, k_coord, l_coord] = blk_coord;
+      Tensor sA = make_tensor(make_smem_ptr(shared_tensors.smem_A.begin()), SmemLayoutA{});
+      Tensor sB = make_tensor(make_smem_ptr(shared_tensors.smem_B.begin()), SmemLayoutB{});
+      Tensor sSFB = make_tensor(make_smem_ptr(shared_tensors.smem_SFB.begin()), SmemLayoutSFB{});
+      auto block_tma_a = params.tma_load_a.get_slice(0);
+      auto block_tma_b = params.tma_load_b.get_slice(0);
+      auto block_tma_sfb = params.tma_load_sfb.get_slice(0);
+      Tensor tAgA = block_tma_a.partition_S(gA_mkl(_,_,m_coord,_,l_coord));
+      Tensor tAsA = block_tma_a.partition_D(sA);
+      Tensor tBgB = block_tma_b.partition_S(gB_nkl(_,_,n_coord,_,l_coord));
+      Tensor tBsB = block_tma_b.partition_D(sB);
+      Tensor tBgSFB = block_tma_sfb.partition_S(gSFB_nkl(_,_,n_coord,_,l_coord));
+      Tensor tBsSFB = block_tma_sfb.partition_D(sSFB);
+      auto src = raw_pointer_cast(raw_sfa.data());
+      auto dst = shared_tensors.smem_SFA.begin();
+      for (; k_tile_count > 0; --k_tile_count) {
+        pipeline.producer_acquire(smem_pipe_write);
+        int stage = smem_pipe_write.index();
+        int k_start = int(*k_tile_iter) * 128;
+        if (lane_predicate) {
+          using BarrierType = typename MainloopPipeline::ProducerBarrierType;
+          BarrierType* barrier = pipeline.producer_get_barrier(smem_pipe_write);
+          copy(params.tma_load_a.with(get<0>(input_tensormaps),*barrier), tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,stage));
+          copy(params.tma_load_b.with(get<1>(input_tensormaps),*barrier), tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,stage));
+          copy(params.tma_load_sfb.with(get<3>(input_tensormaps),*barrier), tBgSFB(_,_,_,*k_tile_iter), tBsSFB(_,_,_,stage));
+        }
+        for (int half = 0; half < 2; ++half) {
+          int local_row = thread_idx + half * 32;
+          int row = int(m_coord) * 64 + local_row;
+          for (int chunk = 0; chunk < 2; ++chunk) {
+            int global_k = k_start + chunk * 64;
+            bool valid = row < rows && global_k < size<1>(raw_sfa);
+            const auto input_offset = valid ? raw_sfa.layout()(make_coord(row, global_k, 0)) : 0;
+            int output_offset = SmemLayoutSFA{}(make_coord(local_row, chunk * 64, stage));
+            SM80_CP_ASYNC_CACHEALWAYS_ZFILL<uint32_t>::copy(
+                *reinterpret_cast<uint32_t const*>(src + input_offset),
+                *reinterpret_cast<uint32_t*>(dst + output_offset), valid);
+          }
+        }
+        pipeline.producer_commit(smem_pipe_write, cutlass::arch::cpasync_barrier_arrive_noinc);
+        ++k_tile_iter;
+        ++smem_pipe_write;
+      }
+    }
+    else if (lane_predicate) {
 
       Tensor sA = make_tensor(make_smem_ptr(shared_tensors.smem_A.begin()), SmemLayoutA{});        // (BLK_M,BLK_K,PIPE)
       Tensor sB = make_tensor(make_smem_ptr(shared_tensors.smem_B.begin()), SmemLayoutB{});        // (BLK_N,BLK_K,PIPE)
@@ -1178,7 +1237,16 @@ struct CollectiveMma<
       [[maybe_unused]] Params const& mainloop_params,
       [[maybe_unused]] ProblemShape_MNKL problem_shape_mnkl,
       [[maybe_unused]] int32_t next_batch) {
-    return input_tensors;
+    if constexpr (UseSmallMScaleGather) {
+      Tensor raw_sfa = make_tensor(make_gmem_ptr(mainloop_params.ptr_SFA[next_batch]),
+                                   mainloop_params.layout_SFA[next_batch]);
+      return cute::make_tuple(get<0>(input_tensors), get<1>(input_tensors),
+                              cute::make_tuple(raw_sfa, int32_t(get<0>(problem_shape_mnkl))),
+                              get<3>(input_tensors));
+    }
+    else {
+      return input_tensors;
+    }
   }
 
 };
