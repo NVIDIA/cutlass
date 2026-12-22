@@ -385,8 +385,10 @@ public:
       params.mode == GemmUniversalMode::kGemmSplitKParallel) {
 
       if (threadblock_tile_offset.k() + 1 < params.grid_tiled_shape.k()) {
-
-        problem_size_k = (threadblock_tile_offset.k() + 1) * params.gemm_k_size; 
+        int end_k = (threadblock_tile_offset.k() + 1) * params.gemm_k_size;
+        if (end_k < problem_size_k) {
+          problem_size_k = end_k;
+        }
       }
 
       offset_k = threadblock_tile_offset.k() * params.gemm_k_size;
@@ -463,13 +465,14 @@ public:
     int gemm_k_iterations = (problem_size_k - offset_k + Mma1::Shape::kK - 1) / Mma1::Shape::kK;
 
     // Compute threadblock-scoped matrix multiply-add (A x BT)
-    mma1(
-      gemm_k_iterations, 
-      accumulators, 
-      iterator_A, 
-      iterator_BT, 
-      accumulators);
-
+    if (gemm_k_iterations > 0) {
+      mma1(
+        gemm_k_iterations, 
+        accumulators, 
+        iterator_A, 
+        iterator_BT, 
+        accumulators);
+    }
     // HER2K kernel needs Alpha to be complex and is conj(Alpha) is applied to the second HERK.
     if (kBlasMode == BlasMode::kHermitian) {
 
@@ -604,13 +607,14 @@ public:
     }
 
     // Compute threadblock-scoped matrix multiply-add (B x AT)
-    mma2(
-      gemm_k_iterations, 
-      accumulators, 
-      iterator_B, 
-      iterator_AT, 
-      accumulators);
-
+    if (gemm_k_iterations > 0) {
+      mma2(
+        gemm_k_iterations, 
+        accumulators, 
+        iterator_B, 
+        iterator_AT, 
+        accumulators);
+    }
     //
     // Epilogue
     //

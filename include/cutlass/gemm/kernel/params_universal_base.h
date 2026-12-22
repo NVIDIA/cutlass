@@ -248,7 +248,7 @@ private:
                                     cacheline_alignment_needed ? const_max(cacheline_elements_a, cacheline_elements_b) : 1);
 
       gemm_k_size = round_up(ceil_div(problem_size.k(), batch_count), kAlignK);
-      if (gemm_k_size) {
+      if (gemm_k_size && mode == GemmUniversalMode::kGemm) {
         grid_tiled_shape.k() = ceil_div(problem_size.k(), gemm_k_size);
       }
     }
