@@ -100,13 +100,14 @@ class Iterator{
         const int& base_idx,
         const int  k_shape,
         const int& problem_size_k,
+        const int& k_offset,
         const int& ell_stride,
         const int& thread_idx)
-        : residue_(0),
-          counter_(0),
+        : residue_(k_offset % block_size),
+          counter_((k_offset / block_size) * ell_stride * block_size),
           smem_offset_(0),
           smem_stage_(0),
-          gmem_offset_(0),
+          gmem_offset_(k_offset / block_size),
           block_size_(block_size),
           base_idx_(base_idx),
           k_shape_(k_shape),
@@ -124,7 +125,7 @@ class Iterator{
       is_pow2_ = ((block_size_ & (block_size_ - 1)) == 0);
       if( is_pow2_ && k_shape <= block_size_ ) lane_ = 0;
       
-      col_idx_base_ = smem_col_idx_[(smem_offset_ + lane_) & SmemMask] * ell_increment_;
+      col_idx_base_ = smem_col_idx_[(smem_offset_ + lane_) & SmemMask] * ell_increment_ - counter_;
 
       pow2_ = 0;
       while(block_size_ >> (pow2_ + 1)) ++pow2_;

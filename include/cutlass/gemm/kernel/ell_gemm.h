@@ -292,6 +292,7 @@ struct EllGemm {
         params.ell_base_idx,
         Mma::Shape::kK,
         problem_size_k,
+        tb_offset_A.column(),
         ell_stride,
         thread_idx
       );
@@ -675,6 +676,7 @@ struct EllGemm<Mma_, Epilogue_, ThreadblockSwizzle_, SplitKSerial, false> {
         params.ell_base_idx,
         Mma::Shape::kK,
         problem_size_k,
+        tb_offset_A.column(),
         ell_stride,
         thread_idx
       );
