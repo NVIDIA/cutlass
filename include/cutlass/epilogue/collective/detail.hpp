@@ -50,6 +50,23 @@ namespace collective {
 
 namespace detail {
 
+// Only the kernel knows whether the mainloop computes B^T A^T. Keep the caller's
+// C/D layouts and adapt the epilogue to the accumulator coordinates at composition.
+template<class Epilogue, bool SwapAB>
+struct Sm90Epilogue {
+  using type = Epilogue;
+};
+
+template<class T>
+constexpr bool sm90_is_tf32_input_v =
+  cute::is_same_v<T, float> || cute::is_same_v<T, cutlass::tfloat32_t>;
+
+template<class Mainloop, class Epilogue>
+using Sm90Epilogue_t = typename Sm90Epilogue<Epilogue,
+  cutlass::gemm::kernel::detail::Has_SwapAB_v<Mainloop> &&
+  sm90_is_tf32_input_v<typename Mainloop::ElementA> &&
+  sm90_is_tf32_input_v<typename Mainloop::ElementB>>::type;
+
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 template <class Stride>
