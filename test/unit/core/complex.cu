@@ -128,6 +128,46 @@ TEST(complex, exp_f32) {
   }
 }
 
+template <typename T>
+void complex_trig_tester(double tolerance) {
+  // Includes purely real, purely imaginary and general arguments, so that
+  // cos/sin cannot silently degrade to cosh/sinh.
+  double const Z[][2] = {
+    {0.0, 0.0},
+    {0.5, 0.0},
+    {-1.25, 0.0},
+    {0.0, 0.75},
+    {0.0, -1.5},
+    {1.0, 1.0},
+    {-0.5, 2.0},
+    {2.5, -0.25},
+  };
+
+  for (auto const &z : Z) {
+    cutlass::complex<T> arg(static_cast<T>(z[0]), static_cast<T>(z[1]));
+    std::complex<double> ref_arg(z[0], z[1]);
+
+    std::complex<double> cos_expected = std::cos(ref_arg);
+    std::complex<double> sin_expected = std::sin(ref_arg);
+
+    cutlass::complex<T> cos_got = cutlass::cos(arg);
+    cutlass::complex<T> sin_got = cutlass::sin(arg);
+
+    EXPECT_NEAR(double(cutlass::real(cos_got)), cos_expected.real(), tolerance) << "cos(" << arg << ")";
+    EXPECT_NEAR(double(cutlass::imag(cos_got)), cos_expected.imag(), tolerance) << "cos(" << arg << ")";
+    EXPECT_NEAR(double(cutlass::real(sin_got)), sin_expected.real(), tolerance) << "sin(" << arg << ")";
+    EXPECT_NEAR(double(cutlass::imag(sin_got)), sin_expected.imag(), tolerance) << "sin(" << arg << ")";
+  }
+}
+
+TEST(complex, cos_sin_f32) {
+  complex_trig_tester<float>(1e-5);
+}
+
+TEST(complex, cos_sin_f64) {
+  complex_trig_tester<double>(1e-12);
+}
+
 TEST(complex, absolute_value_real_and_imag) {
   {
     cutlass::complex z_d{3.0, 4.0};
