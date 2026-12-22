@@ -38,6 +38,7 @@
 #include "cutlass/layout/matrix.h"
 #include "cutlass/numeric_types.h"
 #include "cutlass/numeric_conversion.h"
+#include "cutlass/uint128.h"
 #include "cutlass/util/device_memory.h"
 #include "cutlass/util/host_tensor.h"
 
@@ -80,6 +81,18 @@ TEST(uint128_t, host_arithmetic) {
   }
 }
 
+TEST(uint128_t, host_udiv128_large_divisor) {
+  uint64_t remainder = 0;
+  uint64_t quotient = udiv128(
+    uint64_t(1) << 63,
+    0,
+    (uint64_t(1) << 63) + 1,
+    &remainder);
+
+  EXPECT_EQ(quotient, uint64_t(0xFFFFFFFFFFFFFFFEull));
+  EXPECT_EQ(remainder, uint64_t(2));
+}
+
 /////////////////////////////////////////////////////////////////////////////////////////////////
 //
 // Device
@@ -90,6 +103,16 @@ __global__ void uint128_add_operator(cutlass::uint128_t *output, cutlass::uint12
   int tid = threadIdx.x + blockIdx.x * blockDim.x;
   if (tid < N) {
     output[tid] = input[tid] + base;
+  }
+}
+
+__global__ void uint128_udiv128_large_divisor(uint64_t *output) {
+  if (threadIdx.x == 0 && blockIdx.x == 0) {
+    output[0] = udiv128(
+      uint64_t(1) << 63,
+      0,
+      (uint64_t(1) << 63) + 1,
+      output + 1);
   }
 }
 
@@ -123,4 +146,16 @@ TEST(uint128_t, device_arithmetic) {
     EXPECT_EQ(got.hilo_.hi, expected_hi);
     EXPECT_EQ(got.hilo_.lo, expected_lo);
   }
+}
+
+TEST(uint128_t, device_udiv128_large_divisor) {
+  cutlass::HostTensor<uint64_t, cutlass::layout::RowMajor> output({2, 1});
+
+  uint128_udiv128_large_divisor<<<dim3(1, 1), dim3(1, 1)>>>(output.device_data());
+  ASSERT_EQ(cudaGetLastError(), cudaSuccess) << "Kernel launch error.";
+
+  output.sync_host();
+
+  EXPECT_EQ(output.at({0, 0}), uint64_t(0xFFFFFFFFFFFFFFFEull));
+  EXPECT_EQ(output.at({1, 0}), uint64_t(2));
 }
