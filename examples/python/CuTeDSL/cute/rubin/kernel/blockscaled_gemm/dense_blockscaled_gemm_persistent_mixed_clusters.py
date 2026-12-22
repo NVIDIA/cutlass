@@ -29,6 +29,8 @@
 import argparse
 import os
 import sys
+from functools import partial
+from types import SimpleNamespace
 from typing import Tuple, Type, Union, Literal
 
 import cuda.bindings.driver as cuda
@@ -41,7 +43,6 @@ from cutlass.cute.runtime import make_ptr
 from cutlass.cute.nvgpu import cpasync, tcgen05, OperandMajorMode
 from cutlass.cute.nvgpu.tcgen05.mma import CollectorOp
 import cutlass.torch as cutlass_torch
-import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.rubin_helpers as sm107_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
@@ -54,6 +55,7 @@ if __name__ == "__main__":
     if cutedsl_dir not in sys.path:
         sys.path.insert(0, cutedsl_dir)
 
+from helpers.cuda_utils import get_hardware_info
 from helpers.static_persistent_tile_scheduler import (
     PersistentTileSchedulerParams,
     StaticPersistentTileScheduler,
@@ -70,7 +72,6 @@ if __name__ == "__main__":
 
 from rubin.kernel.blockscaled_gemm.dense_blockscaled_gemm_persistent import (
     Sm107BlockScaledPersistentDenseGemmKernel,
-    ceil_div,
     create_and_init_tensors_emulated,
     create_scale_factor_tensor,
     construct_abc_cute_pointers_emulated,
@@ -1192,6 +1193,521 @@ class Sm107BlockScaledPersistentDenseGemmMixedClustersKernel(
         return True
 
 
+def _create_benchmark_args(
+    *,
+    a_dtype,
+    a_major,
+    b_dtype,
+    b_major,
+    c_dtype,
+    c_major,
+    current_stream,
+    init_normal,
+    mnkl,
+    normal_mean,
+    normal_std,
+    sf_dtype,
+    sf_vec_size,
+    skip_ref_check,
+    stream_ab,
+):
+    m, n, k, batch = mnkl
+    a_f32_ref, b_f32_ref, c, sfa_f32, sfb_f32 = create_and_init_tensors_emulated(
+        mnkl,
+        sf_vec_size,
+        c_dtype,
+        a_major,
+        b_major,
+        c_major,
+        init_normal=init_normal,
+        normal_mean=normal_mean,
+        normal_std=normal_std,
+        stream_ab=stream_ab,
+    )
+
+    _, sfa_reordered, sfa_torch = create_scale_factor_tensor(
+        batch, m, k, sf_vec_size, sf_dtype, sfa_f32, include_ref=not skip_ref_check
+    )
+    _, sfb_reordered, sfb_torch = create_scale_factor_tensor(
+        batch, n, k, sf_vec_size, sf_dtype, sfb_f32, include_ref=not skip_ref_check
+    )
+    # Construct CuTe Pointers
+    if stream_ab:
+        a_cute, a_torch, b_cute, b_torch = construct_ab_cute_pointers_emulated_streamed(
+            mnkl,
+            a_dtype,
+            b_dtype,
+            a_major,
+            b_major,
+            init_normal=init_normal,
+            normal_mean=normal_mean,
+            normal_std=normal_std,
+        )
+        a_ptr = a_cute.iterator
+        b_ptr = b_cute.iterator
+        c_ptr = make_ptr(
+            c_dtype, c.data_ptr(), cutlass.AddressSpace.gmem, assumed_align=16
+        )
+        scope_tensors = [a_cute, b_cute, a_torch, b_torch]
+    else:
+        a_ptr, b_ptr, c_ptr, a_cute, b_cute = construct_abc_cute_pointers_emulated(
+            a_f32_ref,
+            b_f32_ref,
+            c,
+            a_dtype,
+            b_dtype,
+            c_dtype,
+        )
+        scope_tensors = [a_f32_ref, b_f32_ref, a_cute, b_cute]
+
+    jit_args = cutlass.testing.JitArguments(
+        a_ptr,
+        b_ptr,
+        sfa_reordered.iterator,
+        sfb_reordered.iterator,
+        c_ptr,
+        (m, n, k, batch),
+        current_stream,
+    )
+    # Keep references to external variables (e.g., Torch tensors when taking a view)
+    jit_args.add_to_scope(
+        [sfa_reordered, sfb_reordered, sfa_torch, sfb_torch, c] + scope_tensors
+    )
+    return jit_args
+
+
+def _storage_elem_bytes(dt):
+    if (dt.is_float and dt.width <= 8) or (dt.is_integer and dt.width == 4):
+        return 1
+    return dt.width // 8
+
+
+def _resolve_config(
+    gemm_obj: Sm107BlockScaledPersistentDenseGemmMixedClustersKernel,
+    mnkl: Tuple[int, int, int, int],
+    a_dtype: Type[cutlass.Numeric],
+    b_dtype: Type[cutlass.Numeric],
+    sf_dtype: Type[cutlass.Numeric],
+    sf_vec_size: int,
+    c_dtype: Type[cutlass.Numeric],
+    a_major: Literal["m", "k"],
+    b_major: Literal["n", "k"],
+    c_major: Literal["m", "n"],
+    mma_tiler_mn: Tuple[int, int],
+    preferred_cluster_shape_mn: Tuple[int, int],
+    fallback_cluster_shape_mn: Tuple[int, int],
+    tolerance: float = 1e-01,
+    warmup_iterations: int = 0,
+    iterations: int = 1,
+    skip_ref_check: bool = False,
+    use_cold_l2: bool = False,
+    init_normal: bool = False,
+    normal_mean: float = 0.0,
+    normal_std: float = 1.0,
+    prefetch_dist: Union[int, Literal["auto"]] = 0,
+    *,
+    benchmark: str = "default",
+    **kwargs,
+):
+    hardware_info = get_hardware_info()
+    preferred_max_active_clusters = hardware_info.get_max_active_clusters(
+        preferred_cluster_shape_mn[0] * preferred_cluster_shape_mn[1]
+    )
+    fallback_max_active_clusters = hardware_info.get_max_active_clusters(
+        fallback_cluster_shape_mn[0] * fallback_cluster_shape_mn[1]
+    )
+
+    a_major_mode = OperandMajorMode.K if a_major == "k" else OperandMajorMode.MN
+    b_major_mode = OperandMajorMode.K if b_major == "k" else OperandMajorMode.MN
+    c_layout = (
+        cutlass.tensor_utils.LayoutEnum.ROW_MAJOR
+        if c_major == "n"
+        else cutlass.tensor_utils.LayoutEnum.COL_MAJOR
+    )
+    return SimpleNamespace(
+        a_dtype=a_dtype,
+        a_major=a_major,
+        a_major_mode=a_major_mode,
+        b_dtype=b_dtype,
+        b_major=b_major,
+        b_major_mode=b_major_mode,
+        benchmark=benchmark,
+        c_dtype=c_dtype,
+        c_layout=c_layout,
+        c_major=c_major,
+        fallback_cluster_shape_mn=fallback_cluster_shape_mn,
+        fallback_max_active_clusters=fallback_max_active_clusters,
+        gemm_obj=gemm_obj,
+        init_normal=init_normal,
+        iterations=iterations,
+        kwargs=kwargs,
+        mma_tiler_mn=mma_tiler_mn,
+        mnkl=mnkl,
+        normal_mean=normal_mean,
+        normal_std=normal_std,
+        preferred_cluster_shape_mn=preferred_cluster_shape_mn,
+        preferred_max_active_clusters=preferred_max_active_clusters,
+        prefetch_dist=prefetch_dist,
+        sf_dtype=sf_dtype,
+        sf_vec_size=sf_vec_size,
+        skip_ref_check=skip_ref_check,
+        tolerance=tolerance,
+        use_cold_l2=use_cold_l2,
+        warmup_iterations=warmup_iterations,
+    )
+
+
+def _compile_kernel(params):
+    from cutlass.cute.runtime import make_fake_stream
+
+    current_stream = make_fake_stream()
+
+    a_ptr = make_ptr(params.a_dtype, 0, cutlass.AddressSpace.gmem, assumed_align=16)
+    b_ptr = make_ptr(params.b_dtype, 0, cutlass.AddressSpace.gmem, assumed_align=16)
+    c_ptr = make_ptr(params.c_dtype, 0, cutlass.AddressSpace.gmem, assumed_align=16)
+    sfa_ptr = make_ptr(params.sf_dtype, 0, cutlass.AddressSpace.gmem, assumed_align=32)
+    sfb_ptr = make_ptr(params.sf_dtype, 0, cutlass.AddressSpace.gmem, assumed_align=32)
+
+    compiled_gemm = cute.compile(
+        params.gemm_obj,
+        a_ptr,
+        b_ptr,
+        sfa_ptr,
+        sfb_ptr,
+        c_ptr,
+        (params.a_major_mode, params.b_major_mode, params.c_layout),
+        (cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0)),
+        params.preferred_max_active_clusters,
+        params.fallback_max_active_clusters,
+        current_stream,
+        lambda x: x,
+    )
+    return compiled_gemm
+
+
+def _create_workspace(params):
+    if params.benchmark not in ("default", "cupti", "none"):
+        raise ValueError(f"Unsupported benchmark mode: {params.benchmark}")
+
+    print(f"Running {params.gemm_obj.__class__.__name__} test (Emulated) with:")
+    print(f"mnkl: {params.mnkl}")
+    print(
+        f"A dtype: {params.a_dtype}, B dtype: {params.b_dtype}, SF dtype: {params.sf_dtype}, SF Vec size: {params.sf_vec_size}"
+    )
+    print(f"C dtype: {params.c_dtype}")
+    print(
+        f"Matrix majors - A: {params.a_major}, B: {params.b_major}, C: {params.c_major}"
+    )
+    print(f"Mma Tiler (M, N): {params.mma_tiler_mn}")
+    print(f"Preferred cluster Shape (M, N): {params.preferred_cluster_shape_mn}")
+    print(f"Fallback cluster Shape (M, N): {params.fallback_cluster_shape_mn}")
+    print(f"Tolerance: {params.tolerance}")
+    print(f"Warmup iterations: {params.warmup_iterations}")
+    print(f"Iterations: {params.iterations}")
+    print(f"Skip reference checking: {params.skip_ref_check}")
+    print(f"Use cold L2: {'True' if params.use_cold_l2 else 'False'}")
+    if params.prefetch_dist == "auto":
+        print("Prefetch distance: auto (num_ab_stage)")
+    elif params.prefetch_dist == 0:
+        print("Prefetch: Disabled")
+    else:
+        print(f"Prefetch distance: {params.prefetch_dist}")
+
+    # Unpack parameters
+    m, n, k, batch = params.mnkl
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("GPU is required to run this example!")
+
+    torch.manual_seed(1111)
+
+    # Get current CUDA stream from PyTorch
+    torch_stream = torch.cuda.current_stream()
+    # Get the raw stream pointer as a CUstream
+    current_stream = cuda.CUstream(torch_stream.cuda_stream)
+
+    # Full-tensor FP32 staging of A/B costs [(m+n)*k + max(m,n)*k] * batch * 4
+    # device bytes at peak. Perf-only runs (skip_ref_check=True) do not use
+    # the FP32 references, so when the staging peak cannot fit
+    # into the currently-free memory, the operands are generated and converted
+    # one batch slice at a time instead (byte-identical destination buffers;
+    # only the staging is streamed).
+    free_bytes = torch.cuda.mem_get_info()[0]
+    staging_peak_bytes = ((m + n) * k + max(m, n) * k) * batch * 4
+    stream_ab = params.skip_ref_check and staging_peak_bytes > int(free_bytes * 0.8)
+
+    # Create Torch Tensors for A, scale factor A, B, scale factor B, C
+    a_f32_ref, b_f32_ref, c, sfa_f32, sfb_f32 = create_and_init_tensors_emulated(
+        params.mnkl,
+        params.sf_vec_size,
+        params.c_dtype,
+        params.a_major,
+        params.b_major,
+        params.c_major,
+        init_normal=params.init_normal,
+        normal_mean=params.normal_mean,
+        normal_std=params.normal_std,
+        stream_ab=stream_ab,
+        allocate_c=True,
+    )
+
+    sfa_f32_ref, sfa_reordered, sfa_torch = create_scale_factor_tensor(
+        batch,
+        m,
+        k,
+        params.sf_vec_size,
+        params.sf_dtype,
+        sfa_f32,
+        include_ref=not params.skip_ref_check,
+    )
+    sfb_f32_ref, sfb_reordered, sfb_torch = create_scale_factor_tensor(
+        batch,
+        n,
+        k,
+        params.sf_vec_size,
+        params.sf_dtype,
+        sfb_f32,
+        include_ref=not params.skip_ref_check,
+    )
+    # Streamed mode still prepares a complete workspace.
+    # The workspace owns both the CuTe views and their Torch storage.
+    a_torch = b_torch = None
+    if stream_ab:
+        a_cute, a_torch, b_cute, b_torch = construct_ab_cute_pointers_emulated_streamed(
+            params.mnkl,
+            params.a_dtype,
+            params.b_dtype,
+            params.a_major,
+            params.b_major,
+            init_normal=params.init_normal,
+            normal_mean=params.normal_mean,
+            normal_std=params.normal_std,
+        )
+        a_ptr = a_cute.iterator
+        b_ptr = b_cute.iterator
+        c_ptr = make_ptr(
+            params.c_dtype, c.data_ptr(), cutlass.AddressSpace.gmem, assumed_align=16
+        )
+    else:
+        a_ptr, b_ptr, c_ptr, a_cute, b_cute = construct_abc_cute_pointers_emulated(
+            a_f32_ref,
+            b_f32_ref,
+            c,
+            params.a_dtype,
+            params.b_dtype,
+            params.c_dtype,
+        )
+    launch_args = (
+        a_ptr,
+        b_ptr,
+        sfa_reordered.iterator,
+        sfb_reordered.iterator,
+        c_ptr,
+        (m, n, k, batch),
+        current_stream,
+    )
+
+    # Save scalar benchmark sizing before releasing the initial workspace.
+    workspace_count = 1
+    if params.use_cold_l2:
+        if stream_ab:
+            # Streamed inputs have no FP32 references. Account for the storage
+            # allocated by cute_tensor_like for each operand.
+            compute_workspace_bytes = (
+                m * k * batch * _storage_elem_bytes(params.a_dtype)
+                + n * k * batch * _storage_elem_bytes(params.b_dtype)
+                + m * n * batch * _storage_elem_bytes(params.c_dtype)
+            )
+        else:
+            compute_workspace_bytes = (
+                a_f32_ref.numel() * a_f32_ref.element_size()
+                + b_f32_ref.numel() * b_f32_ref.element_size()
+                + c.numel() * c.element_size()
+            )
+        one_workspace_bytes = (
+            compute_workspace_bytes
+            + sfa_torch.numel() * sfa_torch.element_size()
+            + sfb_torch.numel() * sfb_torch.element_size()
+        )
+        workspace_count = cutlass.testing.get_workspace_count(
+            one_workspace_bytes, params.warmup_iterations, params.iterations
+        )
+    return {
+        "launch_args": launch_args,
+        "storage": SimpleNamespace(
+            a_cute=a_cute,
+            a_torch=a_torch,
+            b_cute=b_cute,
+            b_torch=b_torch,
+            c=c,
+            current_stream=current_stream,
+            sfa_reordered=sfa_reordered,
+            sfa_torch=sfa_torch,
+            sfb_reordered=sfb_reordered,
+            sfb_torch=sfb_torch,
+            stream_ab=stream_ab,
+            torch_stream=torch_stream,
+        ),
+        "reference": SimpleNamespace(
+            a_f32_ref=a_f32_ref,
+            b_f32_ref=b_f32_ref,
+            sfa_f32=sfa_f32,
+            sfa_f32_ref=sfa_f32_ref,
+            sfb_f32=sfb_f32,
+            sfb_f32_ref=sfb_f32_ref,
+        ),
+        "workspace_count": workspace_count,
+        "metadata": params,
+    }
+
+
+def _verify_output(executable, tensors, params):
+    storage = tensors["storage"]
+    references = tensors["reference"]
+
+    # Compute reference result
+    if not params.skip_ref_check:
+        res_a = torch.einsum(
+            "mkl,mkl->mkl", references.a_f32_ref, references.sfa_f32_ref.cuda()
+        )
+        res_b = torch.einsum(
+            "nkl,nkl->nkl", references.b_f32_ref, references.sfb_f32_ref.cuda()
+        )
+        ref = torch.einsum("mkl,nkl->mnl", res_a, res_b)
+        c_ref = ref.to(dtype=cutlass_torch.dtype(params.c_dtype))
+
+        torch.testing.assert_close(
+            storage.c, c_ref, atol=params.tolerance, rtol=params.tolerance
+        )
+
+    storage.torch_stream.synchronize()
+
+
+def _benchmark(executable, tensors, params):
+    current_stream = tensors["storage"].current_stream
+    stream_ab = tensors["storage"].stream_ab
+    workspace_count = tensors["workspace_count"]
+    if params.benchmark == "none":
+        return 0
+
+    # _verify_output synchronized the initial launch. Release its tensors
+    # before allocating the benchmark workspaces.
+    tensors.clear()
+    return cutlass.testing.benchmark(
+        executable,
+        workspace_generator=partial(
+            _create_benchmark_args,
+            a_dtype=params.a_dtype,
+            a_major=params.a_major,
+            b_dtype=params.b_dtype,
+            b_major=params.b_major,
+            c_dtype=params.c_dtype,
+            c_major=params.c_major,
+            current_stream=current_stream,
+            init_normal=params.init_normal,
+            mnkl=params.mnkl,
+            normal_mean=params.normal_mean,
+            normal_std=params.normal_std,
+            sf_dtype=params.sf_dtype,
+            sf_vec_size=params.sf_vec_size,
+            skip_ref_check=params.skip_ref_check,
+            stream_ab=stream_ab,
+        ),
+        workspace_count=workspace_count,
+        stream=current_stream,
+        warmup_iterations=params.warmup_iterations,
+        iterations=params.iterations,
+        use_cupti=params.benchmark == "cupti",
+    )
+
+
+def _make_dynamic_gemm(
+    mnkl,
+    a_dtype,
+    b_dtype,
+    c_dtype,
+    sf_vec_size,
+    mma_tiler,
+    mma_inst_shape,
+    preferred_cluster_shape_mn,
+    fallback_cluster_shape_mn,
+    prefetch_dist=0,
+    scheduler="static_persistent",
+    swizzle_size=1,
+    raster_order="m",
+    **kwargs,
+):
+    scheduler_map = {
+        "static_persistent": StaticPersistentTileScheduler,
+        "clc_dynamic_persistent": ClcDynamicPersistentTileScheduler,
+    }
+    scheduler_type = scheduler_map.get(scheduler, StaticPersistentTileScheduler)
+
+    return Sm107BlockScaledPersistentDenseGemmMixedClustersKernel(
+        sf_vec_size,
+        mma_inst_shape,
+        mma_tiler,
+        preferred_cluster_shape_mn,
+        fallback_cluster_shape_mn,
+        prefetch_dist,
+        swizzle_size,
+        raster_order,
+        scheduler_type,
+    )
+
+
+def _resolve_dynamic_arguments(_gemm_obj=None, **cfg):
+    """Resolve aliases and defaults without retaining runtime inputs."""
+    gemm = _gemm_obj if _gemm_obj is not None else _make_dynamic_gemm(**cfg)
+    mma_tiler_mn = (
+        cfg["mma_tiler_mn"] if "mma_tiler_mn" in cfg else tuple(cfg["mma_tiler"][:2])
+    )
+    return {
+        "gemm_obj": gemm,
+        "mnkl": cfg["mnkl"],
+        "a_dtype": cfg["a_dtype"],
+        "b_dtype": cfg["b_dtype"],
+        "sf_dtype": cfg["sf_dtype"],
+        "sf_vec_size": cfg["sf_vec_size"],
+        "c_dtype": cfg["c_dtype"],
+        "a_major": cfg["a_major"],
+        "b_major": cfg["b_major"],
+        "c_major": cfg["c_major"],
+        "mma_tiler_mn": mma_tiler_mn,
+        "preferred_cluster_shape_mn": cfg["preferred_cluster_shape_mn"],
+        "fallback_cluster_shape_mn": cfg["fallback_cluster_shape_mn"],
+        "tolerance": cfg.get("tolerance", 0.1),
+        "warmup_iterations": cfg.get("warmup_iterations", 0),
+        "iterations": cfg.get("iterations", 1),
+        "skip_ref_check": cfg.get("skip_ref_check", False),
+        "use_cold_l2": cfg.get("use_cold_l2", False),
+        "init_normal": cfg.get("init_normal", False),
+        "normal_mean": cfg.get("normal_mean", 0.0),
+        "normal_std": cfg.get("normal_std", 1.0),
+        "prefetch_dist": cfg.get("prefetch_dist", 0),
+        "benchmark": cfg.get("benchmark", "default"),
+    }
+
+
+def compile(_gemm_obj=None, **cfg):  # noqa: A001
+    """Compile with dynamic M, N, K and batch dimensions without allocating inputs."""
+    return _compile_kernel(
+        _resolve_config(**_resolve_dynamic_arguments(_gemm_obj=_gemm_obj, **cfg))
+    )
+
+
+def prepare_tensors(**cfg):
+    """Prepare launch arguments and keep their backing tensors alive."""
+    return _create_workspace(_resolve_config(**_resolve_dynamic_arguments(**cfg)))
+
+
+def run(executable, tensors, stream):
+    """Launch the compiled GEMM once on the supplied stream."""
+    args = list(tensors["launch_args"])
+    args[-1] = stream
+    return executable(*args)
+
+
 def run_scaled_mm_with_emulated_dtype(
     gemm_obj: Sm107BlockScaledPersistentDenseGemmMixedClustersKernel,
     mnkl: Tuple[int, int, int, int],
@@ -1242,8 +1758,10 @@ def run_scaled_mm_with_emulated_dtype(
     :type a_major/b_major/c_major: Literal["m", "n","k"]
     :param mma_tiler_mn: MMA tiling size.
     :type mma_tiler_mn: Tuple[int, int]
-    :param cluster_shape_mn: Cluster shape.
-    :type cluster_shape_mn: Tuple[int, int]
+    :param preferred_cluster_shape_mn: Preferred cluster shape.
+    :type preferred_cluster_shape_mn: Tuple[int, int]
+    :param fallback_cluster_shape_mn: Fallback cluster shape.
+    :type fallback_cluster_shape_mn: Tuple[int, int]
     :param tolerance: Tolerance value for reference validation comparison, defaults to 1e-01
     :type tolerance: float, optional
     :param warmup_iterations: Number of warmup iterations before benchmarking, defaults to 0
@@ -1263,267 +1781,22 @@ def run_scaled_mm_with_emulated_dtype(
     :return: Execution time of the GEMM kernel
     :rtype: float
     """
-    if benchmark not in ("default", "cupti", "none"):
-        raise ValueError(f"Unsupported benchmark mode: {benchmark}")
-
-    print(f"Running {gemm_obj.__class__.__name__} test (Emulated) with:")
-    print(f"mnkl: {mnkl}")
-    print(
-        f"A dtype: {a_dtype}, B dtype: {b_dtype}, SF dtype: {sf_dtype}, SF Vec size: {sf_vec_size}"
-    )
-    print(f"C dtype: {c_dtype}")
-    print(f"Matrix majors - A: {a_major}, B: {b_major}, C: {c_major}")
-    print(f"Mma Tiler (M, N): {mma_tiler_mn}")
-    print(f"Preferred cluster Shape (M, N): {preferred_cluster_shape_mn}")
-    print(f"Fallback cluster Shape (M, N): {fallback_cluster_shape_mn}")
-    print(f"Tolerance: {tolerance}")
-    print(f"Warmup iterations: {warmup_iterations}")
-    print(f"Iterations: {iterations}")
-    print(f"Skip reference checking: {skip_ref_check}")
-    print(f"Use cold L2: {'True' if use_cold_l2 else 'False'}")
-    if prefetch_dist == "auto":
-        print("Prefetch distance: auto (num_ab_stage)")
-    elif prefetch_dist == 0:
-        print("Prefetch: Disabled")
-    else:
-        print(f"Prefetch distance: {prefetch_dist}")
-
-    # Unpack parameters
-    m, n, k, l = mnkl
-
-    if not torch.cuda.is_available():
-        raise RuntimeError("GPU is required to run this example!")
-
-    torch.manual_seed(1111)
-
-    # Get current CUDA stream from PyTorch
-    torch_stream = torch.cuda.current_stream()
-    # Get the raw stream pointer as a CUstream
-    current_stream = cuda.CUstream(torch_stream.cuda_stream)
-
-    # Check if configuration can be implemented
-    preferred_max_active_clusters = utils.HardwareInfo().get_max_active_clusters(
-        preferred_cluster_shape_mn[0] * preferred_cluster_shape_mn[1]
-    )
-    fallback_max_active_clusters = utils.HardwareInfo().get_max_active_clusters(
-        fallback_cluster_shape_mn[0] * fallback_cluster_shape_mn[1]
-    )
-
-    # Construct CuTe Pointers
-    a_ptr = make_ptr(a_dtype, 0, cutlass.AddressSpace.gmem, assumed_align=16)
-    b_ptr = make_ptr(b_dtype, 0, cutlass.AddressSpace.gmem, assumed_align=16)
-    c_ptr = make_ptr(c_dtype, 0, cutlass.AddressSpace.gmem, assumed_align=16)
-    sfa_ptr = make_ptr(sf_dtype, 0, cutlass.AddressSpace.gmem, assumed_align=32)
-    sfb_ptr = make_ptr(sf_dtype, 0, cutlass.AddressSpace.gmem, assumed_align=32)
-
-    a_major_mode = OperandMajorMode.K if a_major == "k" else OperandMajorMode.MN
-    b_major_mode = OperandMajorMode.K if b_major == "k" else OperandMajorMode.MN
-    c_layout = (
-        cutlass.tensor_utils.LayoutEnum.ROW_MAJOR
-        if c_major == "n"
-        else cutlass.tensor_utils.LayoutEnum.COL_MAJOR
-    )
-
-    compiled_gemm = cute.compile(
-        gemm_obj,
-        a_ptr,
-        b_ptr,
-        sfa_ptr,
-        sfb_ptr,
-        c_ptr,
-        (a_major_mode, b_major_mode, c_layout),
-        (cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0)),
-        preferred_max_active_clusters,
-        fallback_max_active_clusters,
-        current_stream,
-        lambda x: x,
-    )
-
-    # Full-tensor FP32 staging of A/B costs [(m+n)*k + max(m,n)*k] * l * 4
-    # device bytes at peak. Perf-only runs (skip_ref_check=True) do not use
-    # the FP32 references, so when the staging peak cannot fit
-    # into the currently-free memory, the operands are generated and converted
-    # one batch slice at a time instead (byte-identical destination buffers;
-    # only the staging is streamed).
-    free_bytes = torch.cuda.mem_get_info()[0]
-    staging_peak_bytes = ((m + n) * k + max(m, n) * k) * l * 4
-    stream_ab = skip_ref_check and staging_peak_bytes > int(free_bytes * 0.8)
-
-    # Create Torch Tensors for A, scale factor A, B, scale factor B, C
-    a_f32_ref, b_f32_ref, c, sfa_f32, sfb_f32 = create_and_init_tensors_emulated(
-        mnkl,
-        sf_vec_size,
-        c_dtype,
-        a_major,
-        b_major,
-        c_major,
-        init_normal=init_normal,
-        normal_mean=normal_mean,
-        normal_std=normal_std,
-        stream_ab=stream_ab,
-        allocate_c=not stream_ab,
-    )
-
-    sfa_f32_ref, sfa_reordered, sfa_torch = create_scale_factor_tensor(
-        l, m, k, sf_vec_size, sf_dtype, sfa_f32, include_ref=not skip_ref_check
-    )
-    sfb_f32_ref, sfb_reordered, sfb_torch = create_scale_factor_tensor(
-        l, n, k, sf_vec_size, sf_dtype, sfb_f32, include_ref=not skip_ref_check
-    )
-    # Construct CuTe Pointers.
-    # In streamed perf-only mode build nothing here: the benchmark loop
-    # rebuilds one full operand set per workspace, and the main-path pointers
-    # only feed the (skipped) reference check -- an extra set would double the
-    # residency (see the workspace sizing below).
-    if stream_ab:
-        a_ptr = b_ptr = c_ptr = None
-    else:
-        a_ptr, b_ptr, c_ptr, *_ = construct_abc_cute_pointers_emulated(
-            a_f32_ref,
-            b_f32_ref,
-            c,
-            a_dtype,
-            b_dtype,
-            c_dtype,
-        )
-
-    # Compute reference result
-    if not skip_ref_check:
-        # Execute kernel once for reference checking
-        compiled_gemm(
-            a_ptr,
-            b_ptr,
-            sfa_reordered.iterator,
-            sfb_reordered.iterator,
-            c_ptr,
-            (m, n, k, l),
-            current_stream,
-        )
-
-        res_a = torch.einsum("mkl,mkl->mkl", a_f32_ref, sfa_f32_ref.cuda())
-        res_b = torch.einsum("nkl,nkl->nkl", b_f32_ref, sfb_f32_ref.cuda())
-        ref = torch.einsum("mkl,nkl->mnl", res_a, res_b)
-        c_ref = ref.to(dtype=cutlass_torch.dtype(c_dtype))
-
-        torch.testing.assert_close(c, c_ref, atol=tolerance, rtol=tolerance)
-
-    if benchmark == "none":
-        return 0
-
-    def generate_inputs():
-        # Create Torch Tensors for A, scale factor A, B, scale factor B, C
-        a_f32_ref, b_f32_ref, c, sfa_f32, sfb_f32 = create_and_init_tensors_emulated(
-            mnkl,
-            sf_vec_size,
-            c_dtype,
-            a_major,
-            b_major,
-            c_major,
-            init_normal=init_normal,
-            normal_mean=normal_mean,
-            normal_std=normal_std,
-            stream_ab=stream_ab,
-        )
-
-        _, sfa_reordered, sfa_torch = create_scale_factor_tensor(
-            l, m, k, sf_vec_size, sf_dtype, sfa_f32, include_ref=not skip_ref_check
-        )
-        _, sfb_reordered, sfb_torch = create_scale_factor_tensor(
-            l, n, k, sf_vec_size, sf_dtype, sfb_f32, include_ref=not skip_ref_check
-        )
-        # Construct CuTe Pointers
-        if stream_ab:
-            a_cute, a_torch, b_cute, b_torch = (
-                construct_ab_cute_pointers_emulated_streamed(
-                    mnkl,
-                    a_dtype,
-                    b_dtype,
-                    a_major,
-                    b_major,
-                    init_normal=init_normal,
-                    normal_mean=normal_mean,
-                    normal_std=normal_std,
-                )
-            )
-            a_ptr = a_cute.iterator
-            b_ptr = b_cute.iterator
-            c_ptr = make_ptr(
-                c_dtype, c.data_ptr(), cutlass.AddressSpace.gmem, assumed_align=16
-            )
-            scope_tensors = [a_cute, b_cute, a_torch, b_torch]
-        else:
-            a_ptr, b_ptr, c_ptr, a_cute, b_cute = construct_abc_cute_pointers_emulated(
-                a_f32_ref,
-                b_f32_ref,
-                c,
-                a_dtype,
-                b_dtype,
-                c_dtype,
-            )
-            scope_tensors = [a_f32_ref, b_f32_ref, a_cute, b_cute]
-
-        jit_args = cutlass.testing.JitArguments(
-            a_ptr,
-            b_ptr,
-            sfa_reordered.iterator,
-            sfb_reordered.iterator,
-            c_ptr,
-            (m, n, k, l),
-            current_stream,
-        )
-        # Keep references to external variables (e.g., Torch tensors when taking a view)
-        jit_args.add_to_scope(
-            [sfa_reordered, sfb_reordered, c] + scope_tensors
-        )
-        return jit_args
-
-    workspace_count = 1
-    if use_cold_l2:
-        if stream_ab:
-            # The outer reference tensors do not exist in streamed perf mode;
-            # size the workspace arithmetically (uint8 for width<=8 floats and
-            # int4, matching cute_tensor_like's storage rule).
-            def _storage_elem_bytes(dt):
-                if (dt.is_float and dt.width <= 8) or (
-                    dt.is_integer and dt.width == 4
-                ):
-                    return 1
-                return dt.width // 8
-
-            compute_workspace_bytes = (
-                m * k * l * _storage_elem_bytes(a_dtype)
-                + n * k * l * _storage_elem_bytes(b_dtype)
-                + m * n * l * _storage_elem_bytes(c_dtype)
-            )
-        else:
-            compute_workspace_bytes = (
-                a_f32_ref.numel() * a_f32_ref.element_size()
-                + b_f32_ref.numel() * b_f32_ref.element_size()
-                + c.numel() * c.element_size()
-            )
-        one_workspace_bytes = (
-            compute_workspace_bytes
-            + sfa_torch.numel() * sfa_torch.element_size()
-            + sfb_torch.numel() * sfb_torch.element_size()
-        )
-        workspace_count = cutlass.testing.get_workspace_count(
-            one_workspace_bytes, warmup_iterations, iterations
-        )
-
-    exec_time = cutlass.testing.benchmark(
-        compiled_gemm,
-        workspace_generator=generate_inputs,
-        workspace_count=workspace_count,
-        stream=current_stream,
-        warmup_iterations=warmup_iterations,
-        iterations=iterations,
-        use_cupti=benchmark == "cupti",
-    )
-
-    return exec_time  # Return execution time in microseconds
+    cfg = locals()
+    gemm_obj = cfg.pop("gemm_obj")
+    cfg.update(cfg.pop("kwargs"))
+    executable = compile(_gemm_obj=gemm_obj, **cfg)
+    tensors = prepare_tensors(_gemm_obj=gemm_obj, **cfg)
+    run(executable, tensors, tensors["launch_args"][-1])
+    _verify_output(executable, tensors, tensors["metadata"])
+    return _benchmark(executable, tensors, tensors["metadata"])
 
 
-def run(
+def run_dynamic_standalone(**cfg):
+    """Run the dynamic-MNK path without the conservative concrete-shape gate."""
+    return run_scaled_mm_with_emulated_dtype(**_resolve_dynamic_arguments(**cfg))
+
+
+def run_standalone(
     mnkl: Tuple[int, int, int, int],
     a_dtype: Type[cutlass.Numeric],
     b_dtype: Type[cutlass.Numeric],
@@ -1553,27 +1826,21 @@ def run(
     benchmark: str = "default",
     **kwargs,
 ):
-    """
-    Execute the appropriate GEMM function based on dtype.
-    """
-    scheduler_map = {
-        "static_persistent": StaticPersistentTileScheduler,
-        "clc_dynamic_persistent": ClcDynamicPersistentTileScheduler,
-    }
-    scheduler_type = scheduler_map.get(scheduler, StaticPersistentTileScheduler)
-
-    m, n, k, l = mnkl
-    # Configure gemm kernel
-    gemm = Sm107BlockScaledPersistentDenseGemmMixedClustersKernel(
-        sf_vec_size,
-        mma_inst_shape,
-        mma_tiler,
-        preferred_cluster_shape_mn,
-        fallback_cluster_shape_mn,
-        prefetch_dist,
-        swizzle_size,
-        raster_order,
-        scheduler_type,
+    """Check the concrete problem shape and run the standalone GEMM."""
+    gemm = _make_dynamic_gemm(
+        mnkl=mnkl,
+        a_dtype=a_dtype,
+        b_dtype=b_dtype,
+        c_dtype=c_dtype,
+        sf_vec_size=sf_vec_size,
+        mma_tiler=mma_tiler,
+        mma_inst_shape=mma_inst_shape,
+        preferred_cluster_shape_mn=preferred_cluster_shape_mn,
+        fallback_cluster_shape_mn=fallback_cluster_shape_mn,
+        prefetch_dist=prefetch_dist,
+        scheduler=scheduler,
+        swizzle_size=swizzle_size,
+        raster_order=raster_order,
     )
 
     # Skip unsupported testcase
@@ -1616,7 +1883,7 @@ def run(
         a_major,
         b_major,
         c_major,
-        mma_tiler,
+        mma_tiler[:2],
         preferred_cluster_shape_mn,
         fallback_cluster_shape_mn,
         tolerance,
@@ -1803,7 +2070,7 @@ if __name__ == "__main__":
     )
 
     # Execute GEMM with appropriate function based on dtype
-    run(
+    run_standalone(
         args.mnkl,
         args.a_dtype,
         args.b_dtype,
