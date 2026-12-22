@@ -848,8 +848,21 @@ struct CollectiveMma<
     static_assert((0 <= K_PIPE_MMAS) && (K_PIPE_MMAS <  K_PIPE_MAX),
         "ERROR : Incorrect number of MMAs in flight");
 
-    // We release buffers to producer warps(dma load) with some mmas in flight
     PipelineState smem_pipe_release = smem_pipe_read;
+    auto release_stage = [&] {
+      // In a cluster, only selected lanes signal each empty barrier on behalf
+      // of the warp group. WGMMA wait covers A/B, but the ordinary shared
+      // loads of SFA/SFB must also finish in every warp before stage reuse.
+      if constexpr (size(ClusterShape{}) > 1) {
+        // Use the same per-consumer barrier as the subsequent Stream-K fixup.
+        // Physical warp group 0 is the producer.
+        auto barrier = canonical_warp_group_idx() == 1
+            ? arch::ReservedNamedBarriers::StreamkBarrier0
+            : arch::ReservedNamedBarriers::StreamkBarrier1;
+        arch::NamedBarrier(NumThreadsPerWarpGroup, barrier).arrive_and_wait_unaligned();
+      }
+      pipeline.consumer_release(smem_pipe_release);
+    };
 
     // Per block scale values for operand A and B
     // Since scale factors always broadcast across MMA_K we slice that away
@@ -949,7 +962,7 @@ struct CollectiveMma<
 
         warpgroup_wait<0>();
         if (is_last) {
-          pipeline.consumer_release(smem_pipe_release); // Unlock previous tile
+          release_stage();
           ++smem_pipe_read;
           barrier_token = pipeline.consumer_try_wait(smem_pipe_read);
         }
@@ -1038,7 +1051,7 @@ struct CollectiveMma<
         }
         warpgroup_wait<0>();
         if (is_last) {
-          pipeline.consumer_release(smem_pipe_release); // Unlock previous tile
+          release_stage();
         }
         // Block scale the accumulators with reg tensor `tCrSFA_local` and `tCrSFB`
         if constexpr (ScaleMsPerWave == 1 && ScaleNsPerTile == 1) {
