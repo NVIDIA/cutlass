@@ -173,8 +173,10 @@ class RMSNormConfig:
         # Compute cluster size (SM90+ only)
         self.cluster_n = self._compute_cluster_n(N, dtype, self.sm_version)
 
-        # N per CTA for cluster case
-        self.N_per_cta = N // self.cluster_n
+        # N per CTA for cluster case (rounded up to a full vector per CTA)
+        v = self.vec_size
+        c = self.cluster_n
+        self.N_per_cta = ((N + c * v - 1) // (c * v)) * v
 
         # Thread configuration using static methods
         self.threads_per_row = self._compute_threads_per_row(self.N_per_cta)
