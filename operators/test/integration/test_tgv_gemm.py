@@ -121,6 +121,11 @@ def test_tgv_not_returned_for_row_major_B():
 #
 #   The PDL dependency is captured in the CUDA graph and verified by asserting the expected from port.
 #
+#   All launches and stream joins are issued by this host thread. Use thread-local
+#   capture so unrelated CUDA work from other backends' background threads in the
+#   pytest worker cannot invalidate these graphs. CUDA capture restrictions still
+#   apply to calls made by the capturing thread, including both PDL streams.
+#
 #   For more details about PDL in CUDA graphs, see:
 #       https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/programmatic-dependent-launch.html#use-in-cuda-graphs
 def _check_cuda(error: cuda_runtime.cudaError_t, operation: str) -> None:
@@ -324,7 +329,7 @@ def test_tgv_pdl_stream_serialization(
     stream = torch.cuda.Stream()
 
     graph = torch.cuda.CUDAGraph(keep_graph=True)
-    with torch.cuda.graph(graph, stream=stream):
+    with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
         producer.run(producer_args, producer_artifact, stream=stream)
         consumer.run(consumer_args, consumer_artifact, stream=stream)
 
@@ -408,7 +413,7 @@ def test_tgv_pdl_programmatic_event(
         consumer_artifact = operator.compile(consumer_args)
 
         graph = torch.cuda.CUDAGraph(keep_graph=True)
-        with torch.cuda.graph(graph, stream=stream1):
+        with torch.cuda.graph(graph, stream=stream1, capture_error_mode="thread_local"):
             operator.run(producer_args, producer_artifact, stream=stream1)
             (error,) = cuda_runtime.cudaStreamWaitEvent(
                 cuda_runtime.cudaStream_t(stream2.cuda_stream),
