@@ -99,7 +99,7 @@ def test_gemm_sm100(
 
     # Create a CUDA Graph to run our compiled Operator N times
     g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
+    with torch.cuda.graph(g, capture_error_mode="thread_local"):
         # Run N iterations of our compiled Operator on the current stream
         for _ in range(n_iterations):
             operator.run(
@@ -139,7 +139,7 @@ def test_gemm_sm100(
         )
 
     # Run without CUDA graph and time it
-    start.record()
+    start.record(stream)
     for _ in range(n_iterations):
         operator.run(
             args,
@@ -148,7 +148,7 @@ def test_gemm_sm100(
             assume_supported_args=True,
             device_properties=device_properties,
         )
-    end.record()
+    end.record(stream)
     torch.cuda.synchronize()
     without_graph_time = start.elapsed_time(end)
 
