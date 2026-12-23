@@ -144,7 +144,7 @@ class HSTUAttentionForwardAmpere(object):
         smem_k_block_size = 64 if self._head_dim_padded % 64 == 0 else 32
         swizzle_bits = 3 if smem_k_block_size == 64 else 2
         sQ_layout_atom = cute.make_composed_layout(
-            cute.make_swizzle(swizzle_bits, 4, 3),
+            cute.make_swizzle(swizzle_bits, 3, 3),
             0,
             cute.make_layout((8, smem_k_block_size), stride=(smem_k_block_size, 1)),
         )
@@ -875,8 +875,7 @@ class HSTUAttentionForwardAmpere(object):
         rO = cute.make_rmem_tensor(acc_O.layout, self._dtype)
         rO.store(acc_O.load().to(self._dtype))
         # reuse sQ's data iterator
-        sO_iter = cute.recast_ptr(sQ.iterator, sO_layout.inner)
-        sO = cute.make_tensor(sO_iter, sO_layout.outer)
+        sO = cute.make_tensor(sQ.iterator, sO_layout)
         smem_copy_atom_O = cute.make_copy_atom(
             cute.nvgpu.CopyUniversalOp(), self._dtype
         )
