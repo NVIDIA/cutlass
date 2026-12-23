@@ -2545,9 +2545,24 @@ def make_swizzle(
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> Swizzle:
-    # canonicalize to <0, 4, 3> for identity swizzle (as compiler assumes <0, 4, 3>)
-    if not isinstance(b, int) or not isinstance(m, int) or not isinstance(s, int):
+    if (
+        not isinstance(b, int)
+        or isinstance(b, bool)
+        or not isinstance(m, int)
+        or isinstance(m, bool)
+        or not isinstance(s, int)
+        or isinstance(s, bool)
+    ):
         raise ValueError("b, m, and s must be int")
+    if b < 0:
+        raise ValueError(f"b (BBits) must be non-negative, got {b}")
+    if m < 0:
+        raise ValueError(f"m (MBase) must be non-negative, got {m}")
+    if abs(s) < b:
+        raise ValueError(
+            f"abs(s) must be >= b for a valid involutive swizzle, got b={b}, m={m}, s={s}"
+        )
+    # canonicalize to <0, 4, 3> for identity swizzle (as compiler assumes <0, 4, 3>)
     if b == 0:
         m, s = 4, 3
     ty = ir.Type.parse(f'!cute.swizzle<"S<{b},{m},{s}>">')

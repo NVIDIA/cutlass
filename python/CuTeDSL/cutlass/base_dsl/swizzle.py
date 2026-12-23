@@ -66,6 +66,26 @@ class Swizzle:
     mbase: int
     sshift: int
 
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.bbits, int)
+            or isinstance(self.bbits, bool)
+            or not isinstance(self.mbase, int)
+            or isinstance(self.mbase, bool)
+            or not isinstance(self.sshift, int)
+            or isinstance(self.sshift, bool)
+        ):
+            raise ValueError("bbits, mbase, and sshift must be int")
+        if self.bbits < 0:
+            raise ValueError(f"bbits must be non-negative, got {self.bbits}")
+        if self.mbase < 0:
+            raise ValueError(f"mbase must be non-negative, got {self.mbase}")
+        if abs(self.sshift) < self.bbits:
+            raise ValueError(
+                f"abs(sshift) must be >= bbits for a valid involutive swizzle, "
+                f"got bbits={self.bbits}, mbase={self.mbase}, sshift={self.sshift}"
+            )
+
     @classmethod
     def from_name(cls, name: str) -> "Swizzle":
         """Construct a ``Swizzle`` from its canonical name string.
