@@ -1,9 +1,9 @@
 ![ALT](./media/images/gemm-hierarchy-with-epilogue-no-labels.png "Complete CUDA GEMM decomposition")
 # Overview
 
-# CUTLASS 4.9.0
+# CUTLASS 4.9.1
 
-_CUTLASS 4.9.0 - Dec. 2026_
+_CUTLASS 4.9.1 - Dec. 2026_
 
 CUTLASS is a collection of abstractions for implementing high-performance matrix-matrix multiplication (GEMM)
 and related computations at all levels and scales within CUDA. It incorporates strategies for
@@ -96,6 +96,9 @@ To get started quickly - please refer :
   - EFC `gelu` now uses the erf form and matches `torch.nn.functional.gelu`; it previously used the tanh approximation. `silu` and `gelu` evaluate narrow inputs in Float32 and round once, which fixes inaccurate float16 results.
   - EFC reductions now fold and accumulate in the destination tensor's data type, which must be 32-bit wide.
   - TMA descriptor prefetches on CuTe atoms are no longer hoisted the CuTe extensions compiler. The dynamic stride folding issue is still a known issue.
+  - Fixed a performance regression introduced in 4.9.0 where FP32-to-BF16 vector conversions could trigger excessive register spilling in warp-specialized kernels, including SDPA backward on Hopper.
+  - Fixed a performance regression introduced in 4.9.0 where FastDivmodDivisor parameter loads sink past setmaxnreg, causing heavy register spills in warp-specialized SM100 kernels.
+  - Fixed tcgen05 UMMA shared-memory descriptors to use the v2 encoding on all targets (SM100, SM103 and SM107). The start-address and leading-byte-offset fields are now wide enough to address SM107's full shared memory. Previously, kernels compiled for sm_100f or sm_103f could not use the full shared memory capacity of sm_107 devices.
 
 * Documentation updates:
     - Updated the CUTLASS Python [deprecation policy](https://docs.nvidia.com/cutlass/latest/media/docs/pythonDSL/deprecation.html). A deprecated API is now removed no earlier than four minor releases after the release that deprecated it, instead of the following minor release. Breaking changes (e.g. removing an API without an alternative) will only occur at a major version change.
@@ -137,7 +140,7 @@ To get started quickly - please refer :
   - vLLM: [main (97245ef)](https://github.com/vllm-project/vllm/commit/97245ef4e5764a99ab2933bffe71f907fcedaadb)
 
 ## CUTLASS Operator API
-- **CUTLASS Operator API v0.4.0**
+- **CUTLASS Operator API v0.4.1**
 
 
 * **cutlass_profiler is now available for CUTLASS Python.**
@@ -236,6 +239,8 @@ To get started quickly - please refer :
   - Custom operation classes built on the EFC kernel that do not opt into the
     folded C/D partition modes ``((ATOM_M, MMA_M), (ATOM_N, MMA_N), ...)`` keep
     the previous unfolded modes and get a ``DeprecationWarning``.
+
+* Fix a bug that prevented serialization of Sm107DenseGemmDataDrivenSyncOperator.
 
 ## C++
 * Added Rubin back-to-back GEMMs with PDL vs Data-Driven Synchronization with an [example](https://github.com/NVIDIA/cutlass/tree/main/examples/121_rubin_data_driven_sync_gemm/121_rubin_data_driven_sync_gemm.cu).
