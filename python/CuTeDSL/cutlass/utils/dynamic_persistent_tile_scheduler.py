@@ -269,14 +269,16 @@ class ClcDynamicPersistentTileSchedulerParams(MixedClusterParamsMixin):
         if self.swizzle_size == 1 and self._raster_along_m:
             return problem_ceiling_cta_mnl  # type: ignore[return-value]
         else:
-            # If swizzling is enabled or raster_along_n,
-            # we are going to map from a linear idx to tile id manually.
-            num_problem_cta_count = cute.size(problem_ceiling_cta_mnl, loc=loc, ip=ip)
-            num_ctas_per_cluster = cute.size(self.cluster_shape_mn, loc=loc, ip=ip)
-            return (
-                *self.cluster_shape_mn,
-                num_problem_cta_count // num_ctas_per_cluster,
-            )
+            # If swizzling is enabled or raster_along_n, cluster ids are mapped
+            # to tiles through ``problem_layout_ncluster_mnl``. Launch one
+            # cluster per slot of that layout: with ``swizzle_size > 1`` it is
+            # rounded up to the swizzle group, and any slot past the unpadded
+            # cluster count would otherwise never be handed out, silently
+            # dropping the tiles that land there. Padded slots decode to tiles
+            # past the problem bounds, which TMA clips, matching the static
+            # scheduler's behavior.
+            num_clusters = cute.size(self.problem_layout_ncluster_mnl, loc=loc, ip=ip)
+            return (*self.cluster_shape_mn, num_clusters)
 
 
 # Set explicit signature for Sphinx documentation to avoid issues with @dsl_user_op decorator
