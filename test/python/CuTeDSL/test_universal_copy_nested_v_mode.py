@@ -32,6 +32,7 @@ import cuda.bindings.runtime as cudart
 import cutlass
 import cutlass.cute as cute
 import cutlass.cute.runtime as crt
+from cutlass.base_dsl.common import DSLRuntimeError
 
 
 def _has_cuda() -> bool:
@@ -77,8 +78,8 @@ def _make_fake_pair(dtype, shape=(16, _N), assumed_align=16):
     )
 
 
-def _run_gpu_copy(dtype, ctype, host_src_vals, sentinel, launch_builder):
-    """Allocate device buffers, run ``launch_builder(p_src, p_dst)``, and return host dst."""
+def _run_gpu_copy(dtype, ctype, host_src_vals, sentinel, run_fn):
+    """Allocate device buffers, run ``run_fn(p_src, p_dst)``, and return host dst."""
     n_elems = len(host_src_vals)
     nbytes = n_elems * ctypes.sizeof(ctype)
     err, d_src = cudart.cudaMalloc(nbytes)
@@ -110,7 +111,6 @@ def _run_gpu_copy(dtype, ctype, host_src_vals, sentinel, launch_builder):
 
         p_src = crt.make_ptr(dtype, d_src, cutlass.AddressSpace.gmem, assumed_align=16)
         p_dst = crt.make_ptr(dtype, d_dst, cutlass.AddressSpace.gmem, assumed_align=16)
-        run_fn = launch_builder()
         run_fn(p_src, p_dst)
         (sync_err,) = cudart.cudaDeviceSynchronize()
         if sync_err != cudart.cudaError_t.cudaSuccess:
@@ -131,91 +131,108 @@ def _run_gpu_copy(dtype, ctype, host_src_vals, sentinel, launch_builder):
         cudart.cudaFree(d_src)
 
 
+_BAD = (((4, 4),), ((_N, 1),))
+_GOOD = (((4, 4),), ((1, _N),))
+_PARTIAL = ((((2, 2), 4),), (((1, _N), 2),))
+
+
+@cute.kernel
+def _roundtrip(
+    src: cute.Tensor,
+    dst: cute.Tensor,
+    dtype: cutlass.Constexpr,
+    spec: cutlass.Constexpr,
+    mode: cutlass.Constexpr,
+    bits: cutlass.Constexpr,
+    unroll: cutlass.Constexpr,
+):
+    layout = cute.make_layout(spec[0], stride=spec[1])
+    s = cute.make_tensor(src.iterator, layout)
+    d = cute.make_tensor(dst.iterator, layout)
+    frg = cute.make_rmem_tensor(layout.shape, dtype)
+    if cutlass.const_expr(bits is None):
+        atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), dtype)
+    else:
+        atom = cute.make_copy_atom(
+            cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=bits
+        )
+    if cutlass.const_expr(mode == "tiled"):
+        atom = cute.make_tiled_copy_tv(
+            atom,
+            cute.make_layout((4, 32), stride=(32, 1)),
+            cute.make_layout((4, 4), stride=(1, 4)),
+        )
+    if cutlass.const_expr(mode == "atom_call"):
+        cute.copy_atom_call(atom, s, frg)
+        cute.copy_atom_call(atom, frg, d)
+    else:
+        cute.copy(atom, s, frg, unroll_factor=unroll)
+        cute.copy(atom, frg, d, unroll_factor=unroll)
+
+
+def _ptx(
+    spec, dtype=cutlass.Float32, *, mode="copy", bits=None, unroll=None,
+    align=16, arch=None,
+):
+    @cute.jit
+    def run(src: cute.Tensor, dst: cute.Tensor):
+        _roundtrip(src, dst, dtype, spec, mode, bits, unroll).launch(
+            grid=[1, 1, 1], block=[1, 1, 1]
+        )
+
+    pair = _make_fake_pair(dtype, assumed_align=align)
+    return _compile_and_get_ptx(run, *pair, arch=arch)
+
+
 class TestUniversalCopyNestedVMode(unittest.TestCase):
+    def _check_scalar(self, ptx, count=16, scalar="b32"):
+        self.assertEqual(_VEC_MEM_RE.findall(ptx), [])
+        for op, pattern in (("ld", _LD_GLOBAL_RE), ("st", _ST_GLOBAL_RE)):
+            lines = pattern.findall(ptx)
+            self.assertEqual(len(lines), count, lines)
+            for line in lines:
+                self.assertIn(f"{op}.global.{scalar}", line)
+
+    def _check_loads(self, ptx, count, pattern):
+        loads = _LD_GLOBAL_RE.findall(ptx)
+        self.assertEqual(len(loads), count, loads)
+        for line in loads:
+            self.assertRegex(line, pattern)
+
+    def test_explicit_width_is_preserved(self):
+        # Auto would use 128 bits here. Narrower requests must stay narrow.
+        for mode in ("copy", "atom_call", "tiled"):
+            with self.subTest(mode=mode, bits=32):
+                self._check_scalar(_ptx(_GOOD, mode=mode, bits=32))
+            with self.subTest(mode=mode, bits=64):
+                self._check_loads(_ptx(_GOOD, mode=mode, bits=64), 8, _VEC64_LD_RE)
+
+    def test_illegal_explicit_width_is_rejected(self):
+        # Scalar fallback is only valid for automatic width selection.
+        for mode in ("copy", "tiled"):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(DSLRuntimeError, "cannot vectorize"):
+                    _ptx(_BAD, mode=mode, bits=128)
+
     def test_nested_nonunit_leading_stride_falls_back_to_scalar(self):
-        cases = [
-            (cutlass.Float32, "b32", "+256"),
-            (cutlass.Float16, "b16", "+128"),
-            (cutlass.Float64, "b64", "+512"),
-            (cutlass.Float8E4M3FN, "b8", "+64"),
-            (cutlass.Int8, "b8", "+64"),
-        ]
-        for dtype, scalar_type, row1_offset in cases:
+        for dtype in (
+            cutlass.Float32, cutlass.Float16, cutlass.Float64,
+            cutlass.Float8E4M3FN, cutlass.Int8,
+        ):
             with self.subTest(dtype=dtype.__name__):
-
-                @cute.kernel
-                def kernel(src: cute.Tensor, dst: cute.Tensor, dt: cutlass.Constexpr = dtype):
-                    layout = cute.make_layout(((4, 4),), stride=((_N, 1),))
-                    s = cute.make_tensor(src.iterator, layout)
-                    d = cute.make_tensor(dst.iterator, layout)
-                    frg = cute.make_rmem_tensor(layout.shape, dt)
-                    atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), dt)
-                    cute.copy(atom, s, frg)
-                    cute.copy(atom, frg, d)
-
-                @cute.jit
-                def run(src: cute.Tensor, dst: cute.Tensor):
-                    kernel(src, dst).launch(grid=[1, 1, 1], block=[1, 1, 1])
-
-                fa, fc = _make_fake_pair(dtype)
-                ptx = _compile_and_get_ptx(run, fa, fc)
+                ptx = _ptx(_BAD, dtype)
+                self._check_scalar(ptx, scalar=f"b{dtype.width}")
+                offset = _N * dtype.width // 8
                 loads = _LD_GLOBAL_RE.findall(ptx)
-                stores = _ST_GLOBAL_RE.findall(ptx)
-                self.assertEqual(_VEC_MEM_RE.findall(ptx), [], ptx)
-                self.assertEqual(len(loads), 16, loads)
-                self.assertEqual(len(stores), 16, stores)
-                for line in loads:
-                    self.assertIn(f"ld.global.{scalar_type}", line)
-                self.assertTrue(
-                    any(row1_offset in line for line in loads),
-                    f"Expected row-1 offset {row1_offset} in loads: {loads}",
-                )
+                self.assertTrue(any(f"+{offset}]" in line for line in loads), loads)
 
     def test_nested_unit_leading_stride_vectorizes(self):
-        @cute.kernel
-        def kernel(src: cute.Tensor, dst: cute.Tensor):
-            layout = cute.make_layout(((4, 4),), stride=((1, _N),))
-            s = cute.make_tensor(src.iterator, layout)
-            d = cute.make_tensor(dst.iterator, layout)
-            frg = cute.make_rmem_tensor(layout.shape, cutlass.Float32)
-            atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Float32)
-            cute.copy(atom, s, frg)
-            cute.copy(atom, frg, d)
-
-        @cute.jit
-        def run(src: cute.Tensor, dst: cute.Tensor):
-            kernel(src, dst).launch(grid=[1, 1, 1], block=[1, 1, 1])
-
-        fa, fc = _make_fake_pair(cutlass.Float32)
-        ptx = _compile_and_get_ptx(run, fa, fc)
-        loads = _LD_GLOBAL_RE.findall(ptx)
-        self.assertEqual(len(loads), 4, loads)
-        for line in loads:
-            self.assertRegex(line, _VEC128_LD_RE)
+        self._check_loads(_ptx(_GOOD), 4, _VEC128_LD_RE)
 
     def test_nested_partial_contiguous_vectorizes_to_legal_width(self):
-        @cute.kernel
-        def kernel(src: cute.Tensor, dst: cute.Tensor):
-            layout = cute.make_layout((((2, 2), 4),), stride=(((1, _N), 2),))
-            s = cute.make_tensor(src.iterator, layout)
-            d = cute.make_tensor(dst.iterator, layout)
-            frg = cute.make_rmem_tensor(layout.shape, cutlass.Float32)
-            atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Float32)
-            cute.copy(atom, s, frg)
-            cute.copy(atom, frg, d)
-
-        @cute.jit
-        def run(src: cute.Tensor, dst: cute.Tensor):
-            kernel(src, dst).launch(grid=[1, 1, 1], block=[1, 1, 1])
-
-        fa, fc = _make_fake_pair(cutlass.Float32)
-        ptx = _compile_and_get_ptx(run, fa, fc)
-        loads = _LD_GLOBAL_RE.findall(ptx)
-        self.assertEqual(_VEC128_LD_RE.findall(ptx), [], loads)
-        self.assertEqual(len(loads), 8, loads)
-        for line in loads:
-            self.assertRegex(line, _VEC64_LD_RE)
-        self.assertTrue(any("+256" in line for line in loads), loads)
+        ptx = _ptx(_PARTIAL)
+        self._check_loads(ptx, 8, _VEC64_LD_RE)
+        self.assertTrue(any("+256]" in line for line in _LD_GLOBAL_RE.findall(ptx)))
 
     def test_nested_both_src_and_dst_nonunit_leading_stride(self):
         @cute.kernel
@@ -235,11 +252,7 @@ class TestUniversalCopyNestedVMode(unittest.TestCase):
 
         fa, fc = _make_fake_pair(cutlass.Float32)
         ptx = _compile_and_get_ptx(run, fa, fc)
-        loads = _LD_GLOBAL_RE.findall(ptx)
-        self.assertEqual(_VEC_MEM_RE.findall(ptx), [], ptx)
-        self.assertEqual(len(loads), 16, loads)
-        for line in loads:
-            self.assertIn("ld.global.b32", line)
+        self._check_scalar(ptx)
 
     def test_nested_dst_nonunit_leading_stride_g2g(self):
         @cute.kernel
@@ -257,39 +270,7 @@ class TestUniversalCopyNestedVMode(unittest.TestCase):
 
         fa, fc = _make_fake_pair(cutlass.Float32)
         ptx = _compile_and_get_ptx(run, fa, fc)
-        loads = _LD_GLOBAL_RE.findall(ptx)
-        stores = _ST_GLOBAL_RE.findall(ptx)
-        self.assertEqual(_VEC_MEM_RE.findall(ptx), [], ptx)
-        self.assertEqual(len(loads), 16, loads)
-        self.assertEqual(len(stores), 16, stores)
-        for line in loads:
-            self.assertIn("ld.global.b32", line)
-        for line in stores:
-            self.assertIn("st.global.b32", line)
-
-    def test_nested_broadcast_stride_zero(self):
-        @cute.kernel
-        def kernel(src: cute.Tensor, dst: cute.Tensor):
-            layout = cute.make_layout(((4, 4),), stride=((0, 1),))
-            s = cute.make_tensor(src.iterator, layout)
-            d = cute.make_tensor(dst.iterator, layout)
-            frg = cute.make_rmem_tensor(layout.shape, cutlass.Float32)
-            atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Float32)
-            cute.copy(atom, s, frg)
-            cute.copy(atom, frg, d)
-
-        @cute.jit
-        def run(src: cute.Tensor, dst: cute.Tensor):
-            kernel(src, dst).launch(grid=[1, 1, 1], block=[1, 1, 1])
-
-        fa, fc = _make_fake_pair(cutlass.Float32)
-        ptx = _compile_and_get_ptx(run, fa, fc)
-        loads = _LD_GLOBAL_RE.findall(ptx)
-        self.assertEqual(_VEC128_LD_RE.findall(ptx), [], loads)
-        self.assertEqual(_VEC_MEM_RE.findall(ptx), [], ptx)
-        self.assertGreater(len(loads), 0, ptx)
-        for line in loads:
-            self.assertIn("ld.global.b32", line)
+        self._check_scalar(ptx)
 
     def test_nested_dynamic_leading_stride(self):
         @cute.kernel
@@ -308,117 +289,30 @@ class TestUniversalCopyNestedVMode(unittest.TestCase):
 
         fa, fc = _make_fake_pair(cutlass.Float32)
         ptx = _compile_and_get_ptx(run, fa, fc, cutlass.Int32(_N))
+        self._check_scalar(ptx)
+
+    def test_nested_broadcast_stride_zero(self):
+        ptx = _ptx((((4, 4),), ((0, 1),)))
+        self.assertEqual(_VEC_MEM_RE.findall(ptx), [])
         loads = _LD_GLOBAL_RE.findall(ptx)
-        self.assertEqual(_VEC_MEM_RE.findall(ptx), [], ptx)
-        self.assertEqual(len(loads), 16, loads)
+        self.assertTrue(loads)
         for line in loads:
             self.assertIn("ld.global.b32", line)
 
     def test_nested_with_rest_mode_and_unroll_factor(self):
-        for unroll_factor, expected_loads in ((None, 32), (1, 16)):
-            with self.subTest(unroll_factor=unroll_factor):
-
-                @cute.kernel
-                def kernel(
-                    src: cute.Tensor,
-                    dst: cute.Tensor,
-                    uf: cutlass.Constexpr = unroll_factor,
-                ):
-                    layout = cute.make_layout(((4, 4), 2), stride=((_N, 1), 4))
-                    s = cute.make_tensor(src.iterator, layout)
-                    d = cute.make_tensor(dst.iterator, layout)
-                    frg = cute.make_rmem_tensor(layout.shape, cutlass.Float32)
-                    atom = cute.make_copy_atom(
-                        cute.nvgpu.CopyUniversalOp(), cutlass.Float32
-                    )
-                    cute.copy(atom, s, frg, unroll_factor=uf)
-                    cute.copy(atom, frg, d, unroll_factor=uf)
-
-                @cute.jit
-                def run(src: cute.Tensor, dst: cute.Tensor):
-                    kernel(src, dst).launch(grid=[1, 1, 1], block=[1, 1, 1])
-
-                fa, fc = _make_fake_pair(cutlass.Float32)
-                ptx = _compile_and_get_ptx(run, fa, fc)
-                loads = _LD_GLOBAL_RE.findall(ptx)
-                self.assertEqual(_VEC_MEM_RE.findall(ptx), [], ptx)
-                self.assertEqual(len(loads), expected_loads, loads)
-                for line in loads:
-                    self.assertIn("ld.global.b32", line)
+        spec = (((4, 4), 2), ((_N, 1), 4))
+        for unroll, count in ((None, 32), (1, 16)):
+            with self.subTest(unroll=unroll):
+                self._check_scalar(_ptx(spec, unroll=unroll), count)
 
     def test_nested_rest_mode_alignment_respected(self):
-        @cute.kernel
-        def kernel(src: cute.Tensor, dst: cute.Tensor):
-            layout = cute.make_layout(((4, 4), 2), stride=((1, _N), 6))
-            s = cute.make_tensor(src.iterator, layout)
-            d = cute.make_tensor(dst.iterator, layout)
-            frg = cute.make_rmem_tensor(layout.shape, cutlass.Float32)
-            atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Float32)
-            cute.copy(atom, s, frg)
-            cute.copy(atom, frg, d)
-
-        @cute.jit
-        def run(src: cute.Tensor, dst: cute.Tensor):
-            kernel(src, dst).launch(grid=[1, 1, 1], block=[1, 1, 1])
-
-        fa, fc = _make_fake_pair(cutlass.Float32)
-        ptx = _compile_and_get_ptx(run, fa, fc)
-        loads = _LD_GLOBAL_RE.findall(ptx)
-        self.assertEqual(_VEC128_LD_RE.findall(ptx), [], loads)
-        self.assertEqual(len(loads), 16, loads)
-        for line in loads:
-            self.assertRegex(line, _VEC64_LD_RE)
+        self._check_loads(_ptx((((4, 4), 2), ((1, _N), 6))), 16, _VEC64_LD_RE)
 
     def test_copy_atom_call_nested_nonunit_leading_stride(self):
-        @cute.kernel
-        def kernel(src: cute.Tensor, dst: cute.Tensor):
-            layout = cute.make_layout(((4, 4),), stride=((_N, 1),))
-            s = cute.make_tensor(src.iterator, layout)
-            d = cute.make_tensor(dst.iterator, layout)
-            frg = cute.make_rmem_tensor(layout.shape, cutlass.Float32)
-            atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Float32)
-            cute.copy_atom_call(atom, s, frg)
-            cute.copy_atom_call(atom, frg, d)
-
-        @cute.jit
-        def run(src: cute.Tensor, dst: cute.Tensor):
-            kernel(src, dst).launch(grid=[1, 1, 1], block=[1, 1, 1])
-
-        fa, fc = _make_fake_pair(cutlass.Float32)
-        ptx = _compile_and_get_ptx(run, fa, fc)
-        loads = _LD_GLOBAL_RE.findall(ptx)
-        self.assertEqual(_VEC_MEM_RE.findall(ptx), [], ptx)
-        self.assertEqual(len(loads), 16, loads)
-        for line in loads:
-            self.assertIn("ld.global.b32", line)
+        self._check_scalar(_ptx(_BAD, mode="atom_call"))
 
     def test_tiled_copy_nested_nonunit_leading_stride(self):
-        @cute.kernel
-        def kernel(src: cute.Tensor, dst: cute.Tensor):
-            atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Float32)
-            tiled = cute.make_tiled_copy_tv(
-                atom,
-                cute.make_layout((4, 32), stride=(32, 1)),
-                cute.make_layout((4, 4), stride=(1, 4)),
-            )
-            layout = cute.make_layout(((4, 4),), stride=((_N, 1),))
-            s = cute.make_tensor(src.iterator, layout)
-            d = cute.make_tensor(dst.iterator, layout)
-            frg = cute.make_rmem_tensor(layout.shape, cutlass.Float32)
-            cute.copy(tiled, s, frg)
-            cute.copy(tiled, frg, d)
-
-        @cute.jit
-        def run(src: cute.Tensor, dst: cute.Tensor):
-            kernel(src, dst).launch(grid=[1, 1, 1], block=[1, 1, 1])
-
-        fa, fc = _make_fake_pair(cutlass.Float32)
-        ptx = _compile_and_get_ptx(run, fa, fc)
-        loads = _LD_GLOBAL_RE.findall(ptx)
-        self.assertEqual(_VEC_MEM_RE.findall(ptx), [], ptx)
-        self.assertEqual(len(loads), 16, loads)
-        for line in loads:
-            self.assertIn("ld.global.b32", line)
+        self._check_scalar(_ptx(_BAD, mode="tiled"))
 
     def test_reused_atom_handles_bad_and_good_independently(self):
         @cute.kernel
@@ -459,194 +353,61 @@ class TestUniversalCopyNestedVMode(unittest.TestCase):
         fa2, fc2 = _make_fake_pair(cutlass.Float32)
         ptx = _compile_and_get_ptx(run, fa1, fc1, fa2, fc2)
         loads = _LD_GLOBAL_RE.findall(ptx)
-        scalar_loads = [l for l in loads if "ld.global.b32" in l]
-        vec128_loads = [l for l in loads if _VEC128_LD_RE.search(l)]
+        scalar_loads = [line for line in loads if "ld.global.b32" in line]
+        vec128_loads = [line for line in loads if _VEC128_LD_RE.search(line)]
         self.assertEqual(len(scalar_loads), 16, loads)
         self.assertEqual(len(vec128_loads), 4, loads)
 
     def test_sm100_256b_vectorization_preserved(self):
-        @cute.kernel
-        def kernel(src: cute.Tensor, dst: cute.Tensor):
-            layout = cute.make_layout(((8, 4),), stride=((1, _N),))
-            s = cute.make_tensor(src.iterator, layout)
-            d = cute.make_tensor(dst.iterator, layout)
-            frg = cute.make_rmem_tensor(layout.shape, cutlass.Float32)
-            atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Float32)
-            cute.copy(atom, s, frg)
-            cute.copy(atom, frg, d)
+        ptx = _ptx((((8, 4),), ((1, _N),)), align=32, arch="sm_100a")
+        self._check_loads(ptx, 4, _VEC256_LD_RE)
 
+
+@unittest.skipUnless(_HAS_CUDA, "requires a CUDA device")
+class TestUniversalCopyGPU(unittest.TestCase):
+    def _check_copy(
+        self, spec, mode="copy", dtype=cutlass.Float32, ctype=ctypes.c_float, sentinel=-1
+    ):
         @cute.jit
-        def run(src: cute.Tensor, dst: cute.Tensor):
-            kernel(src, dst).launch(grid=[1, 1, 1], block=[1, 1, 1])
+        def run(ps: cute.Pointer, pd: cute.Pointer):
+            layout = cute.make_layout((4, _N), stride=(_N, 1))
+            src = cute.make_tensor(ps, layout)
+            dst = cute.make_tensor(pd, layout)
+            _roundtrip(src, dst, dtype, spec, mode, None, None).launch(
+                grid=[1, 1, 1], block=[1, 1, 1]
+            )
 
-        fa, fc = _make_fake_pair(cutlass.Float32, assumed_align=32)
-        ptx = _compile_and_get_ptx(run, fa, fc, arch="sm_100a")
-        loads = _LD_GLOBAL_RE.findall(ptx)
-        self.assertEqual(len(loads), 4, loads)
-        for line in loads:
-            self.assertRegex(line, _VEC256_LD_RE)
+        values = list(range(4 * _N))
+        if dtype == cutlass.Int8:
+            values = [i % 126 + 1 for i in values]
+        result = _run_gpu_copy(dtype, ctype, values, sentinel, run)
+        rows, cols = (2, 8) if spec == _PARTIAL else (4, 4)
+        for idx, actual in enumerate(result):
+            row, col = divmod(idx, _N)
+            expected = values[idx] if row < rows and col < cols else sentinel
+            self.assertEqual(actual, expected, f"dst[{idx}]")
 
-    @unittest.skipUnless(_HAS_CUDA, "requires a CUDA device")
     def test_gpu_repro_variants(self):
-        n_elems = 4 * _N
-        src_vals = [float(i) for i in range(n_elems)]
-        expected_indices = {r * _N + c for r in range(4) for c in range(4)}
-        for variant in ("nested_bad", "nested_good", "flat"):
-            with self.subTest(variant=variant):
+        for spec in (_BAD, _GOOD, ((4, 4), (_N, 1))):
+            with self.subTest(spec=spec):
+                self._check_copy(spec)
 
-                def make_launcher(v=variant):
-                    @cute.kernel
-                    def kernel(
-                        ps: cute.Pointer, pd: cute.Pointer, var: cutlass.Constexpr = v
-                    ):
-                        if cutlass.const_expr(var == "nested_bad"):
-                            layout = cute.make_layout(((4, 4),), stride=((_N, 1),))
-                        elif cutlass.const_expr(var == "nested_good"):
-                            layout = cute.make_layout(((4, 4),), stride=((1, _N),))
-                        else:
-                            layout = cute.make_layout((4, 4), stride=(_N, 1))
-                        s = cute.make_tensor(ps, layout)
-                        d = cute.make_tensor(pd, layout)
-                        frg = cute.make_rmem_tensor(layout.shape, cutlass.Float32)
-                        atom = cute.make_copy_atom(
-                            cute.nvgpu.CopyUniversalOp(), cutlass.Float32
-                        )
-                        cute.copy(atom, s, frg)
-                        cute.copy(atom, frg, d)
-
-                    @cute.jit
-                    def run(ps: cute.Pointer, pd: cute.Pointer):
-                        kernel(ps, pd).launch(grid=[1, 1, 1], block=[1, 1, 1])
-
-                    return run
-
-                dst_vals = _run_gpu_copy(
-                    cutlass.Float32, ctypes.c_float, src_vals, -1.0, make_launcher
-                )
-                for idx in range(n_elems):
-                    expected = src_vals[idx] if idx in expected_indices else -1.0
-                    self.assertEqual(dst_vals[idx], expected, f"{variant}[{idx}]")
-
-    @unittest.skipUnless(_HAS_CUDA, "requires a CUDA device")
     def test_gpu_nested_partial_contiguous(self):
-        n_elems = 4 * _N
-        src_vals = [float(i) for i in range(n_elems)]
-        expected_indices = {
-            i0 + i1 * _N + i2 * 2
-            for i0 in range(2)
-            for i1 in range(2)
-            for i2 in range(4)
-        }
+        self._check_copy(_PARTIAL)
 
-        def make_launcher():
-            @cute.kernel
-            def kernel(ps: cute.Pointer, pd: cute.Pointer):
-                layout = cute.make_layout((((2, 2), 4),), stride=(((1, _N), 2),))
-                s = cute.make_tensor(ps, layout)
-                d = cute.make_tensor(pd, layout)
-                frg = cute.make_rmem_tensor(layout.shape, cutlass.Float32)
-                atom = cute.make_copy_atom(
-                    cute.nvgpu.CopyUniversalOp(), cutlass.Float32
-                )
-                cute.copy(atom, s, frg)
-                cute.copy(atom, frg, d)
-
-            @cute.jit
-            def run(ps: cute.Pointer, pd: cute.Pointer):
-                kernel(ps, pd).launch(grid=[1, 1, 1], block=[1, 1, 1])
-
-            return run
-
-        dst_vals = _run_gpu_copy(
-            cutlass.Float32, ctypes.c_float, src_vals, -1.0, make_launcher
-        )
-        for idx in range(n_elems):
-            expected = src_vals[idx] if idx in expected_indices else -1.0
-            self.assertEqual(dst_vals[idx], expected, f"partial[{idx}]")
-
-    @unittest.skipUnless(_HAS_CUDA, "requires a CUDA device")
     def test_gpu_nested_bad_multiple_dtypes(self):
-        n_elems = 4 * _N
-        expected_indices = {r * _N + c for r in range(4) for c in range(4)}
-        cases = [
-            (cutlass.Float16, ctypes.c_uint16, list(range(n_elems)), 0xBC00),
-            (cutlass.Float64, ctypes.c_double, [float(i) for i in range(n_elems)], -1.0),
-            (cutlass.Int8, ctypes.c_int8, [(i % 126) + 1 for i in range(n_elems)], -1),
-        ]
-        for dtype, ctype, src_vals, sentinel in cases:
+        for dtype, ctype, sentinel in (
+            (cutlass.Float16, ctypes.c_uint16, 0xBC00),
+            (cutlass.Float64, ctypes.c_double, -1),
+            (cutlass.Int8, ctypes.c_int8, -1),
+        ):
             with self.subTest(dtype=dtype.__name__):
+                self._check_copy(_BAD, dtype=dtype, ctype=ctype, sentinel=sentinel)
 
-                def make_launcher(dt=dtype):
-                    @cute.kernel
-                    def kernel(
-                        ps: cute.Pointer, pd: cute.Pointer, dty: cutlass.Constexpr = dt
-                    ):
-                        layout = cute.make_layout(((4, 4),), stride=((_N, 1),))
-                        s = cute.make_tensor(ps, layout)
-                        d = cute.make_tensor(pd, layout)
-                        frg = cute.make_rmem_tensor(layout.shape, dty)
-                        atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), dty)
-                        cute.copy(atom, s, frg)
-                        cute.copy(atom, frg, d)
-
-                    @cute.jit
-                    def run(ps: cute.Pointer, pd: cute.Pointer):
-                        kernel(ps, pd).launch(grid=[1, 1, 1], block=[1, 1, 1])
-
-                    return run
-
-                dst_vals = _run_gpu_copy(dtype, ctype, src_vals, sentinel, make_launcher)
-                for idx in range(n_elems):
-                    expected = src_vals[idx] if idx in expected_indices else sentinel
-                    self.assertEqual(
-                        dst_vals[idx], expected, f"{dtype.__name__}[{idx}]"
-                    )
-
-    @unittest.skipUnless(_HAS_CUDA, "requires a CUDA device")
     def test_gpu_copy_atom_call_and_tiled_copy(self):
-        n_elems = 4 * _N
-        src_vals = [float(i) for i in range(n_elems)]
-        expected_indices = {r * _N + c for r in range(4) for c in range(4)}
-
-        for mode in ("copy_atom_call", "tiled_copy"):
+        for mode in ("atom_call", "tiled"):
             with self.subTest(mode=mode):
-
-                def make_launcher(m=mode):
-                    @cute.kernel
-                    def kernel(
-                        ps: cute.Pointer, pd: cute.Pointer, use_mode: cutlass.Constexpr = m
-                    ):
-                        layout = cute.make_layout(((4, 4),), stride=((_N, 1),))
-                        s = cute.make_tensor(ps, layout)
-                        d = cute.make_tensor(pd, layout)
-                        frg = cute.make_rmem_tensor(layout.shape, cutlass.Float32)
-                        atom = cute.make_copy_atom(
-                            cute.nvgpu.CopyUniversalOp(), cutlass.Float32
-                        )
-                        if cutlass.const_expr(use_mode == "copy_atom_call"):
-                            cute.copy_atom_call(atom, s, frg)
-                            cute.copy_atom_call(atom, frg, d)
-                        else:
-                            tiled = cute.make_tiled_copy_tv(
-                                atom,
-                                cute.make_layout((4, 32), stride=(32, 1)),
-                                cute.make_layout((4, 4), stride=(1, 4)),
-                            )
-                            cute.copy(tiled, s, frg)
-                            cute.copy(tiled, frg, d)
-
-                    @cute.jit
-                    def run(ps: cute.Pointer, pd: cute.Pointer):
-                        kernel(ps, pd).launch(grid=[1, 1, 1], block=[1, 1, 1])
-
-                    return run
-
-                dst_vals = _run_gpu_copy(
-                    cutlass.Float32, ctypes.c_float, src_vals, -1.0, make_launcher
-                )
-                for idx in range(n_elems):
-                    expected = src_vals[idx] if idx in expected_indices else -1.0
-                    self.assertEqual(dst_vals[idx], expected, f"{mode}[{idx}]")
+                self._check_copy(_BAD, mode=mode)
 
 
 if __name__ == "__main__":
