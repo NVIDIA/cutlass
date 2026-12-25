@@ -251,14 +251,45 @@ public:
   // Methods
   //
 
+  // Set up the tile scheduler. If the user did not set a swizzle size, then pick one from the problem size.
+  static
+  TileSchedulerParams
+  make_scheduler_params(Arguments const& args, void* scheduler_workspace) {
+    auto problem_shape_MNKL = append<4>(args.problem_shape, 1);
+    auto make_params = [&] (TileSchedulerArguments const& scheduler_args) {
+      return TileScheduler::to_underlying_arguments(
+        problem_shape_MNKL, TileShape{}, AtomThrShapeMNK{}, ClusterShape{},
+        args.hw_info, scheduler_args, scheduler_workspace);
+    };
+
+    TileSchedulerParams params = make_params(args.scheduler);
+#if !defined(__CUDACC_RTC__)
+    if constexpr (cute::is_same_v<TileSchedulerParams, detail::PersistentTileSchedulerSm100Params>) {
+      if (args.scheduler.max_swizzle_size < 0) {
+        uint64_t m = cute::size(get<0>(problem_shape_MNKL));
+        uint64_t n = cute::size(get<1>(problem_shape_MNKL));
+        uint64_t k = cute::size(get<2>(problem_shape_MNKL));
+        size_t l2_cache_size = args.hw_info.l2_cache_size != 0 ? args.hw_info.l2_cache_size
+                                                               : KernelHardwareInfo::query_device_l2_cache_size();
+        TileSchedulerArguments scheduler_args = args.scheduler;
+        scheduler_args.max_swizzle_size = TileScheduler::select_swizzle_size(
+          params,
+          m * k * cute::sizeof_bits_v<ElementA> / 8,
+          n * k * cute::sizeof_bits_v<ElementB> / 8,
+          m * n * cute::sizeof_bits_v<ElementD> / 8,
+          l2_cache_size);
+        params = make_params(scheduler_args);
+      }
+    }
+#endif
+    return params;
+  }
+
   // Convert to underlying arguments.
   static
   Params
   to_underlying_arguments(Arguments const& args, void* workspace) {
     (void) workspace;
-    auto problem_shape = args.problem_shape;
-    auto problem_shape_MNKL = append<4>(problem_shape, 1);
-
     // Get SM count if needed, otherwise use user supplied SM count
     int sm_count = args.hw_info.sm_count;
     if (sm_count != 0) {
@@ -289,10 +320,7 @@ public:
       args.problem_shape,
       CollectiveMainloop::to_underlying_arguments(args.problem_shape, args.mainloop, mainloop_workspace, args.hw_info),
       CollectiveEpilogue::to_underlying_arguments(args.problem_shape, args.epilogue, epilogue_workspace),
-      TileScheduler::to_underlying_arguments(
-        problem_shape_MNKL, TileShape{}, AtomThrShapeMNK{}, ClusterShape{},
-        args.hw_info, args.scheduler, scheduler_workspace
-      )
+      make_scheduler_params(args, scheduler_workspace)
       ,args.hw_info
     };
   }

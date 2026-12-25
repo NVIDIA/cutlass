@@ -96,13 +96,35 @@ public:
   };
 
   struct Arguments {
-    int max_swizzle_size = 0;
+    // Negative: the kernel picks a size if it supports doing so, otherwise swizzling is off.
+    // 0 or 1: swizzling is off.
+    int max_swizzle_size = -1;
     RasterOrderOptions raster_order = RasterOrderOptions::Heuristic;
   };
 
   //
   // Static Host Methods
   //
+
+  // Pick a swizzle size from the sizes in bytes of A, B and D (of one batch) and of the L2 cache.
+  //
+  // Without swizzling, one whole input is read again for every cluster along the minor mode. That is cheap while
+  // this input, plus what one minor cluster needs of the other input and the output, stays in the L2 cache.
+  // Otherwise, swizzling reads it once per strip instead.
+  static int
+  select_swizzle_size(Params const& params, uint64_t bytes_a, uint64_t bytes_b, uint64_t bytes_d, uint64_t l2_cache_size) {
+    constexpr int SwizzleSize = 8;
+    bool along_m = params.raster_order_ == RasterOrder::AlongM;
+    uint64_t minor_clusters = along_m ? params.problem_tiles_n_ : params.problem_tiles_m_;
+    if (l2_cache_size == 0 || minor_clusters <= 1) {
+      return 0;
+    }
+    uint64_t reread_input = along_m ? bytes_a : bytes_b;
+    uint64_t other_input  = along_m ? bytes_b : bytes_a;
+    uint64_t footprint = reread_input + (other_input + bytes_d) / minor_clusters;
+    // Data that the whole GPU reads was measured to occupy about twice its size in the L2 cache of B200.
+    return footprint <= l2_cache_size / 2 ? 0 : SwizzleSize;
+  }
 
   template <class ProblemShapeMNKL, class TileShape, class ClusterShape>
   static Params
