@@ -181,7 +181,33 @@ class Sm107DenseGemmUniversalOperator(CuteDslOperator):
                     f"N={ps.N}) to cover at least one cluster of CTA tiles "
                     f"({cluster_m * cta_tile_m}, {cluster_n * cta_tile_n})"
                 )
+        # The tile scheduler validates the problem shape against the settled
+        # rasterization settings; surface that failure here so it is reported
+        # by supports() instead of after compilation in _run().
+        try:
+            self._resolve_launch_rasterization(args)
+        except ValueError as error:
+            return Status.fail(str(error))
         return Status.success()
+
+    def _resolve_launch_rasterization(self, args: GemmArguments) -> tuple[int, str]:
+        """Settle and validate this launch's tile-scheduler rasterization.
+
+        Shared by :meth:`_supports` and :meth:`_run` so both check the same
+        problem shape against the same template.
+        """
+        ps = args.problem_size
+        operands = self.metadata.operands
+        design = self.metadata.design
+        return scheduling.resolve_launch_rasterization(
+            args,
+            design.tile_scheduler.rasterization,
+            self.impl.tile_scheduler_template,
+            (ps.M, ps.N, ps.K, ps.L),
+            a_element_bytes=operands.A.dtype.width // 8,
+            b_element_bytes=operands.B.dtype.width // 8,
+            predicated_store=True,
+        )
 
     def _compile(
         self, args: GemmArguments, target_sm: TargetSm | None = None
@@ -231,18 +257,7 @@ class Sm107DenseGemmUniversalOperator(CuteDslOperator):
         device_properties: DeviceProperties,
     ) -> None:
         """Run a compiled Rubin universal GEMM."""
-        ps = args.problem_size
-        operands = self.metadata.operands
-        design = self.metadata.design
-        swizzle_size, raster_along = scheduling.resolve_launch_rasterization(
-            args,
-            design.tile_scheduler.rasterization,
-            self.impl.tile_scheduler_template,
-            (ps.M, ps.N, ps.K, ps.L),
-            a_element_bytes=operands.A.dtype.width // 8,
-            b_element_bytes=operands.B.dtype.width // 8,
-            predicated_store=True,
-        )
+        swizzle_size, raster_along = self._resolve_launch_rasterization(args)
         workspace_ptr = workspace_utils.get_gmem_workspace_pointer(
             workspace, self._get_workspace_size(args).size_bytes
         )
