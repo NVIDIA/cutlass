@@ -624,6 +624,8 @@ public:
           tmem_deallocation_result_barrier.init(NumEpilogueThreads);
         }
       }
+      // The fences in the pipeline constructors do not cover barriers initialized after them
+      cutlass::arch::fence_barrier_init();
     }
 
     // We need this to guarantee that the Pipeline init is visible

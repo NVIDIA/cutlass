@@ -639,6 +639,11 @@ public:
     
     
 
+    // The fences in the pipeline constructors do not cover barriers initialized after them
+    if (WarpCategory::MMA == warp_category) {
+      cutlass::arch::fence_barrier_init();
+    }
+
     // We need this to guarantee that the Pipeline init is visible
     // To all producers and consumer threadblocks in the cluster
     pipeline_init_arrive_relaxed(cluster_size);

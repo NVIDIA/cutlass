@@ -609,6 +609,8 @@ public:
       if (has_mma_peer_cta && lane_predicate) {
         tmem_deallocation_result_barrier.init(NumMMAThreads);
       }
+      // The fences in the pipeline constructors do not cover barriers initialized after them
+      cutlass::arch::fence_barrier_init();
     }
 
     // We need this to guarantee that the Pipeline init is visible

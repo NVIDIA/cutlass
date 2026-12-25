@@ -674,6 +674,8 @@ public:
       if (has_mma_peer_cta && lane_predicate) {
         tmem_deallocation_result_barrier.init(NumMMAThreads);
       }
+      // The fences in the pipeline constructors do not cover barriers initialized after them
+      cutlass::arch::fence_barrier_init();
     }
     MainloopPipelineTMAState mainloop_pipe_tma_consumer_state;
     MainloopPipelineTMAState mainloop_pipe_tma_producer_state = cutlass::make_producer_start_state<MainloopPipelineTMA>();
