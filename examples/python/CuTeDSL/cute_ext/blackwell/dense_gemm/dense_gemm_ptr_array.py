@@ -347,7 +347,6 @@ class DenseGemmPtrArrayKernel:
                     mD,
                     cta_d_tile_coord,
                     tma_store_pipe,
-                    tma_store_warp_id,
                     self.epilogue_op,
                 )
 
