@@ -96,13 +96,35 @@ public:
   };
 
   struct Arguments {
-    int max_swizzle_size = 0;
+    // Negative: the kernel picks a size if it supports doing so, otherwise swizzling is off.
+    // 0 or 1: swizzling is off.
+    int max_swizzle_size = -1;
     RasterOrderOptions raster_order = RasterOrderOptions::Heuristic;
   };
 
   //
   // Static Host Methods
   //
+
+  // Pick a swizzle size from the sizes in bytes of A, B and D (of one batch) and of the L2 cache.
+  //
+  // Without swizzling, one whole input is read again for every cluster along the minor mode. That is cheap while
+  // this input, plus what one minor cluster needs of the other input and the output, stays in the L2 cache.
+  // Otherwise, swizzling reads it once per strip instead.
+  static int
+  select_swizzle_size(Params const& params, uint64_t bytes_a, uint64_t bytes_b, uint64_t bytes_d, uint64_t l2_cache_size) {
+    constexpr int SwizzleSize = 8;
+    bool along_m = params.raster_order_ == RasterOrder::AlongM;
+    uint64_t minor_clusters = along_m ? params.problem_tiles_n_ : params.problem_tiles_m_;
+    if (l2_cache_size == 0 || minor_clusters <= 1) {
+      return 0;
+    }
+    uint64_t reread_input = along_m ? bytes_a : bytes_b;
+    uint64_t other_input  = along_m ? bytes_b : bytes_a;
+    uint64_t footprint = reread_input + (other_input + bytes_d) / minor_clusters;
+    // Data that the whole GPU reads was measured to occupy about twice its size in the L2 cache of B200.
+    return footprint <= l2_cache_size / 2 ? 0 : SwizzleSize;
+  }
 
   template <class ProblemShapeMNKL, class TileShape, class ClusterShape>
   static Params
@@ -762,32 +784,28 @@ public:
       //   new_m_global = (n / S) % 2 == 0 ? new_m_local : M - new_m_local
       //   new_n_global = new_n_local + ((n / S) * S)
       //
-      // In reality, we need to handle cases in which M and N are not divisible by swizzle size. In this case,
-      // we currently simply perform the swizzling transformation above for the ((M/S)*S) x ((N/S)*S) subgrid
-      // that is divisible by swizzle size, and do not remap any residual tiles.
+      // In reality, M and N need not be divisible by the swizzle size. Each strip spans all M major clusters, so
+      // we number the clusters within a strip and lay them out row by row using the width of that strip. If N is
+      // not divisible by S, then the last strip is narrower than the others.
       //
 
-      int32_t minor_div_swizz, minor_mod_swizz;
-      params_.divmod_swizzle_size_(minor_div_swizz, minor_mod_swizz, cluster_coord_minor);
+      int32_t strip_id, minor_offset;
+      params_.divmod_swizzle_size_(strip_id, minor_offset, cluster_coord_minor);
 
       int32_t major_clusters = params_.divmod_cluster_shape_m_.divide(gridDim.x);
+      int32_t minor_clusters = params_.divmod_cluster_shape_n_.divide(gridDim.y);
+      int32_t strip_begin = strip_id * params_.divmod_swizzle_size_.divisor;
+      bool is_leftover_strip = strip_begin + params_.divmod_swizzle_size_.divisor > minor_clusters;
 
-      // Determine the first IDs in the major and minor mode that constitute "residual" space
-      int32_t major_clusters_div_swizzle = params_.divmod_swizzle_size_.divide(major_clusters);
-      int32_t first_residual_major_cluster_id = major_clusters_div_swizzle * params_.divmod_swizzle_size_.divisor;
-      int32_t minor_clusters_div_swizzle = params_.divmod_swizzle_size_.divide(params_.divmod_cluster_shape_n_.divide(gridDim.y));
-      int32_t first_residual_minor_cluster_id = minor_clusters_div_swizzle * params_.divmod_swizzle_size_.divisor;
-
-      // Only schedule via the swizzle if we're not within the residual space in either the major or minor mode.
-      int32_t new_major_coord = cluster_coord_major, new_minor_coord = cluster_coord_minor;
-      if (cluster_coord_major < first_residual_major_cluster_id && cluster_coord_minor < first_residual_minor_cluster_id) {
-        // Not a residual cluster
-        int32_t major_div_swizz, major_mod_swizz;
-        params_.divmod_swizzle_size_(major_div_swizz, major_mod_swizz, cluster_coord_major);
-
-        new_major_coord = major_div_swizz + (major_clusters_div_swizzle * minor_mod_swizz);
-        new_minor_coord = major_mod_swizz + (minor_div_swizz * params_.divmod_swizzle_size_.divisor);
+      int32_t new_major_coord, new_minor_offset;
+      int32_t strip_idx = minor_offset * major_clusters + cluster_coord_major;
+      if (is_leftover_strip) {
+        params_.divmod_leftover_width_(new_major_coord, new_minor_offset, strip_idx);
       }
+      else {
+        params_.divmod_swizzle_size_(new_major_coord, new_minor_offset, strip_idx);
+      }
+      int32_t new_minor_coord = strip_begin + new_minor_offset;
 
       // Map the swizzled cluster tile back to a CTA tile
       cta_coord_m = new_major_coord * params_.divmod_cluster_shape_m_.divisor + cluster_offset_m;
