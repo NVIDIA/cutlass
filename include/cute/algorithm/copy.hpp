@@ -341,6 +341,87 @@ copy_aligned(Tensor<SrcEngine, SrcLayout> const& src,
   }
 }
 
+// Specialization for AutoVectorizingCopyWithAssumedAlignment<MaxVecBits> with predicate tensor
+template <int MaxVecBits,
+          class PrdEngine, class PrdLayout,
+          class SrcEngine, class SrcLayout,
+          class DstEngine, class DstLayout>
+CUTE_HOST_DEVICE
+void
+copy_if(AutoVectorizingCopyWithAssumedAlignment<MaxVecBits> const&,
+        Tensor<PrdEngine, PrdLayout>                        const& prd,
+        Tensor<SrcEngine, SrcLayout>                        const& src,
+        Tensor<DstEngine, DstLayout>                             & dst)
+{
+  constexpr int common_elem = CUTE_STATIC_V(max_common_vector(src, dst));
+  static_assert(is_integral<decltype(Int<common_elem>{} * sizeof_bits_v<typename DstEngine::value_type>)>::value, "Error: Attempting a subbit write!");
+
+  if constexpr (common_elem > 1 &&
+                is_constant<1, decltype(stride<0>(SrcLayout{}))>::value &&
+                is_constant<1, decltype(stride<0>(DstLayout{}))>::value &&
+                is_static<decltype(size<0>(SrcLayout{}))>::value &&
+                is_constant<true, decltype(size(PrdLayout{}) == size(DstLayout{}))>::value)
+  {
+    constexpr int align_bits = CUTE_STATIC_V(gcd(max_alignment(src), max_alignment(dst), Int<MaxVecBits>{}));
+    constexpr int vec_bits   = gcd(common_elem * sizeof_bits_v<typename DstEngine::value_type>, align_bits);
+
+    if constexpr ((vec_bits % 8) == 0 && sizeof_bits_v<typename DstEngine::value_type> < Int<vec_bits>{})
+    {
+      constexpr int vec_elem = vec_bits / sizeof_bits_v<typename DstEngine::value_type>;
+      if constexpr ((CUTE_STATIC_V(size<0>(SrcLayout{})) % vec_elem) == 0)
+      {
+        Tensor prd_div = zipped_divide(prd, Int<vec_elem>{});
+        if constexpr (is_constant<1, decltype(cosize<0>(prd_div.layout()))>::value)
+        {
+          using VecType = uint_bit_t<vec_bits>;
+          Tensor src_v = recast<VecType>(src);
+          Tensor dst_v = recast<VecType>(dst);
+          return copy_if(prd_div(Int<0>{}, _), src_v, dst_v);
+        }
+      }
+    }
+  }
+  return copy_if(prd, src, dst);
+}
+
+template <int MaxVecBits, class... Args,
+          class PrdEngine, class PrdLayout,
+          class SrcEngine, class SrcLayout,
+          class DstEngine, class DstLayout>
+CUTE_HOST_DEVICE
+void
+copy_if(Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<MaxVecBits>, Args...> const&,
+        Tensor<PrdEngine, PrdLayout>                                            const& prd,
+        Tensor<SrcEngine, SrcLayout>                                            const& src,
+        Tensor<DstEngine, DstLayout>                                                 & dst)
+{
+  if constexpr (PrdLayout::rank == SrcLayout::rank - 1) {
+    return copy_if(AutoVectorizingCopyWithAssumedAlignment<MaxVecBits>{},
+                   make_tensor(prd.data(), prepend(prd.layout(), Layout<_1,_0>{})), src, dst);
+  } else {
+    return copy_if(AutoVectorizingCopyWithAssumedAlignment<MaxVecBits>{}, prd, src, dst);
+  }
+}
+
+template <int MaxVecBits, class... Args,
+          class PrdEngine, class PrdLayout,
+          class SrcEngine, class SrcLayout,
+          class DstEngine, class DstLayout>
+CUTE_HOST_DEVICE
+void
+copy_if(Copy_Atom<Copy_Traits<AutoVectorizingCopyWithAssumedAlignment<MaxVecBits>>, Args...> const&,
+        Tensor<PrdEngine, PrdLayout>                                                         const& prd,
+        Tensor<SrcEngine, SrcLayout>                                                         const& src,
+        Tensor<DstEngine, DstLayout>                                                              & dst)
+{
+  if constexpr (PrdLayout::rank == SrcLayout::rank - 1) {
+    return copy_if(AutoVectorizingCopyWithAssumedAlignment<MaxVecBits>{},
+                   make_tensor(prd.data(), prepend(prd.layout(), Layout<_1,_0>{})), src, dst);
+  } else {
+    return copy_if(AutoVectorizingCopyWithAssumedAlignment<MaxVecBits>{}, prd, src, dst);
+  }
+}
+
 // Specializaton for Atom AutoVectorizingCopyAssumedAlignment
 template <int MaxVecBits, class... Args,
           class SrcEngine, class SrcLayout,
