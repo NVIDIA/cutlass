@@ -3930,6 +3930,8 @@ class Sm100BlockScaledDenseImplicitGemmFpropKernel:
                             "async.shared",
                             space="cta",
                         )
+                        # Every lane has waited and read C before lane 0 releases the stage.
+                        cute.arch.sync_warp()
                         # consumer_release self-elects its signaling threads
                         # (is_signaling_thread by tidx); all epilogue threads
                         # call it directly, no explicit elect_one.
