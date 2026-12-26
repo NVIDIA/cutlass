@@ -408,7 +408,7 @@ class OperationBase:
             epilogue_smem_bytes = self.epilogue_functor.get_smem_size(td)
 
             # Verify the maximum number of mainloop stages
-            mainloop_smem_per_stage = check.calculate_smem_usage_per_stage(td, OperationKind.Gemm)
+            mainloop_smem_per_stage = check.calculate_smem_usage_per_stage(td, OperationKind.Gemm, cc=self.current_cc)
             smem_capacity_bytes = SharedMemPerCC[self.cc] << 10
             mainloop_stages = (smem_capacity_bytes - epilogue_smem_bytes) // mainloop_smem_per_stage
             if mainloop_stages < 2:

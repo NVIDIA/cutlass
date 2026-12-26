@@ -1326,7 +1326,10 @@ using DeviceKernel = cutlass::gemm::device::GemmUniversalAdapter<${operation_nam
         if operation.tile_description.tile_scheduler is not None:
             tschedule = operation.tile_description.tile_scheduler
 
-        emit_tile_m, emit_tile_n, emit_tile_k = operation.tile_description.blackwell_threadblock_shape
+        if operation.arch in [100, 101, 103]:
+            emit_tile_m, emit_tile_n, emit_tile_k = operation.tile_description.blackwell_threadblock_shape
+        else:
+            emit_tile_m, emit_tile_n, emit_tile_k = operation.tile_description.threadblock_shape
 
         values = {
             "operation_name": operation.procedural_name(),
