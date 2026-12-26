@@ -1008,6 +1008,16 @@ Status GemmOperationProfiler::initialize_workspace(
           workspace_size *= gemm_workspace_[i].problem_count;
         }
         gemm_workspace_[i].device_workspace.reset(library::NumericTypeID::kU8, workspace_size);
+        if (problem_.split_k_mode == library::SplitKMode::kParallel && workspace_size > 0) {
+          cudaError_t memset_result = cudaMemsetAsync(
+            gemm_workspace_[i].device_workspace.data(),
+            0,
+            workspace_size,
+            gemm_workspace_[i].stream);
+          if (memset_result != cudaSuccess) {
+            return Status::kErrorInternal;
+          }
+        }
 
         // Convert to structure sparse contents here.
         if (is_sparse) {
@@ -1644,6 +1654,16 @@ bool GemmOperationProfiler::profile(
           }
 
           workspace.device_workspace.reset(library::NumericTypeID::kU8, workspace_size);
+          if (problem_.split_k_mode == library::SplitKMode::kParallel && workspace_size > 0) {
+            cudaError_t memset_result = cudaMemsetAsync(
+              workspace.device_workspace.data(),
+              0,
+              workspace_size,
+              workspace.stream);
+            if (memset_result != cudaSuccess) {
+              return std::nullopt;
+            }
+          }
 
           Status status = Status::kSuccess;
 

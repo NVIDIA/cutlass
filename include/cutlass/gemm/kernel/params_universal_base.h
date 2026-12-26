@@ -150,11 +150,12 @@ struct UniversalParamsBase
     size_t workspace_bytes = 0;
     if (mode == GemmUniversalMode::kGemmSplitKParallel)
     {
-      // Split-K parallel always requires a temporary workspace
+      // Split-K parallel always requires a temporary workspace sized for all requested partitions
+      int split_k_partitions = (batch_count > grid_tiled_shape.k()) ? batch_count : grid_tiled_shape.k();
       workspace_bytes =
         sizeof(ElementC) *
         size_t(batch_stride_D) *
-        size_t(grid_tiled_shape.k());
+        size_t(split_k_partitions);
     }
     else if (mode == GemmUniversalMode::kGemm && grid_tiled_shape.k() > 1)
     {
@@ -173,23 +174,58 @@ struct UniversalParamsBase
     void *workspace,
     cudaStream_t stream = nullptr)
   {
+    if (mode == GemmUniversalMode::kGemmSplitKParallel)
+    {
+      semaphore = nullptr;
+      // Zero-initialize any trailing partitions that will not be written by the kernel
+      if (workspace && batch_count > grid_tiled_shape.k() && batch_stride_D > 0)
+      {
+        size_t written_bytes =
+          sizeof(ElementC) *
+          size_t(batch_stride_D) *
+          size_t(grid_tiled_shape.k());
+        size_t unused_bytes =
+          sizeof(ElementC) *
+          size_t(batch_stride_D) *
+          size_t(batch_count - grid_tiled_shape.k());
+
+        CUTLASS_TRACE_HOST("  Initialize " << unused_bytes << " trailing split-K workspace bytes");
+
+        cudaError_t result = cudaMemsetAsync(
+          static_cast<uint8_t *>(workspace) + written_bytes,
+          0,
+          unused_bytes,
+          stream);
+
+        if (result != cudaSuccess) {
+          CUTLASS_TRACE_HOST("  cudaMemsetAsync() returned error " << cudaGetErrorString(result));
+          return Status::kErrorInternal;
+        }
+      }
+
+      return Status::kSuccess;
+    }
+
     semaphore = static_cast<int *>(workspace);
     // Zero-initialize entire workspace
     if (semaphore)
     {
       size_t workspace_bytes = get_workspace_size();
 
-      CUTLASS_TRACE_HOST("  Initialize " << workspace_bytes << " workspace bytes");
+      if (workspace_bytes > 0)
+      {
+        CUTLASS_TRACE_HOST("  Initialize " << workspace_bytes << " workspace bytes");
 
-      cudaError_t result = cudaMemsetAsync(
-        static_cast<int *>(workspace),
-        0,
-        workspace_bytes,
-        stream);
+        cudaError_t result = cudaMemsetAsync(
+          static_cast<int *>(workspace),
+          0,
+          workspace_bytes,
+          stream);
 
-      if (result != cudaSuccess) {
-        CUTLASS_TRACE_HOST("  cudaMemsetAsync() returned error " << cudaGetErrorString(result));
-        return Status::kErrorInternal;
+        if (result != cudaSuccess) {
+          CUTLASS_TRACE_HOST("  cudaMemsetAsync() returned error " << cudaGetErrorString(result));
+          return Status::kErrorInternal;
+        }
       }
     }
 
