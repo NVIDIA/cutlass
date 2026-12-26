@@ -3103,6 +3103,8 @@ class Sm120BlockScaledDenseImplicitGemmFpropKernel:
                                     "async.shared",
                                     space="cta",
                                 )
+                                # Every lane has waited and read C before lane 0 releases the stage.
+                                cute.arch.sync_warp()
                                 c_pipeline.consumer_release(c_consumer_state)
                                 c_consumer_state.advance()
                                 tRS_rD.store(
