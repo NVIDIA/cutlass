@@ -40,6 +40,16 @@
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+TEST(float8, host_sticky_mask_shift_31) {
+  // Keep the shift count dynamic so UBSan checks the sticky mask at runtime.
+  volatile float e4 = 0x1p-37f;
+  volatile float e5 = 0x1p-45f;
+  EXPECT_EQ(cutlass::float_e4m3_t::from_float(float(e4)).raw(), 0x00);
+  EXPECT_EQ(cutlass::float_e4m3_t::from_float(-e4).raw(), 0x80);
+  EXPECT_EQ(cutlass::float_e5m2_t::from_float(float(e5)).raw(), 0x00);
+  EXPECT_EQ(cutlass::float_e5m2_t::from_float(-e5).raw(), 0x80);
+}
+
 TEST(float_e4m3_t, host_conversion) {
   using FP8 = cutlass::float_e4m3_t;
   using Base = typename FP8::Base;
