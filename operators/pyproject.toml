@@ -45,7 +45,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "nvidia-cutlass-dsl >= 4.9.0.dev0",
+    "nvidia-cutlass-dsl >= 4.9.0",
     "apache-tvm-ffi >= 0.1.11",  # Required for best performance. To opt-out: uninstall, set CUTLASS_OPERATORS_USE_TVM_FFI=0, or set cutlass.operators.config.GlobalOptions().use_tvm_ffi=False
     "networkx >= 3.0.0", # Required by dag-ir.py
     "PyYAML >= 5.3.1", # Required by cutlass_profiler YAML output

@@ -80,6 +80,9 @@ from ...cutedsl.operator import CuteDslOperator
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    import cuda.bindings.driver as cuda_driver
+    import cuda.bindings.runtime as cuda_runtime
+
     from cutlass.operators.arguments import EpilogueArguments
     from cutlass.operators.arguments.pdl import PDLProgrammaticEvent
     from cutlass.operators.artifact import CompiledArtifact
@@ -208,7 +211,6 @@ class Sm107DenseGemmDataDrivenSyncOperator(CuteDslOperator):
         *,
         device_properties: DeviceProperties,
     ) -> None:
-        programmatic_event = _programmatic_event(args)
         self.cute_run(
             compiled_artifact.compiled_obj,
             args.A.tensor,
@@ -216,11 +218,7 @@ class Sm107DenseGemmDataDrivenSyncOperator(CuteDslOperator):
             args.out.tensor,
             device_properties.max_active_clusters(self.impl.cluster_shape_mn),
             to_cuda_stream(stream),
-            *(
-                ()
-                if programmatic_event is None
-                else (programmatic_event.programmatic_event,)
-            ),
+            _programmatic_event(args),
         )
 
     @classmethod
@@ -262,7 +260,7 @@ class Sm107DenseGemmDataDrivenSyncOperator(CuteDslOperator):
 ################################################################################
 
 
-def _programmatic_event(args: GemmArguments) -> PDLProgrammaticEvent | None:
+def _pdl_programmatic_event(args: GemmArguments) -> PDLProgrammaticEvent | None:
     """Return the PDL programmatic event ``args`` requests the launch to record, if any."""
     performance = args.performance
     if not isinstance(performance, GemmPerformanceControls) or performance.pdl is None:
@@ -273,6 +271,16 @@ def _programmatic_event(args: GemmArguments) -> PDLProgrammaticEvent | None:
     return early_launch_dependent.pdl_programmatic_event
 
 
+def _programmatic_event(
+    args: GemmArguments,
+) -> cuda_driver.CUevent | cuda_runtime.cudaEvent_t | None:
+    """Return the event ``bmm`` records for ``args``, or None when it records none."""
+    pdl_programmatic_event = _pdl_programmatic_event(args)
+    if pdl_programmatic_event is None:
+        return None
+    return pdl_programmatic_event.programmatic_event
+
+
 def _event_precedes_sentinel_prefill(
     design: Sm107DesignMetadata, args: GemmArguments
 ) -> bool:
@@ -281,7 +289,7 @@ def _event_precedes_sentinel_prefill(
     Such an event fires before the producer writes the sentinel prefill.
     """
     producer = design.data_driven_sync.producer
-    programmatic_event = _programmatic_event(args)
+    programmatic_event = _pdl_programmatic_event(args)
     return (
         producer is not None
         and producer.output_sentinel_prefill
@@ -296,7 +304,7 @@ def _programmatic_event_compile_args(args: GemmArguments) -> list:
     Empty when ``args`` requests no programmatic event; otherwise the event, its record
     flags and its block-start trigger.
     """
-    programmatic_event = _programmatic_event(args)
+    programmatic_event = _pdl_programmatic_event(args)
     if programmatic_event is None:
         return []
     return [
