@@ -847,8 +847,8 @@ class CutlassBaseDSL(BaseDSL):
             cute_options = (
                 "check-inline-asm=false cubin-format=bin "
                 + self.compile_options.to_str()
-                + "use-auto-fdd-pass=true "
-                + "use-grid-invariant-code-motion-pass=true "
+                + "use-auto-fdd-pass=false "
+                + "use-grid-invariant-code-motion-pass=false "
             )
             cute_options = self.compile_options.merge_pipeline_options(
                 _CompilerPipeline.CUTE, cute_options
@@ -944,8 +944,8 @@ class CutlassBaseDSL(BaseDSL):
             cute_options = (
                 "check-inline-asm=false cubin-format=bin enable-cuda-dialect "
                 + self.compile_options.to_str()
-                + "use-auto-fdd-pass=true "
-                + "use-grid-invariant-code-motion-pass=true "
+                + "use-auto-fdd-pass=false "
+                + "use-grid-invariant-code-motion-pass=false "
             )
             cute_options = self.compile_options.merge_pipeline_options(
                 _CompilerPipeline.CUTE, cute_options

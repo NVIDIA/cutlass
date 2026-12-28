@@ -142,7 +142,7 @@ def test_cuda_graph(
 
     # Capture CUDA graph
     g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
+    with torch.cuda.graph(g, capture_error_mode="thread_local"):
         operator.run(
             args,
             compiled_artifact=compiled_artifact,

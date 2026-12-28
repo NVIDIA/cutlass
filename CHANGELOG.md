@@ -2,6 +2,28 @@
 
 # CUTLASS 4.x
 
+## [4.9.1](https://github.com/NVIDIA/cutlass/releases/tag/v4.9.1) (2026-12-22)
+
+### CuTe DSL
+* Bug fixes and improvements:
+  - Fixed a performance regression introduced in 4.9.0 where FP32-to-BF16 vector conversions could trigger excessive register spilling in warp-specialized kernels, including SDPA backward on Hopper.
+  - Fixed a performance regression introduced in 4.9.0 where FastDivmodDivisor parameter loads sink past setmaxnreg, causing heavy register spills in warp-specialized SM100 kernels.
+  - Fixed tcgen05 UMMA shared-memory descriptors to use the v2 encoding on all targets (SM100, SM103 and SM107). The start-address and leading-byte-offset fields are now wide enough to address SM107's full shared memory. Previously, kernels compiled for sm_100f or sm_103f could not use the full shared memory capacity of sm_107 devices.
+
+* This release has been tested against the following packages:
+  - FlashAttention: [main (b038b49)](https://github.com/Dao-AILab/flash-attention/commit/b038b4974f26ba3bc8ab3c8b840c60b0432ce39b)
+  - Quack: [main (f1ce94e3)](https://github.com/Dao-AILab/quack/commit/f1ce94e35573eac6bce742c0f1562ab1db15079c)
+  - FlashInfer: [main (51e5803)](https://github.com/flashinfer-ai/flashinfer/commit/51e580305928e2cceee6798125232b01f39d7382)
+  - cuDNN-Frontend: [develop (8ffa689)](https://github.com/NVIDIA/cudnn-frontend/commit/8ffa6899154f737bcb7dec6fe077062ad6583d25)
+  - PyTorch: [main (ca883d5)](https://github.com/pytorch/pytorch/commit/ca883d596dd5c0ce182976ed979d69d167ad706c)
+  - TensorRT-LLM: [main (ab2dfeb)](https://github.com/NVIDIA/TensorRT-LLM/commit/ab2dfeba8e694fecaf34931c552442e4497a75dd)
+  - vLLM: [main (97245ef)](https://github.com/vllm-project/vllm/commit/97245ef4e5764a99ab2933bffe71f907fcedaadb)
+
+### CUTLASS Operator API
+- **CUTLASS Operator API v0.4.1**
+
+* Fix a bug that prevented serialization of Sm107DenseGemmDataDrivenSyncOperator
+
 ## [4.9.0](https://github.com/NVIDIA/cutlass/releases/tag/v4.9.0) (2026-12-01)
 
 ### CuTe DSL
