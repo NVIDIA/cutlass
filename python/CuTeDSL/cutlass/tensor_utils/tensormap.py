@@ -138,6 +138,12 @@ class TensorMapManager:
         loc: Optional[ir.Location] = None,
         ip: Optional[ir.InsertionPoint] = None,
     ) -> None:
+        """Update the global tensor maps from the selected warp.
+
+        For maps used by outstanding bulk-group stores, select the issuing
+        warp and have all its lanes participate. Other warps must finish
+        their own reads before the update.
+        """
         warp_idx = cute.arch.make_warp_uniform(
             cute.arch.warp_idx(loc=loc, ip=ip), loc=loc, ip=ip
         )
@@ -164,10 +170,10 @@ class TensorMapManager:
                     cute.nvgpu.cpasync.update_tma_descriptor(
                         copy_atom, tensor, smem_ptr, loc=loc, ip=ip
                     )
-            # wait until it's safe to update tensormap in global memory
-            with cute.arch.elect_one(loc=loc, ip=ip):
-                cute.arch.cp_async_bulk_commit_group(loc=loc, ip=ip)
-                cute.arch.cp_async_bulk_wait_group(0, read=True, loc=loc, ip=ip)
+            # Bulk groups are per thread. Drain every lane, including the
+            # store issuer, before any lane replaces the global tensor map.
+            cute.arch.cp_async_bulk_commit_group(loc=loc, ip=ip)
+            cute.arch.cp_async_bulk_wait_group(0, read=True, loc=loc, ip=ip)
             cute.arch.sync_warp(loc=loc, ip=ip)
             # updates to tensormap in global memory
             if const_expr(self.tensormap_update_mode == TensorMapUpdateMode.SMEM):
