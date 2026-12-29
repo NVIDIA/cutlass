@@ -138,8 +138,8 @@ struct GemmStreamkWithFusedEpilogue<Mma_, Epilogue_, ThreadblockSwizzle_, false>
     void const * ptr_C2{nullptr};
     void * ptr_D{nullptr};
 
-    void * ptr_Vector;
-    void * ptr_Tensor;
+    void * ptr_Vector{nullptr};
+    void * ptr_Tensor{nullptr};
 
     int64_t batch_stride_A{0};
     int64_t batch_stride_B{0};
@@ -207,6 +207,7 @@ struct GemmStreamkWithFusedEpilogue<Mma_, Epilogue_, ThreadblockSwizzle_, false>
       batch_stride_B(batch_stride_B),
       batch_stride_C1(batch_stride_C1),
       batch_stride_C2(batch_stride_C2),
+      batch_stride_D(batch_stride_D),
       batch_stride_Vector(batch_stride_Vector),
       batch_stride_Tensor(batch_stride_Tensor),
       lda(lda), ldb(ldb), ldc1(ldc1), ldc2(ldc2), ldd(ldd), ldr(ldr), ldt(ldt), avail_sms(avail_sms)
@@ -1382,6 +1383,7 @@ struct GemmStreamkWithFusedEpilogue<Mma_, Epilogue_, ThreadblockSwizzle_, true> 
       batch_stride_A(batch_stride_A),
       batch_stride_B(batch_stride_B),
       batch_stride_C(batch_stride_C),
+      batch_stride_D(batch_stride_D),
       batch_stride_Vector(batch_stride_Vector),
       batch_stride_Tensor(batch_stride_Tensor),
       lda(lda), ldb(ldb), ldc(ldc), ldd(ldd), ldr(ldr), ldt(ldt), avail_sms(avail_sms)
