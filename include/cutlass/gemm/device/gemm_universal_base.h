@@ -413,7 +413,8 @@ public:
     }
 
     // Assign and prepare workspace memory
-    if (args.mode == GemmUniversalMode::kGemm) {
+    if (args.mode == GemmUniversalMode::kGemm ||
+        args.mode == GemmUniversalMode::kGemmSplitKParallel) {
       return params_.init_workspace(workspace, stream);
     }
 
