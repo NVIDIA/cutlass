@@ -357,6 +357,7 @@ copy_if(AutoVectorizingCopyWithAssumedAlignment<MaxVecBits> const&,
   static_assert(is_integral<decltype(Int<common_elem>{} * sizeof_bits_v<typename DstEngine::value_type>)>::value, "Error: Attempting a subbit write!");
 
   if constexpr (common_elem > 1 &&
+                sizeof_bits_v<typename SrcEngine::value_type> == sizeof_bits_v<typename DstEngine::value_type> &&
                 is_constant<1, decltype(stride<0>(SrcLayout{}))>::value &&
                 is_constant<1, decltype(stride<0>(DstLayout{}))>::value &&
                 is_static<decltype(size<0>(SrcLayout{}))>::value &&
@@ -397,7 +398,7 @@ copy_if(Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<MaxVecBits>, Args...> 
 {
   if constexpr (PrdLayout::rank == SrcLayout::rank - 1) {
     return copy_if(AutoVectorizingCopyWithAssumedAlignment<MaxVecBits>{},
-                   make_tensor(prd.data(), prepend(prd.layout(), Layout<_1,_0>{})), src, dst);
+                   make_tensor(prd.data(), prepend(prd.layout(), make_layout(size<0>(src.layout()), Int<0>{}))), src, dst);
   } else {
     return copy_if(AutoVectorizingCopyWithAssumedAlignment<MaxVecBits>{}, prd, src, dst);
   }
@@ -416,7 +417,7 @@ copy_if(Copy_Atom<Copy_Traits<AutoVectorizingCopyWithAssumedAlignment<MaxVecBits
 {
   if constexpr (PrdLayout::rank == SrcLayout::rank - 1) {
     return copy_if(AutoVectorizingCopyWithAssumedAlignment<MaxVecBits>{},
-                   make_tensor(prd.data(), prepend(prd.layout(), Layout<_1,_0>{})), src, dst);
+                   make_tensor(prd.data(), prepend(prd.layout(), make_layout(size<0>(src.layout()), Int<0>{}))), src, dst);
   } else {
     return copy_if(AutoVectorizingCopyWithAssumedAlignment<MaxVecBits>{}, prd, src, dst);
   }
