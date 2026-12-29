@@ -73,6 +73,8 @@ import difflib
 import functools
 import inspect
 import cutlass.pipeline as pipeline
+from cutlass._mlir.dialects import nvvm as _nvvm
+from cutlass.pipeline.helpers import _tma_mbarrier_scope
 import cutlass.cute as cute
 import cutlass
 from cutlass.experimental import primitives as prims
@@ -2190,6 +2192,23 @@ class MemoryResource(metaclass=_MemoryResourceMeta):
         barrier initialisation fencing is left to the caller
         (``TaskManager`` / kernel).
         """
+        result = self._create_pipeline(pipeline_config)
+        # Leader-routed TMA completions can cross CTAs even when the normal
+        # multicast mask has no partners. Only the full barrier receives them.
+        layout = pipeline_config.cta_layout_vmnk
+        if (
+            pipeline_config.pipeline_type
+            in (PipelineType.TmaAsync, PipelineType.TmaUmma)
+            and pipeline_config.num_bytes_per_warp_per_cta is not None
+            and layout is not None
+            and cute.size(layout) > 1
+        ):
+            assert isinstance(result, pipeline.PipelineAsync)
+            assert isinstance(result.sync_object_full, pipeline.MbarrierArray)
+            result.sync_object_full.scope = _nvvm.MemScopeKind.CLUSTER
+        return result
+
+    def _create_pipeline(self, pipeline_config: PipelineConfig) -> object:
         barrier_ptr = pipeline_config.barrier_ptr
         if barrier_ptr is None:
             barrier_storage: cutlass.Array = cutlass.Array(
@@ -2260,11 +2279,16 @@ class MemoryResource(metaclass=_MemoryResourceMeta):
                         "producer/consumer groups so mbarrier arrive counts are "
                         "already expressed in threads."
                     )
+                # All threads release their own CTA's empty barrier. TMA can
+                # still deliver transactions from peers to the full barrier.
                 sync_object_full = pipeline.PipelineAsync._make_sync_object(
                     barrier_ptr.align(min_align=8) + off_full,
                     pipeline_config.num_stages,
                     (pipeline.PipelineOp.TmaLoad, pipeline_config.producer_group),
                     pipeline_config.num_bytes,
+                    scope=_tma_mbarrier_scope(
+                        cta_layout, pipeline_config.mcast_mode_mn
+                    ),
                     defer_init=defer_init,
                 )
                 sync_object_empty = pipeline.PipelineAsync._make_sync_object(

@@ -253,11 +253,13 @@ class SyncObject(ABC):
 
 
 def _tma_mbarrier_scope(
-    cta_layout_vmnk: cute.Layout,
+    cta_layout_vmnk: Optional[cute.Layout],
     mcast_mode_mn: tuple[int, int],
     *,
     include_peers: bool = False,
 ) -> _nvvm.MemScopeKind:
+    if cta_layout_vmnk is None:
+        return _nvvm.MemScopeKind.CTA
     # A multicast along M has partners varying in N, and vice versa.
     # Paired MMA pipelines also signal the other CTA along V.
     if (
@@ -276,7 +278,8 @@ class MbarrierArray(SyncObject):
     For V0 barriers receiving arrivals from other CTAs, set ``scope`` to
     ``MemScopeKind.CLUSTER`` at construction. The waiting thread always uses a
     local address, so the address alone cannot determine acquire scope.
-    By default waits are CTA-scoped and arrivals use the destination scope.
+    By default both arrivals and waits retain CTA scope, even when the
+    destination rank is specified. This preserves count-only protocols.
 
     Supports both V0 (transaction) and V1 (payload) mbarriers via the mbarrier_layout parameter.
     """
@@ -303,7 +306,7 @@ class MbarrierArray(SyncObject):
         self.arrive_count = _get_thread_arrive_count(self.cg, loc=loc, ip=ip)
         self.mbarrier_layout = mbarrier_layout
         self.name = name
-        self.scope = scope
+        self.scope = _nvvm.MemScopeKind.CTA if scope is None else scope
 
         if self.num_stages <= 0:
             raise ValueError("Error: Mbarrier stage count must be greater than 0.")
@@ -344,11 +347,6 @@ class MbarrierArray(SyncObject):
         new_mbarrier_array.name = self.name
         new_mbarrier_array.scope = self.scope
         return new_mbarrier_array
-
-    def _memory_scope(self, dst: Optional[int] = None) -> _nvvm.MemScopeKind:
-        if self.scope is not None:
-            return self.scope
-        return _nvvm.MemScopeKind.CLUSTER if dst is not None else _nvvm.MemScopeKind.CTA
 
     def _mbar_scope(self, op: str) -> Any:
         """Return a Scope context manager for barrier identification.
@@ -462,7 +460,7 @@ class MbarrierArray(SyncObject):
         cute.arch.mbarrier_arrive(
             self.get_barrier(index, loc=loc, ip=ip),
             dst_rank,
-            scope=self._memory_scope(dst_rank),
+            scope=self.scope,
             loc=loc,
             ip=ip,
         )
@@ -515,7 +513,11 @@ class MbarrierArray(SyncObject):
     ) -> None:
         with cute.arch.elect_one(loc=loc, ip=ip):
             cute.arch.mbarrier_arrive_and_expect_tx(
-                self.get_barrier(index, loc=loc, ip=ip), tx_count, loc=loc, ip=ip
+                self.get_barrier(index, loc=loc, ip=ip),
+                tx_count,
+                scope=self.scope,
+                loc=loc,
+                ip=ip,
             )
 
     @dsl_user_op
@@ -532,7 +534,7 @@ class MbarrierArray(SyncObject):
             self.get_barrier(index, loc=loc, ip=ip),
             tx_count,
             dst,
-            scope=self._memory_scope(dst),
+            scope=self.scope,
             loc=loc,
             ip=ip,
         )
@@ -557,7 +559,7 @@ class MbarrierArray(SyncObject):
             return cute.arch.mbarrier_try_wait(
                 self.get_barrier(index, loc=loc, ip=ip),
                 phase,
-                scope=self._memory_scope(),
+                scope=self.scope,
                 loc=loc,
                 ip=ip,
             )
@@ -574,7 +576,7 @@ class MbarrierArray(SyncObject):
         return cute.arch.mbarrier_test_wait(
             self.get_barrier(index, loc=loc, ip=ip),
             phase,
-            scope=self._memory_scope(),
+            scope=self.scope,
             loc=loc,
             ip=ip,
         )
@@ -606,7 +608,7 @@ class MbarrierArray(SyncObject):
             cute.arch.mbarrier_wait(
                 self.get_barrier(index, loc=loc, ip=ip),
                 phase,
-                scope=self._memory_scope(),
+                scope=self.scope,
                 loc=loc,
                 ip=ip,
             )
