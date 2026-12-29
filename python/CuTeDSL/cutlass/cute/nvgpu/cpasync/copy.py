@@ -1096,8 +1096,14 @@ class CopyBulkTensorTileS2GOp(TmaCopyOp):
     Bulk tensor asynchronous SMEM to GMEM Copy Operation using the TMA unit.
 
     Call the copy from one warp with warp-uniform operands and predicates.
-    The DSL selects lane 0 of that warp to issue each store. The issuing
-    thread must also execute the bulk-group commit and wait.
+    The DSL selects lane 0 of that warp to issue each store. If lane 0
+    does not reach the call, no store is issued. An outer ``elect_one()``
+    may select a different lane.
+
+    Bulk groups are per thread. Lane 0 must commit and wait for the store.
+    A ``wait_group`` in any other lane does not cover that store. Synchronize
+    the warp after lane 0's wait before reusing the source shared memory.
+    If other warps reuse it, include them in the synchronization.
 
     .. code-block:: python
 
@@ -1107,6 +1113,9 @@ class CopyBulkTensorTileS2GOp(TmaCopyOp):
             smem_tensor,  # Source: shared memory
             gmem_tensor,  # Destination: global memory
         )
+        cute.arch.cp_async_bulk_commit_group()
+        cute.arch.cp_async_bulk_wait_group(0)
+        cute.arch.sync_warp()
 
         # WRONG: Do not select a second issuer
         with cute.arch.elect_one():  # INCORRECT
