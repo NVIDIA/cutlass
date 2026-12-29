@@ -251,14 +251,13 @@ class PredicatedScaleBiasVectorAccessIterator<ThreadblockShape_,
     return *this;
   }
 
-  /// Increment and return an instance to self.
+  /// Advance to the next channel tile in this split-K slice after all filter positions.
   CUTLASS_HOST_DEVICE
   void advance() {
-    // moves to the next tile
     ++filter_trs_;
     if (filter_trs_ == problem_size_trs) {
       filter_trs_ = 0;
-      add_tile_offset(TensorCoord(1, 0));
+      add_tile_offset(TensorCoord(params_.split_k_slices, 0));
     }
   }
 
