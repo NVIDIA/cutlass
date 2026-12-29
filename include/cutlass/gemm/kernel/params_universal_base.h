@@ -152,10 +152,13 @@ struct UniversalParamsBase
     {
       // Split-K parallel always requires a temporary workspace sized for all requested partitions
       int split_k_partitions = (batch_count > grid_tiled_shape.k()) ? batch_count : grid_tiled_shape.k();
-      workspace_bytes =
-        sizeof(ElementC) *
-        size_t(batch_stride_D) *
-        size_t(split_k_partitions);
+      if (batch_stride_D > 0 && split_k_partitions > 0)
+      {
+        workspace_bytes =
+          sizeof(ElementC) *
+          size_t(batch_stride_D) *
+          size_t(split_k_partitions);
+      }
     }
     else if (mode == GemmUniversalMode::kGemm && grid_tiled_shape.k() > 1)
     {
