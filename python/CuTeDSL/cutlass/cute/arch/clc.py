@@ -15,7 +15,7 @@ from cutlass import AddressSpace
 from cutlass.cutlass_dsl import dsl_user_op
 
 from cutlass._mlir import ir
-from cutlass._mlir.dialects import nvvm as _nvvm, vector
+from cutlass._mlir.dialects import arith, nvvm as _nvvm, scf, vector
 
 from ..typing import Int32, Pointer, Int128
 
@@ -105,34 +105,37 @@ def clc_response(
     )
     is_valid = Int32(pred)
 
-    # Get first CTA ID x component
-    m_idx_i32 = _nvvm.clusterlaunchcontrol_query_cancel(
-        query_type="get_first_cta_id_x",
-        try_cancel_response=clc_result_i128,
+    # Per PTX ISA, decoding the first CTA ID is undefined when the cancel
+    # request failed. Predicate the coordinate queries on is_canceled so the
+    # undefined path is never emitted or executed.
+    i32_type = ir.IntegerType.get_signless(32)
+    if_op = scf.IfOp(
+        pred,
+        results_=[i32_type, i32_type, i32_type],
+        has_else=True,
         loc=loc,
         ip=ip,
     )
+    with ir.InsertionPoint(if_op.then_block):
+        m_idx_i32 = _nvvm.clusterlaunchcontrol_query_cancel(
+            query_type="get_first_cta_id_x",
+            try_cancel_response=clc_result_i128,
+            loc=loc,
+        )
+        n_idx_i32 = _nvvm.clusterlaunchcontrol_query_cancel(
+            query_type="get_first_cta_id_y",
+            try_cancel_response=clc_result_i128,
+            loc=loc,
+        )
+        l_idx_i32 = _nvvm.clusterlaunchcontrol_query_cancel(
+            query_type="get_first_cta_id_z",
+            try_cancel_response=clc_result_i128,
+            loc=loc,
+        )
+        scf.yield_([m_idx_i32, n_idx_i32, l_idx_i32], loc=loc)
+    with ir.InsertionPoint(if_op.else_block):
+        zero = arith.ConstantOp(i32_type, 0, loc=loc).result
+        scf.yield_([zero, zero, zero], loc=loc)
 
-    # Get first CTA ID y component
-    n_idx_i32 = _nvvm.clusterlaunchcontrol_query_cancel(
-        query_type="get_first_cta_id_y",
-        try_cancel_response=clc_result_i128,
-        loc=loc,
-        ip=ip,
-    )
-
-    # Get first CTA ID z component
-    l_idx_i32 = _nvvm.clusterlaunchcontrol_query_cancel(
-        query_type="get_first_cta_id_z",
-        try_cancel_response=clc_result_i128,
-        loc=loc,
-        ip=ip,
-    )
-
-    m_idx = Int32(m_idx_i32)
-    n_idx = Int32(n_idx_i32)
-    l_idx = Int32(l_idx_i32)
-
+    m_idx, n_idx, l_idx = (Int32(value) for value in if_op.results)
     return m_idx, n_idx, l_idx, is_valid
-
-
