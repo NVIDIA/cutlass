@@ -35,6 +35,7 @@
 #include "cutlass/numeric_types.h"
 #include "cutlass/pipeline/pipeline.hpp"
 #include "cutlass/trace.h"
+#include "cutlass/arch/grid_dependency_control.h"
 
 #include "cute/arch/cluster_sm90.hpp"
 #include "cute/arch/copy_sm90.hpp"
@@ -170,6 +171,8 @@ struct CollectiveMma<
     ElementB const* ptr_B;
     StrideB dB;
     uint32_t mma_promotion_interval = 4;
+    cutlass::arch::PdlPrefetchOperand pdl_prefetch_operand = cutlass::arch::PdlPrefetchOperand::None;
+    uint32_t pdl_prefetch_stages = 0;
   };
 
   // Device side kernel params
@@ -193,6 +196,8 @@ struct CollectiveMma<
     uint32_t tma_transaction_bytes = TmaTransactionBytes;
     uint32_t tma_transaction_bytes_mk = TmaTransactionBytesMK;
     uint32_t tma_transaction_bytes_nk = TmaTransactionBytesNK;
+    cutlass::arch::PdlPrefetchOperand pdl_prefetch_operand = cutlass::arch::PdlPrefetchOperand::None;
+    uint32_t pdl_prefetch_stages = 0;
   };
 
   //
@@ -230,12 +235,25 @@ struct CollectiveMma<
     uint32_t transaction_bytes_nk = TmaTransactionBytesNK;
     uint32_t transaction_bytes = transaction_bytes_mk + transaction_bytes_nk;
 
+    uint32_t clamped_pdl_stages = args.pdl_prefetch_stages;
+    if (args.pdl_prefetch_operand != cutlass::arch::PdlPrefetchOperand::None) {
+      if (clamped_pdl_stages == 0) {
+        clamped_pdl_stages = 1;
+      } else if (clamped_pdl_stages > static_cast<uint32_t>(DispatchPolicy::Stages)) {
+        clamped_pdl_stages = static_cast<uint32_t>(DispatchPolicy::Stages);
+      }
+    } else {
+      clamped_pdl_stages = 0;
+    }
+
     return {
       tma_load_a,
       tma_load_b,
       transaction_bytes,
       transaction_bytes_mk,
-      transaction_bytes_nk
+      transaction_bytes_nk,
+      args.pdl_prefetch_operand,
+      clamped_pdl_stages
     };
   }
 
@@ -386,6 +404,133 @@ struct CollectiveMma<
         ++k_tile_iter;
 
         // Advance smem_pipe_write
+        ++smem_pipe_write;
+      }
+    }
+  }
+
+  /// Query whether this mainloop is configured to prefetch a read-only operand before PDL wait
+  CUTLASS_DEVICE static bool
+  uses_pdl_operand_prefetch(Params const& mainloop_params) {
+    if constexpr (cutlass::arch::IsGdcGloballyEnabled) {
+      return mainloop_params.pdl_prefetch_operand != cutlass::arch::PdlPrefetchOperand::None &&
+             mainloop_params.pdl_prefetch_stages > 0;
+    }
+    return false;
+  }
+
+  /// Producer load for the first tile when PDL read-only operand prefetch is enabled:
+  /// issues TMA loads for the read-only operand (A or B) for up to `pdl_prefetch_stages`
+  /// pipeline stages BEFORE `wait_on_dependent_grids()`, then completes the dependent
+  /// operand loads and remaining K tiles after the wait.
+  template <
+    class TensorA, class TensorB,
+    class KTileIterator, class BlockCoord
+  >
+  CUTLASS_DEVICE void
+  load_with_pdl_prefetch(
+      Params const& mainloop_params,
+      MainloopPipeline pipeline,
+      PipelineState smem_pipe_write,
+      cute::tuple<TensorA, TensorB> const& load_inputs,
+      BlockCoord const& blk_coord,
+      KTileIterator k_tile_iter, int k_tile_count,
+      int thread_idx,
+      uint32_t block_rank_in_cluster,
+      TensorStorage& shared_tensors) {
+    int lane_predicate = cute::elect_one_sync();
+    int prefetch_stages = k_tile_count < static_cast<int>(mainloop_params.pdl_prefetch_stages)
+        ? k_tile_count
+        : static_cast<int>(mainloop_params.pdl_prefetch_stages);
+    bool const prefetch_b =
+        (mainloop_params.pdl_prefetch_operand == cutlass::arch::PdlPrefetchOperand::OperandB);
+
+    Tensor sA = make_tensor(make_smem_ptr(shared_tensors.smem_A.data()), SmemLayoutA{});
+    Tensor sB = make_tensor(make_smem_ptr(shared_tensors.smem_B.data()), SmemLayoutB{});
+
+    constexpr uint32_t cluster_shape_x = get<0>(typename DispatchPolicy::ClusterShape());
+    uint2 cluster_local_block_id = {block_rank_in_cluster % cluster_shape_x, block_rank_in_cluster / cluster_shape_x};
+
+    Tensor gA_mkl = get<0>(load_inputs);
+    Tensor gB_nkl = get<1>(load_inputs);
+
+    auto block_tma_a = mainloop_params.tma_load_a.get_slice(cluster_local_block_id.y);
+    auto block_tma_b = mainloop_params.tma_load_b.get_slice(cluster_local_block_id.x);
+
+    auto [m_coord, n_coord, k_coord, l_coord] = blk_coord;
+    Tensor gA = gA_mkl(_,_,m_coord,_,l_coord);
+    Tensor gB = gB_nkl(_,_,n_coord,_,l_coord);
+
+    Tensor tAgA = block_tma_a.partition_S(gA);
+    Tensor tAsA = block_tma_a.partition_D(sA);
+    Tensor tBgB = block_tma_b.partition_S(gB);
+    Tensor tBsB = block_tma_b.partition_D(sB);
+
+    uint16_t mcast_mask_a = 0;
+    uint16_t mcast_mask_b = 0;
+
+    if constexpr (cute::is_same_v<GmemTiledCopyA, SM90_TMA_LOAD_MULTICAST>) {
+      auto block_layout = Layout<typename DispatchPolicy::ClusterShape>{};
+      for (int n = 0; n < size<1>(block_layout); ++n) {
+        mcast_mask_a |= (uint16_t(1) << block_layout(cluster_local_block_id.x,n,Int<0>{}));
+      }
+    }
+
+    if constexpr (cute::is_same_v<GmemTiledCopyB, SM90_TMA_LOAD_MULTICAST>) {
+      auto block_layout = Layout<typename DispatchPolicy::ClusterShape>{};
+      for (int m = 0; m < size<0>(block_layout); ++m) {
+        mcast_mask_b |= (uint16_t(1) << block_layout(m,cluster_local_block_id.y,Int<0>{}));
+      }
+    }
+
+    using BarrierType = typename MainloopPipeline::ProducerBarrierType;
+    auto k_tile_iter_dep = k_tile_iter;
+    auto smem_pipe_write_dep = smem_pipe_write;
+
+    // Phase 1: before PDL wait, issue TMA loads for the read-only operand only.
+    // `producer_acquire` initializes expect_tx for BOTH A and B bytes, so consumers
+    // remain blocked until the dependent operand also arrives in Phase 3.
+    if (lane_predicate) {
+      for (int s = 0; s < prefetch_stages; ++s) {
+        pipeline.producer_acquire(smem_pipe_write);
+        BarrierType* tma_barrier = pipeline.producer_get_barrier(smem_pipe_write);
+        int write_stage = smem_pipe_write.index();
+        if (prefetch_b) {
+          copy(mainloop_params.tma_load_b.with(*tma_barrier, mcast_mask_b), tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,write_stage));
+        } else {
+          copy(mainloop_params.tma_load_a.with(*tma_barrier, mcast_mask_a), tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,write_stage));
+        }
+        ++k_tile_iter;
+        ++smem_pipe_write;
+      }
+    }
+
+    // Phase 2: warp-uniform PDL wait ensuring the preceding kernel has flushed the dependent operand.
+    cutlass::arch::wait_on_dependent_grids();
+
+    // Phase 3: issue dependent operand loads for the prefetched stages, then run remaining K tiles.
+    if (lane_predicate) {
+      for (int s = 0; s < prefetch_stages; ++s) {
+        BarrierType* tma_barrier = pipeline.producer_get_barrier(smem_pipe_write_dep);
+        int write_stage = smem_pipe_write_dep.index();
+        if (prefetch_b) {
+          copy(mainloop_params.tma_load_a.with(*tma_barrier, mcast_mask_a), tAgA(_,_,_,*k_tile_iter_dep), tAsA(_,_,_,write_stage));
+        } else {
+          copy(mainloop_params.tma_load_b.with(*tma_barrier, mcast_mask_b), tBgB(_,_,_,*k_tile_iter_dep), tBsB(_,_,_,write_stage));
+        }
+        ++k_tile_iter_dep;
+        ++smem_pipe_write_dep;
+      }
+      k_tile_count -= prefetch_stages;
+
+      CUTLASS_PRAGMA_NO_UNROLL
+      for ( ; k_tile_count > 0; --k_tile_count) {
+        pipeline.producer_acquire(smem_pipe_write);
+        BarrierType* tma_barrier = pipeline.producer_get_barrier(smem_pipe_write);
+        int write_stage = smem_pipe_write.index();
+        copy(mainloop_params.tma_load_a.with(*tma_barrier, mcast_mask_a), tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,write_stage));
+        copy(mainloop_params.tma_load_b.with(*tma_barrier, mcast_mask_b), tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,write_stage));
+        ++k_tile_iter;
         ++smem_pipe_write;
       }
     }

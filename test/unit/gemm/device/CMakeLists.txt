@@ -433,6 +433,12 @@ cutlass_test_unit_gemm_device_add_executable(
 )
 
 cutlass_test_unit_gemm_device_add_executable(
+  cutlass_test_unit_gemm_device_pdl_prefetch_sm90
+
+  sm90_gemm_pdl_prefetch.cu
+)
+
+cutlass_test_unit_gemm_device_add_executable(
   cutlass_test_unit_gemm_device_tensorop_f32_tf32_sm80
 
   BATCH_SOURCES ON
@@ -1001,6 +1007,12 @@ cutlass_test_unit_gemm_device_add_executable(
   BATCH_SIZE 1
 
   sm100_gemm_f8_f8_f8_tensor_op_f32_alignx_streamK.cu
+)
+
+cutlass_test_unit_gemm_device_add_executable(
+  cutlass_test_unit_gemm_device_pdl_prefetch_sm100
+
+  sm100_gemm_pdl_prefetch.cu
 )
 
 endif()

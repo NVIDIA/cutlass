@@ -41,6 +41,27 @@ kernel. In that case, we only need to wait on the prior kernels memory flush in 
 (our activations). During our prologue, we can prefetch our weights to improve performance for memory bandwidth-bound
 problem sizes. For more information, we refer the reader to [the example](https://github.com/NVIDIA/cutlass/tree/main/examples/63_hopper_gemm_with_weight_prefetch/README.md).
 
+### Runtime Read-Only Operand SMEM Prefetch (SM90 & SM100)
+
+Standard warp-specialized SM90 (Pingpong / Cooperative, FP8 & non-FP8) and SM100 (1SM / 2SM Dense &
+Block-Scaled) persistent GEMM kernels also support opting into runtime read-only operand prefetch
+directly into the existing mainloop shared-memory pipeline stages before `griddepcontrol.wait`, with
+no extra shared memory, mbarriers, or warps:
+
+```cpp
+// Prefetch up to 4 stages of read-only operand B (and SFB for SM100 block-scaled GEMMs)
+// into SMEM before waiting on the predecessor grid to flush operand A (and SFA).
+args.mainloop.pdl_prefetch_operand = cutlass::arch::PdlPrefetchOperand::OperandB;
+args.mainloop.pdl_prefetch_stages  = 4;
+```
+
+By default `pdl_prefetch_operand` is `PdlPrefetchOperand::None` (`pdl_prefetch_stages = 0`), preserving
+standard PDL behavior with zero overhead. When `CUTLASS_ENABLE_GDC_FOR_SM90` / `CUTLASS_ENABLE_GDC_FOR_SM100`
+is enabled and `launch_with_pdl = true`, the producer warp issues TMA loads for the designated read-only
+operand (and paired scale factors on SM100 block-scaled collectives) for up to `min(pdl_prefetch_stages, k_tile_count, Stages)`
+stages prior to `wait_on_dependent_grids()`, and completes the dependent operand on the same stage
+mbarriers immediately after the wait.
+
 ## Copyright
 
 Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
