@@ -20,6 +20,7 @@ from cutlass.base_dsl.common import _warn_deprecated
 import cutlass
 import cutlass.cute as cute
 from cutlass._mlir import ir
+from cutlass._mlir.dialects import nvvm as _nvvm
 from cutlass import base_dsl
 from cutlass.base_dsl.common import DSLDeprecationWarning
 from cutlass.cute.arch.constants import WARP_SIZE
@@ -251,9 +252,31 @@ class SyncObject(ABC):
 ##############################################################################
 
 
+def _tma_mbarrier_scope(
+    cta_layout_vmnk: cute.Layout,
+    mcast_mode_mn: tuple[int, int],
+    *,
+    include_peers: bool = False,
+) -> _nvvm.MemScopeKind:
+    # A multicast along M has partners varying in N, and vice versa.
+    # Paired MMA pipelines also signal the other CTA along V.
+    if (
+        (include_peers and cute.size(cta_layout_vmnk, mode=[0]) > 1)
+        or (mcast_mode_mn[0] and cute.size(cta_layout_vmnk, mode=[2]) > 1)
+        or (mcast_mode_mn[1] and cute.size(cta_layout_vmnk, mode=[1]) > 1)
+    ):
+        return _nvvm.MemScopeKind.CLUSTER
+    return _nvvm.MemScopeKind.CTA
+
+
 class MbarrierArray(SyncObject):
     """
     MbarrierArray implements an abstraction for an array of smem barriers.
+
+    For V0 barriers receiving arrivals from other CTAs, set ``scope`` to
+    ``MemScopeKind.CLUSTER`` at construction. The waiting thread always uses a
+    local address, so the address alone cannot determine acquire scope.
+    By default waits are CTA-scoped and arrivals use the destination scope.
 
     Supports both V0 (transaction) and V1 (payload) mbarriers via the mbarrier_layout parameter.
     """
@@ -269,6 +292,7 @@ class MbarrierArray(SyncObject):
         name: str = "",
         *,
         defer_init: bool = False,
+        scope: Optional[_nvvm.MemScopeKind] = None,
         loc: Optional[ir.Location] = None,
         ip: Optional[ir.InsertionPoint] = None,
     ) -> None:
@@ -279,6 +303,7 @@ class MbarrierArray(SyncObject):
         self.arrive_count = _get_thread_arrive_count(self.cg, loc=loc, ip=ip)
         self.mbarrier_layout = mbarrier_layout
         self.name = name
+        self.scope = scope
 
         if self.num_stages <= 0:
             raise ValueError("Error: Mbarrier stage count must be greater than 0.")
@@ -317,7 +342,13 @@ class MbarrierArray(SyncObject):
         new_mbarrier_array.mbarrier_base = self.mbarrier_base
         new_mbarrier_array.mbarrier_layout = self.mbarrier_layout
         new_mbarrier_array.name = self.name
+        new_mbarrier_array.scope = self.scope
         return new_mbarrier_array
+
+    def _memory_scope(self, dst: Optional[int] = None) -> _nvvm.MemScopeKind:
+        if self.scope is not None:
+            return self.scope
+        return _nvvm.MemScopeKind.CLUSTER if dst is not None else _nvvm.MemScopeKind.CTA
 
     def _mbar_scope(self, op: str) -> Any:
         """Return a Scope context manager for barrier identification.
@@ -428,14 +459,13 @@ class MbarrierArray(SyncObject):
         loc: Optional[ir.Location] = None,
         ip: Optional[ir.InsertionPoint] = None,
     ) -> None:
-        if dst_rank is None:
-            cute.arch.mbarrier_arrive(
-                self.get_barrier(index, loc=loc, ip=ip), loc=loc, ip=ip
-            )
-        else:
-            cute.arch.mbarrier_arrive(
-                self.get_barrier(index, loc=loc, ip=ip), dst_rank, loc=loc, ip=ip
-            )
+        cute.arch.mbarrier_arrive(
+            self.get_barrier(index, loc=loc, ip=ip),
+            dst_rank,
+            scope=self._memory_scope(dst_rank),
+            loc=loc,
+            ip=ip,
+        )
 
     @dsl_user_op
     def arrive_cp_async_mbarrier(
@@ -499,7 +529,12 @@ class MbarrierArray(SyncObject):
         ip: Optional[ir.InsertionPoint] = None,
     ) -> None:
         cute.arch.mbarrier_arrive_and_expect_tx(
-            self.get_barrier(index, loc=loc, ip=ip), tx_count, dst, loc=loc, ip=ip
+            self.get_barrier(index, loc=loc, ip=ip),
+            tx_count,
+            dst,
+            scope=self._memory_scope(dst),
+            loc=loc,
+            ip=ip,
         )
 
     @dsl_user_op
@@ -520,7 +555,11 @@ class MbarrierArray(SyncObject):
                     ip=ip,
                 )
             return cute.arch.mbarrier_try_wait(
-                self.get_barrier(index, loc=loc, ip=ip), phase, loc=loc, ip=ip
+                self.get_barrier(index, loc=loc, ip=ip),
+                phase,
+                scope=self._memory_scope(),
+                loc=loc,
+                ip=ip,
             )
 
     @dsl_user_op
@@ -533,7 +572,11 @@ class MbarrierArray(SyncObject):
         ip: Optional[ir.InsertionPoint] = None,
     ) -> Boolean:
         return cute.arch.mbarrier_test_wait(
-            self.get_barrier(index, loc=loc, ip=ip), phase, loc=loc, ip=ip
+            self.get_barrier(index, loc=loc, ip=ip),
+            phase,
+            scope=self._memory_scope(),
+            loc=loc,
+            ip=ip,
         )
 
     @dsl_user_op
@@ -561,7 +604,11 @@ class MbarrierArray(SyncObject):
                 )
                 return
             cute.arch.mbarrier_wait(
-                self.get_barrier(index, loc=loc, ip=ip), phase, loc=loc, ip=ip
+                self.get_barrier(index, loc=loc, ip=ip),
+                phase,
+                scope=self._memory_scope(),
+                loc=loc,
+                ip=ip,
             )
 
     @dsl_user_op
@@ -678,6 +725,7 @@ class MbarrierArray(SyncObject):
         new_mbarrier_array.mbarrier_base = barrier_ptr
         new_mbarrier_array.mbarrier_layout = self.mbarrier_layout
         new_mbarrier_array.name = self.name
+        new_mbarrier_array.scope = self.scope
         return new_mbarrier_array
 
 
