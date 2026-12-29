@@ -247,6 +247,16 @@ public:
     uint32_t epilogue  = false;
   };
 
+  template <class T, class = void>
+  struct has_pdl_operand_prefetch : cute::false_type {};
+
+  template <class T>
+  struct has_pdl_operand_prefetch<
+      T, cute::void_t<decltype(T::uses_pdl_operand_prefetch(cute::declval<typename T::Params const&>()))>>
+      : cute::true_type {};
+
+  static constexpr bool HasPdlOperandPrefetch = has_pdl_operand_prefetch<CollectiveMainloop>::value;
+
   //
   // Methods
   //
@@ -615,9 +625,20 @@ public:
     pipeline_init_wait(cluster_size);
 
     if (is_participant.main_load) {
-      // Ensure that the prefetched kernel does not touch
-      // unflushed global memory prior to this instruction
-      cutlass::arch::wait_on_dependent_grids();
+      bool did_pdl_wait = false;
+      if constexpr (HasPdlOperandPrefetch) {
+        if (!CollectiveMainloop::uses_pdl_operand_prefetch(params.mainloop)) {
+          // Ensure that the prefetched kernel does not touch
+          // unflushed global memory prior to this instruction
+          cutlass::arch::wait_on_dependent_grids();
+          did_pdl_wait = true;
+        }
+      } else {
+        // Ensure that the prefetched kernel does not touch
+        // unflushed global memory prior to this instruction
+        cutlass::arch::wait_on_dependent_grids();
+        did_pdl_wait = true;
+      }
 
       bool do_load_order_arrive = is_epi_load_needed;
       bool requires_clc_query = true;
@@ -637,13 +658,27 @@ public:
         }
 
         // Start mainloop prologue loads, arrive on the epilogue residual load barrier, resume mainloop loads
-        auto [mainloop_producer_state_next, k_tile_iter_next] = collective_mainloop.load(
-          mainloop_pipeline,
-          mainloop_pipe_producer_state,
-          load_inputs,
-          cta_coord_mnkl,
-          k_tile_iter, k_tile_prologue
-        );
+        auto [mainloop_producer_state_next, k_tile_iter_next] = [&]() {
+          if constexpr (HasPdlOperandPrefetch) {
+            if (!did_pdl_wait) {
+              did_pdl_wait = true;
+              return collective_mainloop.load_with_pdl_prefetch(
+                mainloop_pipeline,
+                mainloop_pipe_producer_state,
+                load_inputs,
+                cta_coord_mnkl,
+                k_tile_iter, k_tile_prologue
+              );
+            }
+          }
+          return collective_mainloop.load(
+            mainloop_pipeline,
+            mainloop_pipe_producer_state,
+            load_inputs,
+            cta_coord_mnkl,
+            k_tile_iter, k_tile_prologue
+          );
+        }();
         mainloop_pipe_producer_state = mainloop_producer_state_next;
 
         if (do_load_order_arrive) {

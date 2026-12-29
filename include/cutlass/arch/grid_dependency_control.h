@@ -107,5 +107,15 @@ static constexpr bool IsGdcGloballyEnabled = true;
 static constexpr bool IsGdcGloballyEnabled = false;
 #endif
 
+// Optional PDL operand prefetch mode: allows a dependent GEMM kernel launched early
+// under Programmatic Dependent Launch to issue TMA loads for a read-only operand
+// (typically static weights) before `griddepcontrol.wait`, while still gating the
+// dependent operand (typically activations produced by the preceding kernel) after wait.
+enum class PdlPrefetchOperand : uint8_t {
+  None = 0,
+  OperandA = 1,
+  OperandB = 2,
+};
+
 } // namespace arch
 } // namespace cutlass

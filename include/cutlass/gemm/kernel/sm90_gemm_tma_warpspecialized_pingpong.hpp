@@ -197,6 +197,16 @@ public:
     TileSchedulerArguments scheduler{};
   };
 
+  template <class T, class = void>
+  struct has_pdl_operand_prefetch : cute::false_type {};
+
+  template <class T>
+  struct has_pdl_operand_prefetch<
+      T, cute::void_t<decltype(T::uses_pdl_operand_prefetch(cute::declval<typename T::Params const&>()))>>
+      : cute::true_type {};
+
+  static constexpr bool HasPdlOperandPrefetch = has_pdl_operand_prefetch<CollectiveMainloop>::value;
+
   // Kernel entry point API
   struct Params {
     GemmUniversalMode mode{};
@@ -624,9 +634,18 @@ public:
       
       // Mainloop Producer Warp
       if (producer_warp_role == ProducerWarpRole::Mainloop) {
-        // Ensure that the prefetched kernel does not touch
-        // unflushed global memory prior to this instruction
-        cutlass::arch::wait_on_dependent_grids();
+        bool did_pdl_wait = false;
+        if constexpr (HasPdlOperandPrefetch) {
+          if (!CollectiveMainloop::uses_pdl_operand_prefetch(params.mainloop)) {
+            cutlass::arch::wait_on_dependent_grids();
+            did_pdl_wait = true;
+          }
+        } else {
+          // Ensure that the prefetched kernel does not touch
+          // unflushed global memory prior to this instruction
+          cutlass::arch::wait_on_dependent_grids();
+          did_pdl_wait = true;
+        }
         bool do_load_order_arrive = true;
         bool requires_clc_query = true;
         while (work_tile_info.is_valid()) {
@@ -644,17 +663,46 @@ public:
             ++scheduler_pipe_throttle_producer_state;
           }
 
-          collective_mainloop.load(
-            params.mainloop,
-            mainloop_pipeline,
-            mainloop_pipe_producer_state,
-            load_inputs,
-            blk_coord,
-            k_tile_iter, k_tile_count,
-            lane_idx,
-            block_rank_in_cluster,
-            shared_storage.tensors.mainloop
-          );
+          if constexpr (HasPdlOperandPrefetch) {
+            if (!did_pdl_wait) {
+              collective_mainloop.load_with_pdl_prefetch(
+                params.mainloop,
+                mainloop_pipeline,
+                mainloop_pipe_producer_state,
+                load_inputs,
+                blk_coord,
+                k_tile_iter, k_tile_count,
+                lane_idx,
+                block_rank_in_cluster,
+                shared_storage.tensors.mainloop
+              );
+              did_pdl_wait = true;
+            } else {
+              collective_mainloop.load(
+                params.mainloop,
+                mainloop_pipeline,
+                mainloop_pipe_producer_state,
+                load_inputs,
+                blk_coord,
+                k_tile_iter, k_tile_count,
+                lane_idx,
+                block_rank_in_cluster,
+                shared_storage.tensors.mainloop
+              );
+            }
+          } else {
+            collective_mainloop.load(
+              params.mainloop,
+              mainloop_pipeline,
+              mainloop_pipe_producer_state,
+              load_inputs,
+              blk_coord,
+              k_tile_iter, k_tile_count,
+              lane_idx,
+              block_rank_in_cluster,
+              shared_storage.tensors.mainloop
+            );
+          }
           // Update starting pipeline state for the next tile
           mainloop_pipe_producer_state.advance(k_tile_count);
 

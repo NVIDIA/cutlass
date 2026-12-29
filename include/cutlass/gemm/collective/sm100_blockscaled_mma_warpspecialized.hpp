@@ -31,6 +31,7 @@
 #pragma once
 
 #include "cutlass/cutlass.h"
+#include "cutlass/arch/grid_dependency_control.h"
 #include "cutlass/detail/collective.hpp"
 #include "cutlass/detail/cluster.hpp"
 #include "cutlass/gemm/dispatch_policy.hpp"
@@ -391,6 +392,8 @@ struct CollectiveMma<
     LayoutSFB layout_SFB{};
     RuntimeDataTypeA runtime_data_type_a{};
     RuntimeDataTypeB runtime_data_type_b{};
+    cutlass::arch::PdlPrefetchOperand pdl_prefetch_operand{cutlass::arch::PdlPrefetchOperand::None};
+    uint32_t pdl_prefetch_stages{0};
   };
 
   // Device side kernel params
@@ -452,7 +455,18 @@ struct CollectiveMma<
     dim3 cluster_shape_fallback;
     RuntimeDataTypeA runtime_data_type_a;
     RuntimeDataTypeB runtime_data_type_b;
+    cutlass::arch::PdlPrefetchOperand pdl_prefetch_operand{cutlass::arch::PdlPrefetchOperand::None};
+    uint32_t pdl_prefetch_stages{0};
   };
+
+  CUTLASS_HOST_DEVICE static constexpr bool
+  uses_pdl_operand_prefetch(Params const& params) {
+    if constexpr (cutlass::arch::IsGdcGloballyEnabled) {
+      return params.pdl_prefetch_operand != cutlass::arch::PdlPrefetchOperand::None &&
+             params.pdl_prefetch_stages > 0;
+    }
+    return false;
+  }
 
   CUTLASS_DEVICE
   CollectiveMma(Params const& params, ClusterShape cluster_shape, uint32_t block_rank_in_cluster)
@@ -461,7 +475,9 @@ struct CollectiveMma<
     , layout_SFA_(params.layout_SFA)
     , layout_SFB_(params.layout_SFB)
     , runtime_data_type_a_(params.runtime_data_type_a)
-    , runtime_data_type_b_(params.runtime_data_type_b) {
+    , runtime_data_type_b_(params.runtime_data_type_b)
+    , pdl_prefetch_operand_(params.pdl_prefetch_operand)
+    , pdl_prefetch_stages_(params.pdl_prefetch_stages) {
     if constexpr (IsDynamicCluster) {
       const bool is_fallback_cluster = (cute::size<0>(cluster_shape_) == params.cluster_shape_fallback.x &&
                                         cute::size<1>(cluster_shape_) == params.cluster_shape_fallback.y);
@@ -572,6 +588,17 @@ struct CollectiveMma<
         TiledMMA_SF{},
         cluster_layout_sfb_vmnk_fallback);
 
+    uint32_t clamped_pdl_stages = args.pdl_prefetch_stages;
+    if (args.pdl_prefetch_operand != cutlass::arch::PdlPrefetchOperand::None) {
+      if (clamped_pdl_stages == 0) {
+        clamped_pdl_stages = 1;
+      } else if (clamped_pdl_stages > static_cast<uint32_t>(DispatchPolicy::Stages)) {
+        clamped_pdl_stages = static_cast<uint32_t>(DispatchPolicy::Stages);
+      }
+    } else {
+      clamped_pdl_stages = 0;
+    }
+
     return {
       tma_load_a,
       tma_load_b,
@@ -585,7 +612,9 @@ struct CollectiveMma<
       args.layout_SFB,
       hw_info.cluster_shape_fallback,
       args.runtime_data_type_a,
-      args.runtime_data_type_b
+      args.runtime_data_type_b,
+      args.pdl_prefetch_operand,
+      clamped_pdl_stages
     };
   }
 
@@ -925,6 +954,122 @@ struct CollectiveMma<
     return cute::make_tuple(mainloop_pipe_producer_state, k_tile_iter);
   }
 
+  /// PDL-aware producer load for the first work tile: prefetches up to `pdl_prefetch_stages_`
+  /// pipeline stages of the designated read-only operand AND its paired scale factors
+  /// (B+SFB or A+SFA) BEFORE `wait_on_dependent_grids()`, then completes the dependent operand
+  /// and its scale factors on the same stages/mbarriers AFTER wait.
+  template <
+    class LoadParams,
+    class TileCoordMNKL,
+    class KTileIterator
+  >
+  CUTLASS_DEVICE auto
+  load_with_pdl_prefetch(
+    MainloopPipeline mainloop_pipeline,
+    MainloopPipelineState mainloop_pipe_producer_state,
+    LoadParams const& load_inputs,
+    TileCoordMNKL const& cta_coord_mnkl,
+    KTileIterator k_tile_iter, int k_tile_count) {
+
+    auto [unused_k_tiles,
+          tAgA_mkl, tBgB_nkl, tAsA, tBsB,
+          tAgSFA_mkl, tBgSFB_nkl, tAsSFA, tBsSFB,
+          mcast_mask_a, mcast_mask_b, mcast_mask_sfa, mcast_mask_sfb] = load_inputs;
+
+    Tensor tAgA = tAgA_mkl(_, get<0>(cta_coord_mnkl) / size(typename TiledMma::AtomThrID{}), _, get<3>(cta_coord_mnkl));
+    Tensor tBgB = tBgB_nkl(_, get<1>(cta_coord_mnkl), _, get<3>(cta_coord_mnkl));
+    Tensor tAgSFA = tAgSFA_mkl(_, get<0>(cta_coord_mnkl) / size(typename TiledMma::AtomThrID{}), _, get<3>(cta_coord_mnkl));
+    Tensor tBgSFB = tBgSFB_nkl(_, get<1>(cta_coord_mnkl), _, get<3>(cta_coord_mnkl));
+
+    using BarrierType = typename MainloopPipeline::ProducerBarrierType;
+    bool const prefetch_b = (pdl_prefetch_operand_ == cutlass::arch::PdlPrefetchOperand::OperandB);
+    int const max_stages = static_cast<int>(MainloopPipeline::Stages);
+    int const prefetch_count = cute::min(static_cast<int>(pdl_prefetch_stages_), cute::min(k_tile_count, max_stages));
+
+    MainloopPipelineState start_state = mainloop_pipe_producer_state;
+    KTileIterator start_k_tile_iter = k_tile_iter;
+
+    auto barrier_token = mainloop_pipeline.producer_try_acquire(mainloop_pipe_producer_state);
+
+    // Phase 1: Prefetch read-only operand + its scale factors BEFORE griddepcontrol.wait.
+    // Avoid calling producer_try_acquire past the last prefetched stage here: when
+    // prefetch_count == Stages, the next state wraps to stage 0 (phase 0), which cannot
+    // be released until Phase 3 delivers the dependent operand and MMA consumes it;
+    // an early mbarrier.try_wait.parity would stall for the hardware timeout.
+    CUTLASS_PRAGMA_NO_UNROLL
+    for (int p = 0; p < prefetch_count; ++p) {
+      mainloop_pipeline.producer_acquire(mainloop_pipe_producer_state, barrier_token);
+      BarrierType* tma_barrier = mainloop_pipeline.producer_get_barrier(mainloop_pipe_producer_state);
+      int write_stage = mainloop_pipe_producer_state.index();
+      ++mainloop_pipe_producer_state;
+      if (p + 1 < prefetch_count) {
+        barrier_token = mainloop_pipeline.producer_try_acquire(mainloop_pipe_producer_state);
+      }
+
+      if (cute::elect_one_sync()) {
+        if (prefetch_b) {
+          copy(observed_tma_load_b_->with(*tma_barrier, mcast_mask_b), tBgB(_,*k_tile_iter), tBsB(_,write_stage));
+          copy(observed_tma_load_sfb_->with(*tma_barrier, mcast_mask_sfb), tBgSFB(_,*k_tile_iter), tBsSFB(_,write_stage));
+        } else {
+          copy(observed_tma_load_a_->with(*tma_barrier, mcast_mask_a), tAgA(_,*k_tile_iter), tAsA(_,write_stage));
+          copy(observed_tma_load_sfa_->with(*tma_barrier, mcast_mask_sfa), tAgSFA(_,*k_tile_iter), tAsSFA(_,write_stage));
+        }
+      }
+      ++k_tile_iter;
+    }
+
+    // Phase 2: Wait for predecessor grid to finish writing the dependent operand + scale factors.
+    cutlass::arch::wait_on_dependent_grids();
+
+    // Phase 3: Complete the dependent operand + scale factors on the same stages/mbarriers.
+    MainloopPipelineState complete_state = start_state;
+    KTileIterator complete_k_tile_iter = start_k_tile_iter;
+    CUTLASS_PRAGMA_NO_UNROLL
+    for (int p = 0; p < prefetch_count; ++p) {
+      BarrierType* tma_barrier = mainloop_pipeline.producer_get_barrier(complete_state);
+      int write_stage = complete_state.index();
+      if (cute::elect_one_sync()) {
+        if (prefetch_b) {
+          copy(observed_tma_load_a_->with(*tma_barrier, mcast_mask_a), tAgA(_,*complete_k_tile_iter), tAsA(_,write_stage));
+          copy(observed_tma_load_sfa_->with(*tma_barrier, mcast_mask_sfa), tAgSFA(_,*complete_k_tile_iter), tAsSFA(_,write_stage));
+        } else {
+          copy(observed_tma_load_b_->with(*tma_barrier, mcast_mask_b), tBgB(_,*complete_k_tile_iter), tBsB(_,write_stage));
+          copy(observed_tma_load_sfb_->with(*tma_barrier, mcast_mask_sfb), tBgSFB(_,*complete_k_tile_iter), tBsSFB(_,write_stage));
+        }
+      }
+      ++complete_state;
+      ++complete_k_tile_iter;
+    }
+
+    // Phase 4: Finish remaining K tiles in this call with standard joint TMA loads.
+    int remaining = k_tile_count - prefetch_count;
+    if (remaining > 0) {
+      barrier_token = mainloop_pipeline.producer_try_acquire(mainloop_pipe_producer_state);
+    }
+    CUTLASS_PRAGMA_NO_UNROLL
+    while (remaining > 0) {
+      mainloop_pipeline.producer_acquire(mainloop_pipe_producer_state, barrier_token);
+      BarrierType* tma_barrier = mainloop_pipeline.producer_get_barrier(mainloop_pipe_producer_state);
+      int write_stage = mainloop_pipe_producer_state.index();
+      ++mainloop_pipe_producer_state;
+      if (remaining > 1) {
+        barrier_token = mainloop_pipeline.producer_try_acquire(mainloop_pipe_producer_state);
+      }
+
+      if (cute::elect_one_sync()) {
+        copy(observed_tma_load_a_->with(*tma_barrier, mcast_mask_a), tAgA(_,*k_tile_iter), tAsA(_,write_stage));
+        copy(observed_tma_load_b_->with(*tma_barrier, mcast_mask_b), tBgB(_,*k_tile_iter), tBsB(_,write_stage));
+        copy(observed_tma_load_sfa_->with(*tma_barrier, mcast_mask_sfa), tAgSFA(_,*k_tile_iter), tAsSFA(_,write_stage));
+        copy(observed_tma_load_sfb_->with(*tma_barrier, mcast_mask_sfb), tBgSFB(_,*k_tile_iter), tBsSFB(_,write_stage));
+      }
+
+      --remaining;
+      ++k_tile_iter;
+    }
+
+    return cute::make_tuple(mainloop_pipe_producer_state, k_tile_iter);
+  }
+
   /// Perform a Producer Epilogue to prevent early exit of ctas in a Cluster
   CUTLASS_DEVICE void
   load_tail(MainloopPipeline mainloop_pipeline, MainloopPipelineState mainloop_pipe_producer_state) {
@@ -1099,6 +1244,8 @@ protected:
 
   ClusterShape cluster_shape_;
   uint32_t block_rank_in_cluster_;
+  cutlass::arch::PdlPrefetchOperand pdl_prefetch_operand_{cutlass::arch::PdlPrefetchOperand::None};
+  uint32_t pdl_prefetch_stages_{0};
 };
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
