@@ -110,6 +110,7 @@ private:
 
   ElementCompute alpha_;
   ElementCompute beta_;
+  ElementCompute beta_residual2_;
   bool skip_elementwise_;
 
 public:
@@ -119,6 +120,7 @@ public:
   LinearCombinationResidualBlock(Params const &params) {
     alpha_ = (params.alpha_ptr ? *params.alpha_ptr : params.alpha);
     beta_ = (params.beta_ptr ? *params.beta_ptr : params.beta);
+    beta_residual2_ = beta_;
     skip_elementwise_ = false;
   }
 
@@ -157,8 +159,10 @@ public:
         NumericArrayConverter<ElementCompute, ElementC, kElementsPerAccess>()(residual2);
 
     FragmentCompute z =
-        binary_op2(binary_op1(activation(alpha_ * tmp_Accum + bias), beta_ * tmp_residual1), beta_ * tmp_residual2);
-    FragmentCompute result_Z = skip_elementwise_ ? z : unary_op(z);
+        binary_op1(activation(alpha_ * tmp_Accum + bias), beta_ * tmp_residual1);
+    // With split-k, only the final partition applies residual2
+    FragmentCompute result_Z =
+        skip_elementwise_ ? z : unary_op(binary_op2(z, beta_residual2_ * tmp_residual2));
 
     NumericArrayConverter<ElementOutput, ElementCompute, kElementsPerAccess> convert_z;
     frag_Z = convert_z(result_Z);
