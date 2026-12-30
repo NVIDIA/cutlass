@@ -196,12 +196,22 @@ struct CollectiveBuilder<
   using kBasicBlockShape  = Shape<Int<(int)SFVectorSize>, Int<MMA_NSF>>;
   using kBasicBlockStride = Stride<_0, _1>;
   
-  using sSFA_shapeM       = decltype(prepend(size<0>(TileShape_MNK{}) / Blk_MN{},   mnBasicBlockShape{}));
+  using StrideA = cutlass::gemm::TagToStrideA_t<GmemLayoutATag>;
+  using InternalStrideA = cute::remove_pointer_t<StrideA>;
+  static constexpr bool IsGroupedGemmKernel = !cute::is_same_v<InternalStrideA, StrideA>;
+
+  static constexpr bool UseSmallMScaleGather =
+      IsGroupedGemmKernel && !IsCooperative &&
+      size<0>(TileShape_MNK{}) == 64 && size<1>(TileShape_MNK{}) == 128 &&
+      size<2>(TileShape_MNK{}) == 128 && SFVectorSize == 16;
+  using sSFAMBasicShape = cute::conditional_t<UseSmallMScaleGather, Shape<_32,_2>, mnBasicBlockShape>;
+  using sSFAMBasicStride = cute::conditional_t<UseSmallMScaleGather, Stride<_8,_4>, mnBasicBlockStride>;
+  using sSFA_shapeM       = decltype(prepend(Int<UseSmallMScaleGather ? 1 : size<0>(TileShape_MNK{}) / Blk_MN{}>{}, sSFAMBasicShape{}));
   using sSF_strideMN      = decltype(prepend(                        Blk_Elems{},  mnBasicBlockStride{}));
-  using sSFA_strideM      = sSF_strideMN;
+  using sSFA_strideM      = decltype(prepend(Blk_Elems{}, sSFAMBasicStride{}));
   using sSF_shapeK        = decltype(prepend(make_shape( Blk_SF{}/Int<MMA_NSF>{},   size<2>(TileShape_MNK{}) / Int<(int)SFVectorSize>{} / Blk_SF{}),  kBasicBlockShape{}));
   
-  using sSFA_strideK      = decltype(prepend(make_stride(         Int<MMA_NSF>{},   size<0>(TileShape_MNK{}) / Blk_MN{} * Blk_Elems{}), kBasicBlockStride{}));
+  using sSFA_strideK      = decltype(prepend(make_stride(Int<MMA_NSF>{}, Int<UseSmallMScaleGather ? 256 : size<0>(TileShape_MNK{}) / Blk_MN{} * Blk_Elems{}>{}), kBasicBlockStride{}));
   using sSFA_shape        = decltype(make_shape(  sSFA_shapeM{},   sSF_shapeK{}));
   using sSFA_stride       = decltype(make_stride(sSFA_strideM{}, sSFA_strideK{}));
   using SmemLayoutAtomSFA = decltype(make_layout(  sSFA_shape{},  sSFA_stride{}));
@@ -218,9 +228,7 @@ struct CollectiveBuilder<
   using SmemLayoutAtomsA = decltype(cute::make_tuple(SmemLayoutAtomA{}, SmemLayoutAtomSFA{}));
   using SmemLayoutAtomsB = decltype(cute::make_tuple(SmemLayoutAtomB{}, SmemLayoutAtomSFB{}));
 
-  using StrideA = cutlass::gemm::TagToStrideA_t<GmemLayoutATag>;
   using StrideB = cutlass::gemm::TagToStrideB_t<GmemLayoutBTag>;
-  using InternalStrideA  = cute::remove_pointer_t<StrideA>;
   using InternalStrideB  = cute::remove_pointer_t<StrideB>;
   using InternalLayoutSFA = decltype(Sm1xxBlkScaledConfig::deduce_layoutSFA());
   using InternalLayoutSFB = decltype(Sm1xxBlkScaledConfig::deduce_layoutSFB());
@@ -229,7 +237,6 @@ struct CollectiveBuilder<
   using StridePairA = decltype(cute::make_tuple(StrideA{}, LayoutSFA{}));
   using StridePairB = decltype(cute::make_tuple(StrideB{}, LayoutSFB{}));
 
-  static constexpr bool IsGroupedGemmKernel = !cute::is_same_v<InternalStrideA, StrideA>;
   static_assert(!IsGroupedGemmKernel || 
                 cute::is_base_of_v<KernelPtrArrayTmaWarpSpecializedCooperative, BuilderScheduleTag> ||
                 cute::is_base_of_v<KernelScheduleAuto, BuilderScheduleTag> ||
