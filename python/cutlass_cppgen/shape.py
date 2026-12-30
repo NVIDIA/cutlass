@@ -139,8 +139,8 @@ class Conv2DProblemSize:
         self.mode = int(mode)
         self.split_k_slices = split_k_slices
         self.groups = groups
-        self.P = ((h + pad_h * 2 - r * dilation_h) // stride_h) + 1
-        self.Q = ((w + pad_w * 2 - s * dilation_w) // stride_w) + 1
+        self.P = ((h + pad_h * 2 - ((r - 1) * dilation_h + 1)) // stride_h) + 1
+        self.Q = ((w + pad_w * 2 - ((s - 1) * dilation_w + 1)) // stride_w) + 1
 
     @property
     def ctype(self) -> Conv2DProblemSize_:
