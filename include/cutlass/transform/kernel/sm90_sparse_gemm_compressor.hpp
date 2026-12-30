@@ -35,6 +35,8 @@
 
 #pragma once
 
+#include <cstdint>                         // std::uintptr_t, uint8_t, uint32_t
+
 #include "cute/container/bit_field.hpp"    // cute::bit_field
 #include "cute/numeric/numeric_types.hpp"  // cute::sizeof_bits_v, cute::uint_bit_t
 #include "cute/tensor.hpp"                 // cute::Tensor, cute::make_tensor
@@ -110,10 +112,40 @@ public:
   static constexpr int MinBlocksPerMultiprocessor = 1;
   using ArchTag = arch::Sm90;
 
+  // Pad row-major staging buffers by +4 bytes when the row byte stride is a multiple of 8 bytes
+  // (and the element bit width divides 32 bits) to avoid 16-way / 32-way shared-memory bank
+  // conflicts when each thread walks its own row during compression.
+  static constexpr int RowPadBytes = 4;
+  static constexpr int PadAElems =
+      (cute::is_same_v<LayoutATag, layout::RowMajor> &&
+       (32 % cute::sizeof_bits_v<ElementAUint> == 0) &&
+       ((int(TensorEAtomK{}) * cute::sizeof_bits_v<ElementAUint>) % 64 == 0))
+      ? ((RowPadBytes * 8) / cute::sizeof_bits_v<ElementAUint>) : 0;
+  static constexpr int PadACElems =
+      ((32 % cute::sizeof_bits_v<ElementAUint> == 0) &&
+       ((int(TensorEAtomK{} / ElementASparsity{}) * cute::sizeof_bits_v<ElementAUint>) % 64 == 0))
+      ? ((RowPadBytes * 8) / cute::sizeof_bits_v<ElementAUint>) : 0;
+  static constexpr int PadEElems =
+      ((32 % cute::sizeof_bits_v<ElementEMmaRaw> == 0) &&
+       ((int(TensorEAtomK{} / ElementEMmaSparsity{}) * cute::sizeof_bits_v<ElementEMmaRaw>) % 64 == 0))
+      ? ((RowPadBytes * 8) / cute::sizeof_bits_v<ElementEMmaRaw>) : 0;
+
+  using cAsA_smem_layout_row = decltype(make_layout(
+      make_shape(TensorEAtomM{}, TensorEAtomK{}),
+      make_stride(Int<int(TensorEAtomK{}) + PadAElems>{}, _1{})));
+  using cAsA_smem_layout_col = decltype(make_layout(make_shape(TensorEAtomM{}, TensorEAtomK{}), LayoutLeft{}));
+  using cAsA_smem_layout     = cute::conditional_t<cute::is_same_v<LayoutATag, layout::RowMajor>, cAsA_smem_layout_row, cAsA_smem_layout_col>;
+  using cACsAC_smem_layout   = decltype(make_layout(
+      make_shape(TensorEAtomM{}, TensorEAtomK{} / ElementASparsity{}),
+      make_stride(Int<int(TensorEAtomK{} / ElementASparsity{}) + PadACElems>{}, _1{})));
+  using cEsE_smem_layout     = decltype(make_layout(
+      make_shape(TensorEAtomM{}, TensorEAtomK{} / ElementEMmaSparsity{}),
+      make_stride(Int<int(TensorEAtomK{} / ElementEMmaSparsity{}) + PadEElems>{}, _1{})));
+
   struct SharedStorage {
-    ElementEMma cEsE[cute::size(TensorEAtom{})];
-    ElementAUintCompressed cACsAC[cute::size(TensorEAtom{})];
-    ElementAUint cAsA[cute::size(TensorEAtom{})];
+    alignas(16) uint8_t cEsE[cutlass::bits_to_bytes(int(cute::cosize(cEsE_smem_layout{})) * cute::sizeof_bits_v<ElementEMmaRaw>)];
+    alignas(16) uint8_t cACsAC[cutlass::bits_to_bytes(int(cute::cosize(cACsAC_smem_layout{})) * cute::sizeof_bits_v<ElementAUint>)];
+    alignas(16) uint8_t cAsA[cutlass::bits_to_bytes(int(cute::cosize(cAsA_smem_layout{})) * cute::sizeof_bits_v<ElementAUint>)];
   };
 
   static constexpr int SharedStorageSize = sizeof(SharedStorage);
@@ -318,11 +350,9 @@ private:
     cute::Tensor gE         = cute::recast<ElementEMmaRaw>(gE_sparse);
 
     // * CTA Tensor Layout
-    using cAsA_layout_row = decltype(make_layout(make_shape(TensorEAtomM{}, TensorEAtomK{}), LayoutRight{}));
-    using cAsA_layout_col = decltype(make_layout(make_shape(TensorEAtomM{}, TensorEAtomK{}), LayoutLeft{}));
-    using cAsA_layout     = cute::conditional_t<cute::is_same_v<LayoutATag, layout::RowMajor>, cAsA_layout_row, cAsA_layout_col>;
-    using cACsAC_layout   = decltype(make_layout(make_shape(TensorEAtomM{}, TensorEAtomK{} / ElementASparsity{}), LayoutRight{}));
-    using cEsE_layout     = decltype(make_layout(make_shape(TensorEAtomM{}, TensorEAtomK{} / ElementEMmaSparsity{}), LayoutRight{}));
+    using cAsA_layout     = cAsA_smem_layout;
+    using cACsAC_layout   = cACsAC_smem_layout;
+    using cEsE_layout     = cEsE_smem_layout;
 
     CUTE_STATIC_ASSERT(cute::is_static_v<TensorEAtom>, "TensorEAtom needs to be static");
     CUTE_STATIC_ASSERT(cute::is_static_v<cAsA_layout>, "cAsA_layout needs to be static");
@@ -575,6 +605,49 @@ private:
 
     // Row Major
     if constexpr (IsRowMajor) {
+      // Preserve 128-bit global loads/stores when gmem is 16B-aligned while staging through 4B-padded smem.
+      constexpr bool CanVec128Gmem =
+          (not pred) && (not IsQmmaF6) && (ValueShapeRows == 1) &&
+          (cute::sizeof_bits_v<Element> >= 8) && (cute::sizeof_bits_v<Element> % 8 == 0) &&
+          (cute::sizeof_bits_v<Element> * ValueShapeCols == 128);
+
+      if constexpr (CanVec128Gmem) {
+        bool gmem_aligned_16b = false;
+        if constexpr (cute::is_gmem<TensorSrc>::value) {
+          auto const base_addr = reinterpret_cast<std::uintptr_t>(&dSrc(0, 0));
+          auto const row_bytes = static_cast<std::uintptr_t>(cute::stride<0>(dSrc)) * sizeof(Element);
+          gmem_aligned_16b = (((base_addr | row_bytes) & std::uintptr_t(15)) == 0);
+        } else if constexpr (cute::is_gmem<TensorDst>::value) {
+          auto const base_addr = reinterpret_cast<std::uintptr_t>(&dDst(0, 0));
+          auto const row_bytes = static_cast<std::uintptr_t>(cute::stride<0>(dDst)) * sizeof(Element);
+          gmem_aligned_16b = (((base_addr | row_bytes) & std::uintptr_t(15)) == 0);
+        }
+
+        if (gmem_aligned_16b) {
+          CUTE_UNROLL
+          for (int iter_row_blk = 0; iter_row_blk < cutlass::ceil_div(valid_rows, ThreadShapeRows); ++iter_row_blk) {
+            CUTE_UNROLL
+            for (int col_chunk_i = 0; col_chunk_i < cutlass::ceil_div(valid_cols, ThreadShapeCols * ValueShapeCols); ++col_chunk_i) {
+              const int row_i = iter_row_blk * ThreadShapeRows + threadIdx_X_row;
+              const int col_base = (col_chunk_i * ThreadShapeCols + threadIdx_X_col) * ValueShapeCols;
+              if (row_i < valid_rows && col_base < valid_cols) {
+                if constexpr (cute::is_gmem<TensorSrc>::value) {
+                  uint4 v = *reinterpret_cast<uint4 const*>(&dSrc(row_i, col_base));
+                  uint32_t* dst32 = reinterpret_cast<uint32_t*>(&dDst(row_i, col_base));
+                  dst32[0] = v.x; dst32[1] = v.y; dst32[2] = v.z; dst32[3] = v.w;
+                } else {
+                  uint32_t const* src32 = reinterpret_cast<uint32_t const*>(&dSrc(row_i, col_base));
+                  uint4 v{src32[0], src32[1], src32[2], src32[3]};
+                  *reinterpret_cast<uint4*>(&dDst(row_i, col_base)) = v;
+                }
+              }
+            }
+          }
+          __syncthreads();
+          return;
+        }
+      }
+
       CUTE_UNROLL
       for (int iter_row_blk = 0; iter_row_blk < cutlass::ceil_div(valid_rows, ThreadShapeRows * ValueShapeRows); ++iter_row_blk) {
         CUTE_UNROLL
@@ -585,15 +658,8 @@ private:
             for (int iter_col_thr = 0; iter_col_thr < ValueShapeCols; ++iter_col_thr) {
               const int row_i = (iter_row_blk * ThreadShapeRows + threadIdx_X_row) * ValueShapeRows + iter_row_thr;
               const int col_i = (col_chunk_i * ThreadShapeCols + threadIdx_X_col) * ValueShapeCols + iter_col_thr;
-              if constexpr ( (not pred) and (not IsQmmaF6) ) {
-                if (row_i < valid_rows && col_i < valid_cols) {
-                  dDst(row_i, col_i) = dSrc(row_i, col_i);
-                }
-              }
-              else {
-                if (row_i < valid_rows && col_i < valid_cols) {
-                  dDst(row_i, col_i) = dSrc(row_i, col_i);
-                }
+              if (row_i < valid_rows && col_i < valid_cols) {
+                dDst(row_i, col_i) = dSrc(row_i, col_i);
               }
             }
           }
