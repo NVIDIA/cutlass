@@ -97,6 +97,18 @@ struct Has_SwapAB <T, CUTE_STL_NAMESPACE::void_t<decltype(T::SwapAB)>>
 template <typename T>
 static constexpr bool Has_SwapAB_v = Has_SwapAB<T>::value;
 
+// The scheduler and its workspace must use the same M/N tile grid.
+template <class CollectiveMainloop, class ProblemShape>
+constexpr ProblemShape
+get_scheduler_problem_shape(ProblemShape const& problem_shape) {
+  auto shape = problem_shape;
+  if constexpr (Has_SwapAB_v<CollectiveMainloop>) {
+    cute::get<0>(shape) = cute::get<1>(problem_shape);
+    cute::get<1>(shape) = cute::get<0>(problem_shape);
+  }
+  return shape;
+}
+
 // additional producer warp role check for block scaling mainloop
 template<typename T>
 struct HasAuxiliaryLoad : cute::false_type{};
