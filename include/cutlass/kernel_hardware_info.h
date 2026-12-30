@@ -54,6 +54,8 @@ struct KernelHardwareInfo {
   dim3 cluster_shape = {0,0,0};             
   dim3 cluster_shape_fallback = {0,0,0};    
 
+  size_t l2_cache_size = 0;                 // Bytes. If 0, it is queried when it is needed.
+
   //
   // Methods
   //
@@ -78,6 +80,24 @@ struct KernelHardwareInfo {
       return 0;
     }
     return multiprocessor_count;
+  }
+
+  // Query the size in bytes of the L2 cache of the current device.
+  static inline size_t
+  query_device_l2_cache_size() {
+    int device_id = 0;
+    int l2_cache_size = 0;
+    cudaError_t result = cudaGetDevice(&device_id);
+    if (result == cudaSuccess) {
+      result = cudaDeviceGetAttribute(&l2_cache_size, cudaDevAttrL2CacheSize, device_id);
+    }
+    if (result != cudaSuccess) {
+      CUTLASS_TRACE_HOST(
+        "  Querying the L2 cache size returned error "
+        << cudaGetErrorString(result));
+      return 0;
+    }
+    return static_cast<size_t>(l2_cache_size);
   }
 
   // Query maximum number of active clusters that could co-exist on the target device
@@ -139,7 +159,9 @@ struct KernelHardwareInfo {
     if (max_active_clusters == 0) {
       max_active_clusters = query_device_max_active_clusters<Kernel>(stream);
     }
-    return {device_id, sm_count, max_active_clusters};
+    KernelHardwareInfo hw_info{device_id, sm_count, max_active_clusters};
+    hw_info.l2_cache_size = query_device_l2_cache_size();
+    return hw_info;
   }
 #endif
 };

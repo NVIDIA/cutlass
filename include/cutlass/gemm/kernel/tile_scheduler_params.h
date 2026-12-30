@@ -1851,6 +1851,8 @@ struct PersistentTileSchedulerSm100Params {
   FastDivmod divmod_cluster_shape_m_{};
   FastDivmod divmod_cluster_shape_n_{};
   FastDivmod divmod_swizzle_size_{};
+  // Width of the leftover strip when the minor mode is not divisible by the swizzle size. Unused if the divisor is 1.
+  FastDivmod divmod_leftover_width_{};
   RasterOrder raster_order_ = RasterOrder::AlongM;
   int32_t log_swizzle_size_ = 0;
   // Initializes members. This variant of the method should only be used when
@@ -1898,12 +1900,18 @@ struct PersistentTileSchedulerSm100Params {
       }
     }
 
+    divmod_leftover_width_ = FastDivmod{};
     if (max_swizzle_size <= 1) {
       // Set divisors directly to be zero to mark as unused
       divmod_swizzle_size_.divisor = 0;
     }
     else {
       divmod_swizzle_size_ = FastDivmod(max_swizzle_size);
+      int minor_clusters = static_cast<int>(raster_order_ == RasterOrder::AlongM ? problem_tiles_n_ : problem_tiles_m_);
+      int leftover_width = minor_clusters % max_swizzle_size;
+      if (leftover_width > 1) {
+        divmod_leftover_width_ = FastDivmod(leftover_width);
+      }
     }
   }
 
