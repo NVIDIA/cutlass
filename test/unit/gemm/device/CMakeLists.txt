@@ -932,6 +932,13 @@ cutlass_test_unit_gemm_device_add_executable(
 )
 
 cutlass_test_unit_gemm_device_add_executable(
+  cutlass_test_unit_gemm_device_mixed_tma_cpasync_k_residue_sm100
+
+  # 2 unit tests
+  sm100_gemm_mixed_tma_cpasync_k_residue.cu
+)
+
+cutlass_test_unit_gemm_device_add_executable(
   cutlass_test_unit_gemm_device_mxf8_training_sm100_group_gemm
 
   # No batching of source to control compiler memory usage

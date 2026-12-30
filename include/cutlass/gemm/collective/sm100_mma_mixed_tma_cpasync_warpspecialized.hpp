@@ -651,7 +651,7 @@ struct CollectiveMma<
 
       CUTLASS_PRAGMA_UNROLL
       for (int k = 0; k < size<2>(tBsB); ++k) {
-        if (int(get<1>(tBcBk(0,0,k))) >= 0) {      // blk_k coord < K
+        if (int(get<1>(tBcB(_,_,_,*k_tile_iter)(0,0,k))) < K) {      // blk_k coord < K
           copy_if(gmem_to_smem_b_tiled_copy, tBpB(_,k), tBgB(_,_,k,*k_tile_iter), tBsB(_,_,k,write_stage));
         }
         else {
