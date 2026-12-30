@@ -1232,7 +1232,7 @@ public:
     cute::array<uint64_t, MaxTensorRank> prob_stride_zero  = {0,0,0,0,0};
 
     SwappedElementA const* ptr_A = nullptr;
-    Tensor tensor_a = make_tensor(ptr_A, detail::get_gmem_layout(make_shape(M,K,Int<1>{}), mainloop_params.ptr_dA[next_group]));
+    Tensor tensor_a = recast<TmaElementA>(make_tensor(ptr_A, detail::get_gmem_layout(make_shape(M,K,Int<1>{}), mainloop_params.ptr_dA[next_group])));
 
     SwappedElementB const* ptr_B = nullptr;
     Tensor tensor_b = make_tensor(ptr_B, detail::get_gmem_layout(make_shape(N,K,Int<1>{}), mainloop_params.ptr_dB[next_group]));
@@ -1262,7 +1262,7 @@ public:
 
     // Convert strides to byte strides
     for (uint64_t& stride : prob_stride_A) {
-      stride = (stride * sizeof_bits_v<SwappedElementA>) / 8;
+      stride = (stride * sizeof_bits_v<TmaElementA>) / 8;
     }
     for (uint64_t& stride : prob_stride_B) {
       stride = (stride * sizeof_bits_v<SwappedElementB>) / 8;
