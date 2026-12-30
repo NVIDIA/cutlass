@@ -36,6 +36,7 @@
 
 #include "cutlass/cutlass.h"
 #include "cutlass/gemm/device/gemm.h"
+#include "cutlass/epilogue/thread/linear_combination_relu.h"
 
 #include "../../common/cutlass_unit_test.h"
 
@@ -106,6 +107,67 @@ TEST(SM75_Device_GemmSplitKSerial_f16n_f16n_f16t_tensor_op_f32, 128x256x32_64x64
   >;
 
   bool result = test::gemm::device::TestAllGemm<Gemm, false>();
+  EXPECT_TRUE(result);
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+// Serial split-K with a ReLU epilogue. Non-final k partitions must leave their partial sums
+// unclamped and must not write NaN (https://github.com/NVIDIA/cutlass/issues/4080).
+TEST(SM75_Device_GemmSplitKSerial_f16n_f16n_f16t_tensor_op_f32_relu, 128x256x32_64x64x32) {
+
+  using ElementA = cutlass::half_t;
+  using ElementB = cutlass::half_t;
+  using ElementOutput = cutlass::half_t;
+  using ElementAccumulator = float;
+
+  static const int kStages = 2;
+
+  static const int kAlignmentA = cutlass::gemm::device::DefaultGemmConfiguration<
+                                            cutlass::arch::OpClassTensorOp,
+                                            cutlass::arch::Sm75,
+                                            ElementA,
+                                            ElementB,
+                                            ElementOutput,
+                                            ElementAccumulator>::kAlignmentA;
+
+  static const int kAlignmentB = cutlass::gemm::device::DefaultGemmConfiguration<
+                                            cutlass::arch::OpClassTensorOp,
+                                            cutlass::arch::Sm75,
+                                            ElementA,
+                                            ElementB,
+                                            ElementOutput,
+                                            ElementAccumulator>::kAlignmentB;
+
+  static const bool kSplitKSerial = true;
+
+  using Gemm = cutlass::gemm::device::Gemm<
+    ElementA,
+    cutlass::layout::ColumnMajor,
+    ElementB,
+    cutlass::layout::ColumnMajor,
+    ElementOutput,
+    cutlass::layout::RowMajor,
+    ElementAccumulator,
+    cutlass::arch::OpClassTensorOp,
+    cutlass::arch::Sm75,
+    cutlass::gemm::GemmShape<128, 256, 32>,
+    cutlass::gemm::GemmShape<64, 64, 32>,
+    cutlass::gemm::GemmShape<16, 8, 8>,
+    cutlass::epilogue::thread::LinearCombinationRelu<
+      ElementOutput,
+      128 / cutlass::sizeof_bits<ElementOutput>::value,
+      ElementAccumulator,
+      ElementAccumulator
+    >,
+    cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>,
+    kStages,
+    kAlignmentA,
+    kAlignmentB,
+    kSplitKSerial
+  >;
+
+  bool result = test::gemm::device::TestAllGemm<Gemm, true>();
   EXPECT_TRUE(result);
 }
 

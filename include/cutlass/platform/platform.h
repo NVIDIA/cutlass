@@ -916,6 +916,16 @@ struct numeric_limits<float> {
 };
 
 template <>
+struct numeric_limits<double> {
+  CUTLASS_HOST_DEVICE
+  static constexpr double infinity() noexcept { return bit_cast<double, int64_t>(0x7ff0000000000000LL);}
+  CUTLASS_HOST_DEVICE
+  static constexpr double max() noexcept { return bit_cast<double, int64_t>(0x7fefffffffffffffLL);}
+  static constexpr bool is_integer = false;
+  static constexpr bool has_infinity = true;
+};
+
+template <>
 struct numeric_limits<tfloat32_t> {
   CUTLASS_HOST_DEVICE
   static tfloat32_t infinity() noexcept { return tfloat32_t::bitcast(0x7f800000);}
@@ -930,7 +940,7 @@ struct numeric_limits<tfloat32_t> {
 /// Returns a value that curries the `std::maximum()` function into the identity
 /// function. No value will compare < than this value.
 template <typename T>
-constexpr T identity_for_maximum() {
+CUTLASS_HOST_DEVICE constexpr T identity_for_maximum() {
   if constexpr (numeric_limits<T>::has_infinity) {
     return -numeric_limits<T>::infinity();
   } else {
@@ -941,7 +951,7 @@ constexpr T identity_for_maximum() {
 /// Returns a value that curries the `std::minimum()` function into the identity
 /// function. No value will compare > than this value.
 template <typename T>
-constexpr T identity_for_minimum() {
+CUTLASS_HOST_DEVICE constexpr T identity_for_minimum() {
   if constexpr (numeric_limits<T>::has_infinity) {
     return numeric_limits<T>::infinity();
   } else {
