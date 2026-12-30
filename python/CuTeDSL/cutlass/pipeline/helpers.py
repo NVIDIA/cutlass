@@ -1398,11 +1398,13 @@ def wait_unaligned(
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> None:
-    warnings.warn(
-        "NamedBarrier wait also arrives on the barrier. Routing call to NamedBarrier.arrive_and_wait()."
-    )
+    """Arrive and wait, allowing participants to use distinct instructions."""
     cute.arch.barrier(
-        barrier_id=barrier_id, number_of_threads=num_threads, loc=loc, ip=ip
+        barrier_id=barrier_id,
+        number_of_threads=num_threads,
+        aligned=False,
+        loc=loc,
+        ip=ip,
     )
 
 
