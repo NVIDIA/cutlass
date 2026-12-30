@@ -884,6 +884,17 @@ def make_smem_layout_b(
     smem_layout_atom_kind = get_smem_layout_atom_ab(
         b_major_mode, b_dtype, b_smem_shape_nk, loc=loc, ip=ip
     )
+    # MN-major tf32 operands must use the MN_SW128_32B atom (see sm100_smem_selector
+    # in the C++ builders). With any other atom the MMA silently computes zeros.
+    if (
+        not is_k_major
+        and b_dtype.width == 32
+        and smem_layout_atom_kind != SmemLayoutAtomKind.MN_SW128_32B
+    ):
+        raise testing.CantImplementError(
+            f"N-major {b_dtype} B needs the MN_SW128_32B SMEM layout atom, so its N "
+            f"extent per CTA must be a multiple of 32, but got {b_smem_shape_nk[0]}"
+        )
     b_smem_layout_atom = make_smem_layout_atom(
         smem_layout_atom_kind, b_dtype, loc=loc, ip=ip
     )
