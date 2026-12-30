@@ -578,8 +578,12 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
 
     ElementQK old_row_max = row_max;
     #if defined CUTE_ARCH_TCGEN05_TMEM_STAT_ENABLED
+      // The hardware row max is taken over the raw S values in TMEM, before masking. Use it only when none of the
+      // columns this thread loaded is masked: the causal mask removes k > q, so q must be >= the last loaded column,
+      // and the residual mask removes k >= K, so the last loaded column must be < K.
       auto pos = tTMEM_LOADcS(0);
-      if (!need_apply_mask || (need_apply_mask && (get<0>(pos) >= get<1>(pos) + 12) && (get<1>(pos) < get<1>(problem_shape)))) {
+      auto pos_last = tTMEM_LOADcS(size(tTMEM_LOADcS) - 1);
+      if (!need_apply_mask || (need_apply_mask && (get<0>(pos) >= get<1>(pos_last)) && (get<1>(pos_last) < get<1>(problem_shape)))) {
         float curr_max = tiled_tmem_load.get_max();
         row_max = ::fmax(row_max, curr_max);
       }
