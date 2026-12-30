@@ -1746,52 +1746,6 @@ def sm103_make_blockscaled_trivial_tiled_mma(
     return cute.make_tiled_mma(cute.make_mma_atom(mma_op))
 
 
-@dsl_user_op  # type: ignore[no-redef]
-def sm120_get_smem_store_op(
-    layout_d: LayoutEnum,
-    elem_ty_d: Type[Numeric],
-    elem_ty_acc: Type[Numeric],
-    *,
-    loc: Optional[ir.Location] = None,
-    ip: Optional[ir.InsertionPoint] = None,
-) -> cute.CopyAtom:
-    """
-    Selects the largest vectorized smem store atom available subject to constraint of gmem layout.
-
-    Parameters:
-    -----------
-    layout_d : LayoutEnum
-        The layout enum of the output tensor D.
-
-    elem_ty_d : Type[Numeric]
-        The element type for output tensor D.
-
-    elem_ty_acc : Type[Numeric]
-        The element type for accumulator.
-
-    Returns:
-    --------
-    Either SmemStoreMatrix or SimtSyncCopy, based on the input parameters.
-    """
-
-    def validate_type(ty: Type[Numeric], ty_name: str) -> None:
-        if not isinstance(ty, NumericMeta):
-            raise TypeError(f"{ty_name} must be a Numeric, but got {ty}")
-
-    validate_type(elem_ty_d, "elem_ty_d")
-    validate_type(elem_ty_acc, "elem_ty_acc")
-
-    is_m_major = layout_d.is_m_major_c()
-
-    if elem_ty_d.width == 16:
-        return cute.make_copy_atom(
-            StMatrix8x8x16bOp(is_m_major, 2), elem_ty_d, loc=loc, ip=ip
-        )
-    else:
-        return cute.make_copy_atom(CopyUniversalOp(), elem_ty_d, loc=loc, ip=ip)
-
-
-
 # Sparse utils
 def get_sparse_tensor_a_alignment(
     a_raw_dtype: Type[Numeric],
