@@ -479,12 +479,14 @@ class SmemAbResource(MemoryResource):
         """
         pipe = super().create_pipeline(pipeline_config)
         layout = pipeline_config.cta_layout_vmnk
-        if layout is not None:
+        if cutlass.const_expr(layout is not None):
             cluster_total = 1
             for d in layout:
                 cluster_total *= d
-            if cluster_total > 2:
-                object.__setattr__(pipe, "consumer_mask", (1 << cluster_total) - 1)
+            if cutlass.const_expr(cluster_total > 2):
+                # Preserve the mask type when preferred and fallback paths join.
+                consumer_mask = type(pipe.consumer_mask)((1 << cluster_total) - 1)
+                object.__setattr__(pipe, "consumer_mask", consumer_mask)
         return pipe
 
     @consumer_work(returns=desc_a_base)
