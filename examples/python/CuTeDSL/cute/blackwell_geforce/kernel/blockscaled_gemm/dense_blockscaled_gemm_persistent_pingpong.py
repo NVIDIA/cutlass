@@ -584,6 +584,8 @@ class Sm120BlockScaledGemmKernel:
         )
 
         cta_layout_vmnk = cute.make_layout((1, *cta_layout_mnk.shape))
+        # Only signaling lanes release each stage. Every reader must fence
+        # its shared loads and join its warp before consumer_release.
         mainloop_pipeline = pipeline.PipelineTmaAsync.create(
             num_stages=self.ab_stage,
             producer_group=mainloop_pipeline_producer_group,
@@ -956,6 +958,8 @@ class Sm120BlockScaledGemmKernel:
                         )
 
                         if k_block_idx == num_k_blocks - 1:
+                            cute.arch.fence_view_async_shared()
+                            cute.arch.sync_warp()
                             mainloop_pipeline.consumer_release(mainloop_consumer_state)
                             mainloop_consumer_state.advance()
 
@@ -1051,6 +1055,8 @@ class Sm120BlockScaledGemmKernel:
                     )
 
                     if k_block_idx == num_k_blocks - 1:
+                        cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp()
                         mainloop_pipeline.consumer_release(mainloop_consumer_state)
                         mainloop_consumer_state.advance()
 

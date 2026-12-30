@@ -274,6 +274,7 @@ def kernel(
 
         # (b) TMEM store: RMEM -> TMEM
         cute.copy(tmem_st_tiled_copy, rInput, tStDst[None, None, i])
+        cute.arch.fence_view_async_tmem_store()
 
         # (c) TMEM load STAT+SPARSIFY: TMEM -> RMEM
         cute.copy(
@@ -281,6 +282,7 @@ def kernel(
             tSP_src[None, None, i],
             (rData, rMeta, rStat),
         )
+        cute.arch.fence_view_async_tmem_load()
 
         # (d) Store compressed F32 -> GMEM
         gOutComp_i = cute.local_tile(

@@ -35,6 +35,7 @@ import cuda.bindings.driver as cuda
 
 import cutlass
 import cutlass.cute as cute
+from cutlass.experimental import primitives as prims
 from cutlass import testing
 from cutlass.cute.nvgpu import cpasync, tcgen05, OperandMajorMode
 from cutlass.cute.nvgpu.tcgen05.mma import CollectorOp
@@ -1905,6 +1906,7 @@ class Sm107Mxfp6BlockScaledPersistentDenseGemmKernel(
 
                         # -- fp8-pipe stage 0: SF (+ FP8 data) for MMA 0, 1 -------
                         fp8_full0 = fp8_consumer.wait_and_advance(peek_fp8_full)
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                         s2t(fp8_full0.index)
                         peek_fp8_full = fp8_consumer.try_wait()
                         # FP6: fp8-pipe is SF only -> release immediately after s2t
@@ -1918,6 +1920,7 @@ class Sm107Mxfp6BlockScaledPersistentDenseGemmKernel(
                         if is_first_iteration:
                             acc_pipeline.producer_acquire(acc_producer_state)
                             is_first_iteration = False
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                         m_per_cta = self.mma_inst_shape[0] // (
                             2 if self.use_2cta_instrs else 1
@@ -1965,6 +1968,7 @@ class Sm107Mxfp6BlockScaledPersistentDenseGemmKernel(
 
                         # -- fp8-pipe stage 1: SF (+ FP8 data) for MMA 2, 3 -------
                         fp8_full1 = fp8_consumer.wait_and_advance(peek_fp8_full)
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                         s2t(fp8_full1.index)
                         peek_fp8_full = fp8_consumer.try_wait()
                         if cutlass.const_expr(is_all_fp6):
@@ -1972,6 +1976,7 @@ class Sm107Mxfp6BlockScaledPersistentDenseGemmKernel(
 
                         # -- fp6-pipe stage 1: FP6 data for MMA 2..5 --------------
                         fp6_full1 = fp6_consumer.wait_and_advance(peek_fp6_full)
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                         peek_fp6_full = fp6_consumer.try_wait()
 
                         a_full1 = (
@@ -1993,6 +1998,7 @@ class Sm107Mxfp6BlockScaledPersistentDenseGemmKernel(
 
                         # -- fp8-pipe stage 2: SF (+ FP8 data) for MMA 4, 5 -------
                         fp8_full2 = fp8_consumer.wait_and_advance(peek_fp8_full)
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                         s2t(fp8_full2.index)
                         peek_fp8_full = fp8_consumer.try_wait()
                         if cutlass.const_expr(is_all_fp6):
@@ -2009,6 +2015,7 @@ class Sm107Mxfp6BlockScaledPersistentDenseGemmKernel(
 
                         # -- fp6-pipe stage 2: FP6 data for MMA 5..7 --------------
                         fp6_full2 = fp6_consumer.wait_and_advance(peek_fp6_full)
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                         peek_fp6_full = cutlass.Boolean(1)
                         if k_tile + 1 < k_tile_cnt:
                             peek_fp6_full = fp6_consumer.try_wait()
@@ -2028,6 +2035,7 @@ class Sm107Mxfp6BlockScaledPersistentDenseGemmKernel(
 
                         # -- fp8-pipe stage 3: SF (+ FP8 data) for MMA 6, 7 -------
                         fp8_full3 = fp8_consumer.wait_and_advance(peek_fp8_full)
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                         s2t(fp8_full3.index)
                         peek_fp8_full = cutlass.Boolean(1)
                         if k_tile + 1 < k_tile_cnt:

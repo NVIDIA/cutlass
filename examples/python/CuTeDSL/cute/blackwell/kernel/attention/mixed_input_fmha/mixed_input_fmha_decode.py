@@ -39,6 +39,7 @@ import cuda.bindings.driver as cuda
 
 import cutlass
 import cutlass.cute as cute
+from cutlass.experimental import primitives as prims
 from cutlass.cute.nvgpu import tcgen05, OperandMajorMode
 import cutlass.pipeline as pipeline
 import cutlass.torch as cutlass_torch
@@ -247,6 +248,9 @@ class MixedInputFusedMultiHeadAttentionDecode:
             min(self.cvt_stages, max_cvt_stages) if cap_kv_stages else self.cvt_stages
         )
 
+        # Conversion warpgroups stride through both rings. Keep each slot
+        # owned by the same group on wrap so it cannot skip an empty phase.
+        self.cvt_stages -= self.cvt_stages % self.convert_warpgroups
         tmem_alloc_cols += self.cvt_stages * cvt_stage_cols
         self.tmem_alloc_cols = 2 ** math.ceil(
             math.log2(tmem_alloc_cols)
@@ -278,6 +282,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
             min(self.kv_stages, max_kv_stages) if cap_kv_stages else self.kv_stages
         )
 
+        self.kv_stages -= self.kv_stages % self.convert_warpgroups
         print(f"\tkv stages: {self.kv_stages}")
 
         ##############################
@@ -1134,6 +1139,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                     )  # 'like' preserves 0 strides
                     cute.autovec_copy(tKsKS[cpy_dice + (None, bs_handle.index)], tKrKS)
                     cute.arch.fence_view_async_shared()
+                    cute.arch.sync_warp()
                     bs_handle.release()
 
                     # Convert and scale K
@@ -1146,6 +1152,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                         kv_handle = kv_consumer.wait_and_advance()
                         cute.copy(thr_load_k, tKsK[cpy_dice + (kv_handle.index,)], tKrK)
                         cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp()
                         kv_handle.release()
 
                         # Sign extend unpacked int4 to int8
@@ -1164,12 +1171,14 @@ class MixedInputFusedMultiHeadAttentionDecode:
                         tKrK_cvt.store(tKrK_ssa.reshape(tKrK_cvt_shape))
 
                         cvt_handle = cvt_producer.acquire_and_advance()
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                         cute.copy(
                             thr_store_k,
                             tKrK_cvt,
                             tKtK_cvt[cpy_dice + (cvt_handle.index,)],
                         )
                         cute.arch.fence_view_async_tmem_store()
+                        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                         cvt_handle.commit()
 
                         # Advance again for multiple warpgroups
@@ -1185,6 +1194,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                     )  # 'like' preserves 0 strides
                     cute.autovec_copy(tVsVS[cpy_dice + (None, bs_handle.index)], tVrVS)
                     cute.arch.fence_view_async_shared()
+                    cute.arch.sync_warp()
                     bs_handle.release()
 
                     # Convert and scale V
@@ -1197,6 +1207,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                         kv_handle = kv_consumer.wait_and_advance()
                         cute.copy(thr_load_v, tVsV[cpy_dice + (kv_handle.index,)], tVrV)
                         cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp()
                         kv_handle.release()
 
                         # Sign extend unpacked int4 to int8
@@ -1215,18 +1226,29 @@ class MixedInputFusedMultiHeadAttentionDecode:
                         tVrV_cvt.store(tVrV_ssa.reshape(tVrV_cvt_shape))
 
                         cvt_handle = cvt_producer.acquire_and_advance()
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                         cute.copy(
                             thr_store_v,
                             tVrV_cvt,
                             tVtV_cvt[cpy_dice + (cvt_handle.index,)],
                         )
                         cute.arch.fence_view_async_tmem_store()
+                        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                         cvt_handle.commit()
 
                         # Advance again for multiple warpgroups
                         for _ in cutlass.range_constexpr(self.convert_warpgroups - 1):
                             kv_consumer.advance()
                             cvt_producer.advance()
+
+            # KQ and VP release slots asynchronously. Drain only this group's
+            # slots, following the same stride used when producing K and V.
+            for _ in cutlass.range_constexpr(
+                self.cvt_stages // self.convert_warpgroups
+            ):
+                cvt_producer.acquire_and_advance()
+                for _ in cutlass.range_constexpr(self.convert_warpgroups - 1):
+                    cvt_producer.advance()
 
         ##############################
         # MMA KQ Dispatch
@@ -1253,9 +1275,12 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 for dk in cutlass.range_constexpr(tiles_dk):
                     is_last_iter = dk == tiles_dk - 1
                     k_handle = cvt_consumer.wait_and_advance(k_token)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                     # Signal BMM2 to start
                     if is_last_iter:
-                        mma_kq_nbar.arrive()
+                        # KQ can run two steps ahead of VP during warmup.
+                        # Finish this phase before signaling the same slot again.
+                        mma_kq_nbar.wait_unaligned()
                     for mma_k in cutlass.range_constexpr(tAtK_cvt.shape[2]):
                         cute.gemm(
                             tiled_mma_kq,
@@ -1275,7 +1300,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 if s > 0:
                     for _ in cutlass.range_constexpr(tiles_dm * tiles_sk):
                         cvt_consumer.advance()
-                    mma_vp_nbar.arrive_and_wait()
+                    mma_vp_nbar.wait_unaligned()
                     s_token = s_producer.try_acquire()
 
         ##############################
@@ -1293,18 +1318,19 @@ class MixedInputFusedMultiHeadAttentionDecode:
             # Advance and wait for BMM1
             for _ in cutlass.range_constexpr(tiles_dk):
                 cvt_consumer.advance()
-            mma_kq_nbar.arrive_and_wait()
+            mma_kq_nbar.wait_unaligned()
 
             # Sequence loop
-            p_token = False
             o_token = True  # Producer always acquires first
             for s in cutlass.range(iters_s):
                 # Advance and wait for BMM1
                 if s < iters_s - 1:
                     for _ in cutlass.range_constexpr(tiles_dk):
                         cvt_consumer.advance()
-                    mma_kq_nbar.arrive_and_wait()
-                    p_token = p_consumer.try_wait()
+                    mma_kq_nbar.wait_unaligned()
+                # Probe this step's P even on the last iteration. A successful
+                # probe for the previous stage cannot authorize this read.
+                p_token = p_consumer.try_wait()
 
                 # BMM2
                 v_token = cvt_consumer.try_wait()
@@ -1314,9 +1340,11 @@ class MixedInputFusedMultiHeadAttentionDecode:
                     for dm in cutlass.range_constexpr(tiles_dm):
                         is_last_iter = sk == tiles_sk - 1 and dm == tiles_dm - 1
                         v_handle = cvt_consumer.wait_and_advance(v_token)
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                         # Signal BMM1 to start
                         if is_last_iter:
-                            mma_vp_nbar.arrive()
+                            if s < iters_s - 1:
+                                mma_vp_nbar.wait_unaligned()
                         for mma_k in cutlass.range_constexpr(tAtV_cvt.shape[2]):
                             cute.gemm(
                                 tiled_mma_vp,
@@ -1417,13 +1445,15 @@ class MixedInputFusedMultiHeadAttentionDecode:
             # Initialize O
             tSrO.fill(cutlass.Float32(0))
             cute.copy(thr_store_o, tSrO, tStO)
+            cute.arch.fence_view_async_tmem_store()
+            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
 
             # Initialize colsum and colmax in smem and wait
             if warpgroup_widx == 0 and lane_store_max:
                 tSsM[lane_idx] = -cutlass.Float32.inf
             if warpgroup_widx == 1 and lane_store_max:
                 tSsL[lane_idx] = cutlass.Float32(0)
-            softmax_nbar.arrive_and_wait()
+            softmax_nbar.wait_unaligned()
 
             #
             # Sequence loop
@@ -1431,9 +1461,11 @@ class MixedInputFusedMultiHeadAttentionDecode:
             for s in cutlass.range(iters_s):
                 # Load S from tmem
                 s_handle = s_consumer.wait_and_advance()
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 tSrS = cute.make_rmem_tensor(tSsP.shape[:-1], acc_dtype)
                 cute.copy(tmem_load_s, tStS[cpy_dice + (s_handle.index,)], tSrS)
                 cute.arch.fence_view_async_tmem_load()
+                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                 s_handle.release()
 
                 # Reduce colmax in warp RF
@@ -1449,8 +1481,10 @@ class MixedInputFusedMultiHeadAttentionDecode:
                     smem_fmax(tSsM.iterator + tSsM.layout(lane_idx), tSrM_lane)
 
                 # Wait for colmax then load
-                softmax_nbar.arrive_and_wait()
+                softmax_nbar.wait_unaligned()
                 cute.autovec_copy(tSsM, tSrM)
+                # All warps must finish reading before the next atomic update.
+                softmax_nbar.wait_unaligned()
 
                 # Compute online softmax
                 tSrP = cute.make_rmem_tensor(tSsP.shape[:-1], mma_dtype)
@@ -1502,11 +1536,13 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 if s > 0:
                     # Wait for O
                     o_handle = o_consumer.wait_and_advance()
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                     # Apply correction
                     for dm in cutlass.range_constexpr(tiles_dm):
                         tSrO_dm = cute.make_rmem_tensor_like(tSsO[cpy_dice + (0, 0)])
                         cute.copy(thr_load_s, tStO[cpy_dice + (dm, 0)], tSrO_dm)
+                        cute.arch.fence_view_async_tmem_load()
 
                         for i in cutlass.range_constexpr(0, cute.size(tSrO_dm), 2):
                             o_f32x2 = fmul2(
@@ -1520,6 +1556,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
 
                     # Notify MMA
                     cute.arch.fence_view_async_tmem_store()
+                    prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                     o_handle.release()
 
                 # Update colmax
@@ -1541,7 +1578,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 tSsL[cpy_dice + (warpgroup_widx,)][lane_idx] = tSrL_lane
 
             # Wait for colsum
-            softmax_nbar.arrive_and_wait()
+            softmax_nbar.wait_unaligned()
 
             if warpgroup_widx == 0 and lane_store_max and inbound_hr:
                 # Load colsum and colmax
@@ -1558,8 +1595,10 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 gmem_fmax(gM.iterator + gM.layout(lane_idx), sM_lane)
 
             o_handle = o_consumer.wait_and_advance()
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             cute.copy(thr_load_s, tStO, tSrO)
             cute.arch.fence_view_async_tmem_load()
+            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
             o_handle.release()  # Final release signals tmem dealloc
 
             # Store O to smem
@@ -1571,8 +1610,12 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 cute.arch.fence_view_async_shared()
 
                 # Reuse Q consumer barriers to notify O TMA store
+                cute.arch.sync_warp()
                 q_consumer.release()
                 q_consumer.advance()
+
+            # Wait for the final asynchronous VP releases of P before CTA exit.
+            p_producer.tail()
 
         return
 

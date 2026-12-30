@@ -491,6 +491,19 @@ class Sm100BlockScaledDenseGemmKernel:
                 cta_layout_sfb_vmnk, cta_in_cluster_coord_sfb_vmnk, mcast_mode=1
             )
 
+        # Initialize the peer deallocation barrier before pipeline creation
+        # synchronizes the cluster. Keep the allocation after that rendezvous.
+        tmem_alloc_barrier = pipeline.NamedBarrier(
+            barrier_id=1,
+            num_threads=self.threads_per_cta,
+        )
+        tmem = utils.TmemAllocator(
+            storage.tmem_holding_buf.ptr,
+            barrier_for_retrieve=tmem_alloc_barrier,
+            is_two_cta=cute.size(cta_layout_vmnk, mode=[0]) > 1,
+            two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar.ptr,
+        )
+
         #
         # Initialize mainloop ab_pipeline, acc_pipeline and their states
         #
@@ -633,16 +646,6 @@ class Sm100BlockScaledDenseGemmKernel:
         #
         # Alloc tensor memory buffer
         #
-        tmem_alloc_barrier = pipeline.NamedBarrier(
-            barrier_id=1,
-            num_threads=self.threads_per_cta,
-        )
-        tmem = utils.TmemAllocator(
-            storage.tmem_holding_buf.ptr,
-            barrier_for_retrieve=tmem_alloc_barrier,
-            is_two_cta=cute.size(cta_layout_vmnk, mode=[0]) > 1,
-            two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar.ptr,
-        )
         tmem.allocate(self.num_tmem_alloc_cols)
         tmem.wait_for_alloc()
         acc_tmem_ptr = tmem.retrieve_ptr(cutlass.Float32)

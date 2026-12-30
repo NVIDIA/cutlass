@@ -735,6 +735,8 @@ class GroupedQueryAttentionDecode:
                         cta_v_map=O_cta_v_map,
                     )
             cute.arch.cp_async_bulk_commit_group()
+            # Drain both store variants before the CTA releases the O tile.
+            cute.arch.cp_async_bulk_wait_group(0, read=True)
 
         # TMA load KV
         elif warp_idx == tma_kv_warp_id:

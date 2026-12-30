@@ -165,6 +165,9 @@ def kernel(src: cute.Tensor, dst_arr: cutlass.Array):
         while not prims.mbarrier_try_wait_parity(empty_mbar, 0, time_limit=10_000_000):
             pass
 
+    # Keep both CTAs' storage live until the consumer finishes the peer read.
+    prims.barrier_cta_sync(0)
+
 
 # ---------------------------------------------------------------------------
 # Host launcher

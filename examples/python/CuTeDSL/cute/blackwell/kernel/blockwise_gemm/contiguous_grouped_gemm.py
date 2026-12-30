@@ -33,6 +33,7 @@ import cuda.bindings.driver as cuda
 
 import cutlass
 import cutlass.cute as cute
+from cutlass.experimental import primitives as prims
 import cutlass.cute.testing as testing
 from cutlass.cute.nvgpu import cpasync, tcgen05
 import cutlass.utils as utils
@@ -1433,6 +1434,7 @@ class BlockwiseContiguousGroupedGemmKernel:
                         ab_pipeline.consumer_wait(
                             ab_consumer_state, peek_ab_full_status
                         )
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                         # tCtAcc += tCrA * tCrB
                         num_kblocks = cute.size(tCrA, mode=[2])
@@ -1646,6 +1648,7 @@ class BlockwiseContiguousGroupedGemmKernel:
                     #
 
                     acc_pipeline.consumer_wait(acc_consumer_state, peek_acc_full_status)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                     tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
 
@@ -1708,6 +1711,11 @@ class BlockwiseContiguousGroupedGemmKernel:
                     #
                     # Async arrive accumulator buffer empty
                     #
+                    # One lane releases the stage for the warp. Complete all
+                    # TMEM reads before MMA can overwrite the accumulator.
+                    cute.arch.fence_view_async_tmem_load()
+                    prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
+                    cute.arch.sync_warp()
                     with cute.arch.elect_one():
                         acc_pipeline.consumer_release(acc_consumer_state)
                     acc_consumer_state.advance()
@@ -1725,10 +1733,12 @@ class BlockwiseContiguousGroupedGemmKernel:
                 # Wait for epilogue buffer empty
                 #
                 epi_pipeline.producer_acquire(epi_producer_state)
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                 # copy the accumulator to tensor memory buffer
                 cute.copy(tiled_copy_r2t, tTR_rAcc_final, tRT_tAcc)
                 cute.arch.fence_view_async_tmem_store()
+                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
 
                 #
                 # Async arrive epilogue buffer full
@@ -1882,6 +1892,7 @@ class BlockwiseContiguousGroupedGemmKernel:
                 # Wait for accumulator buffer full
                 #
                 epi_pipeline.consumer_wait(epi_consumer_state)
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                 tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
                 bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
@@ -1938,6 +1949,8 @@ class BlockwiseContiguousGroupedGemmKernel:
                 #
                 # Async arrive accumulator buffer empty
                 #
+                cute.arch.fence_view_async_tmem_load()
+                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                 epi_pipeline.consumer_release(epi_consumer_state)
                 epi_consumer_state.advance()
 
