@@ -86,7 +86,7 @@ from cutlass_library import ConvKind, ConvKindNames, DataType, SubstituteTemplat
 from cutlass_cppgen import CUTLASS_PATH, logger, swizzle
 from cutlass_cppgen.backend.gemm_operation import GemmOperationGrouped, GemmOperationUniversal
 from cutlass_cppgen.backend.conv2d_operation import Conv2dOperation
-from cutlass_cppgen.backend.library import ApiVersion
+from cutlass_cppgen.backend.library import ApiVersion, TensorDescription
 from cutlass_cppgen.emit import common
 from cutlass_cppgen.utils.datatypes import is_torch_available
 
@@ -250,9 +250,12 @@ _PYTORCH_CONV2D_INCLUDES = """
 """
 
 _CUTLASS_TYPE_TO_TORCH_TYPE = {
+    DataType.e4m3: "torch::kFloat8_e4m3fn",
+    DataType.e5m2: "torch::kFloat8_e5m2",
     DataType.f16: "torch::kF16",
     DataType.f32: "torch::kF32",
     DataType.f64: "torch::kF64",
+    DataType.u8: "torch::kU8",
     DataType.s8: "torch::kI8",
     DataType.s32: "torch::kI32",
     DataType.bf16: "torch::kBFloat16",
@@ -266,10 +269,14 @@ at::Tensor ${name}_kernel(const at::Tensor& A, const at::Tensor& B, at::optional
     int N = B.size(1);
     int K = A.size(1);
 
-    typename DeviceKernel::ElementC* ptrC = (C == at::nullopt) ?
-                                            nullptr :
-                                            reinterpret_cast<typename DeviceKernel::ElementC*>(C->contiguous().data_ptr());
-    at::Tensor D = B.new_empty({M, N}, ${torch_type_C});
+    // CUTLASS 2.x uses the same element type for C and D.
+    at::Tensor source;
+    typename DeviceKernel::ElementC* ptrC = nullptr;
+    if (C && beta != 0.f) {
+        source = C->to(${torch_type_D}).contiguous();
+        ptrC = reinterpret_cast<typename DeviceKernel::ElementC*>(source.data_ptr());
+    }
+    at::Tensor D = B.new_empty({M, N}, ${torch_type_D});
 
     cutlass::Status status = ${name}_kernel_run(M, N, K,
                                                 reinterpret_cast<typename DeviceKernel::ElementA*>(A.contiguous().data_ptr()),
@@ -305,13 +312,13 @@ at::Tensor ${name}_kernel(const at::Tensor& A, const at::Tensor& B, at::optional
     typename DeviceKernel::ElementC* ptrC = (C == at::nullopt) ?
                                             nullptr :
                                             reinterpret_cast<typename DeviceKernel::ElementC*>(C->contiguous().data_ptr());
-    at::Tensor D = B.new_empty({M, N}, ${torch_type_C});
+    at::Tensor D = B.new_empty({M, N}, ${torch_type_D});
 
     cutlass::Status status = ${name}_kernel_run(M, N, K, L,
                                                 reinterpret_cast<typename DeviceKernel::ElementA*>(A.contiguous().data_ptr()),
                                                 reinterpret_cast<typename DeviceKernel::ElementB*>(B.contiguous().data_ptr()),
                                                 ptrC,
-                                                reinterpret_cast<typename DeviceKernel::ElementC*>(D.contiguous().data_ptr()),
+                                                reinterpret_cast<typename DeviceKernel::ElementD*>(D.contiguous().data_ptr()),
                                                 ElementCompute(alpha), ElementCompute(beta),
                                                 hw_info);
 
@@ -398,6 +405,7 @@ std::vector<at::Tensor> ${name}_kernel(const std::vector<at::Tensor>& A, const s
     std::vector<at::Tensor> D(num);
 
     bool need_C = (C != at::nullopt) && (beta != 0.f);
+    std::vector<at::Tensor> sources(need_C ? num : 0);
     for (size_t i = 0; i < num; ++i) {
         int M = A[i].size(0);
         int N = B[i].size(1);
@@ -407,13 +415,14 @@ std::vector<at::Tensor> ${name}_kernel(const std::vector<at::Tensor>& A, const s
         *(ptr_B_host + i) = reinterpret_cast<typename DeviceKernel::ElementB*>(B[i].contiguous().data_ptr());
 
         if (need_C) {
-            *(ptr_C_host + i) = reinterpret_cast<typename DeviceKernel::ElementC*>(C->at(i).contiguous().data_ptr());
+            sources[i] = C->at(i).to(${torch_type_D}).contiguous();
+            *(ptr_C_host + i) = reinterpret_cast<typename DeviceKernel::ElementC*>(sources[i].data_ptr());
         }
         else {
             *(ptr_C_host + i) = nullptr;
         }
 
-        D[i] = B[i].new_empty({M, N}, ${torch_type_C});
+        D[i] = B[i].new_empty({M, N}, ${torch_type_D});
         *(ptr_D_host + i) = reinterpret_cast<typename DeviceKernel::ElementC*>(D[i].contiguous().data_ptr());
 
         *(lda_host + i) = DeviceKernel::LayoutA::packed({M, K}).stride(0);
@@ -443,6 +452,17 @@ std::vector<at::Tensor> ${name}_kernel(const std::vector<at::Tensor>& A, const s
 }
 """
 )
+
+_PYTORCH_CONV2D_OUTPUT_2x = """
+    at::Tensor source;
+    typename UnderlyingKernel::ElementC* ptrC = nullptr;
+    if (C && beta != 0.f) {
+        source = C->to(${torch_type_D});
+        ptrC = reinterpret_cast<typename UnderlyingKernel::ElementC*>(source.data_ptr());
+    }
+
+    torch::TensorOptions options = torch::TensorOptions().dtype(${torch_type_D}).device(B.device()).memory_format(at::MemoryFormat::ChannelsLast);
+"""
 
 _PYTORCH_CONV2D_IMPL_TEMPLATE_2x = """
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
@@ -490,12 +510,9 @@ at::Tensor ${name}_kernel(const at::Tensor& A, const at::Tensor& B, at::optional
     P = problem_size.P;
     Q = problem_size.Q;
 
-    typename UnderlyingKernel::ElementC* ptrC = (C == at::nullopt) ?
-                                            nullptr :
-                                            reinterpret_cast<typename UnderlyingKernel::ElementC*>(C->data_ptr());
-
-    torch::TensorOptions options = torch::TensorOptions().dtype(${torch_type_C}).device(B.device()).memory_format(at::MemoryFormat::ChannelsLast);
-    at::Tensor D = torch::zeros({N, K, P, Q}, options);
+""" + _PYTORCH_CONV2D_OUTPUT_2x + """
+    // zeros() ignores the channels-last memory format in TensorOptions.
+    at::Tensor D = torch::empty({N, K, P, Q}, options).zero_();
 """ + _PYTORCH_CONV2D_IMPL_TEMPLATE_2x
 )
 
@@ -526,11 +543,7 @@ at::Tensor ${name}_kernel(std::tuple<int, int, int, int> input_size, const at::T
         split_k_slices
     );
 
-    typename UnderlyingKernel::ElementC* ptrC = (C == at::nullopt) ?
-                                            nullptr :
-                                            reinterpret_cast<typename UnderlyingKernel::ElementC*>(C->data_ptr());
-
-    torch::TensorOptions options = torch::TensorOptions().dtype(${torch_type_C}).device(B.device()).memory_format(at::MemoryFormat::ChannelsLast);
+""" + _PYTORCH_CONV2D_OUTPUT_2x + """
     at::Tensor D = torch::empty({N, C_, H, W}, options);
 """ + _PYTORCH_CONV2D_IMPL_TEMPLATE_2x
 )
@@ -562,11 +575,7 @@ at::Tensor ${name}_kernel(std::tuple<int, int, int, int> weight_size, const at::
         split_k_slices
     );
 
-    typename UnderlyingKernel::ElementC* ptrC = (C == at::nullopt) ?
-                                            nullptr :
-                                            reinterpret_cast<typename UnderlyingKernel::ElementC*>(C->data_ptr());
-
-    torch::TensorOptions options = torch::TensorOptions().dtype(${torch_type_C}).device(B.device()).memory_format(at::MemoryFormat::ChannelsLast);
+""" + _PYTORCH_CONV2D_OUTPUT_2x + """
     at::Tensor D = torch::empty({K, C_, R, S}, options);
 """ + _PYTORCH_CONV2D_IMPL_TEMPLATE_2x
 )
@@ -740,11 +749,6 @@ def _pytorch_gemm(op, name: str, cc: int, jit: bool = False, sourcedir: str = ""
             extra_kw["args"] = common._CUTLASS_KERNEL_ARGS_2x_STREAM_K
         else:
             extra_kw["args"] = common._CUTLASS_KERNEL_ARGS_2x
-    impl_template = (
-        _PYTORCH_GEMM_IMPL_TEMPLATE_3x
-        if op.api == ApiVersion.v3x
-        else _PYTORCH_GEMM_IMPL_TEMPLATE_2x
-    )
     cuda_impl = SubstituteTemplate(impl_template, {"name": name, **extra_kw})
     cuda_source = SubstituteTemplate(
         _PYTORCH_CUDA_TEMPLATE,
@@ -753,7 +757,7 @@ def _pytorch_gemm(op, name: str, cc: int, jit: bool = False, sourcedir: str = ""
             "declaration": op.rt_module.emit(),
             "procedural_name": op.procedural_name(),
             "impl": cuda_impl,
-            "torch_type_C": _CUTLASS_TYPE_TO_TORCH_TYPE[op.C.element],
+            "torch_type_D": _CUTLASS_TYPE_TO_TORCH_TYPE[op.epilogue_functor.element_output],
         },
     )
     with open(cuda_file, "w") as outfile:
@@ -813,7 +817,7 @@ def _pytorch_grouped_gemm(
             "declaration": op.rt_module.emit(),
             "procedural_name": op.procedural_name(),
             "impl": cuda_impl,
-            "torch_type_C": _CUTLASS_TYPE_TO_TORCH_TYPE[op.C.element],
+            "torch_type_D": _CUTLASS_TYPE_TO_TORCH_TYPE[op.epilogue_functor.element_output],
         },
     )
     with open(cuda_file, "w") as outfile:
@@ -871,7 +875,6 @@ def _pytorch_conv2d(op, name: str, cc: int, jit: bool = False, sourcedir: str = 
         impl_template = _PYTORCH_CONV2D_WGRAD_IMPL_TEMPLATE_2x
         cpp_template = _PYTORCH_CONV2D_GRAD_CPP_TEMPLATE
     extra_kw["conv_kind_name"] = ConvKindNames[op.conv_kind].capitalize()
-    extra_kw["torch_type_C"] = _CUTLASS_TYPE_TO_TORCH_TYPE[op.C.element]
     cuda_impl = SubstituteTemplate(impl_template, {"name": name, **extra_kw})
     cuda_source = SubstituteTemplate(
         _PYTORCH_CUDA_TEMPLATE,
@@ -880,7 +883,7 @@ def _pytorch_conv2d(op, name: str, cc: int, jit: bool = False, sourcedir: str = 
             "declaration": op.rt_module.emit(),
             "procedural_name": op.procedural_name(),
             "impl": cuda_impl,
-            "torch_type_C": _CUTLASS_TYPE_TO_TORCH_TYPE[op.C.element],
+            "torch_type_D": _CUTLASS_TYPE_TO_TORCH_TYPE[op.epilogue_functor.element_output],
         },
     )
     with open(cuda_file, "w") as outfile:
@@ -924,6 +927,12 @@ def pytorch(op, name: str, cc: int, jit: bool = False, sourcedir: str = ""):
     :return: loaded PyTorch module (if ``jit=True``) or None
     """
     device_op = op.device_op()
+    # The 2.x device kernels share ElementC for both tensors. Specialize the
+    # device copy for D and convert an optional source to that type at runtime.
+    if isinstance(op, Conv2dOperation) or op.api == ApiVersion.v2x:
+        element_d = op.epilogue_functor.element_output
+        if op.C.element != element_d:
+            device_op.C = TensorDescription(element_d, device_op.C.layout, device_op.C.alignment)
     if isinstance(op, GemmOperationUniversal):
         return _pytorch_gemm(device_op, name, cc, jit, sourcedir)
     elif isinstance(op, GemmOperationGrouped):

@@ -112,7 +112,7 @@ using ElementCompute = typename DeviceKernel::EpilogueOutputOp::ElementCompute;
 
 cutlass::Status ${name}_kernel_run(
         int M, int N, int K, int L,
-        const DeviceKernel::ElementA* A, const DeviceKernel::ElementB* B, const DeviceKernel::ElementC* C, DeviceKernel::ElementC* D,
+        const DeviceKernel::ElementA* A, const DeviceKernel::ElementB* B, const DeviceKernel::ElementC* C, DeviceKernel::ElementD* D,
         ElementCompute alpha, ElementCompute beta, const cutlass::KernelHardwareInfo& hw_info) {
 
   typename DeviceKernel::Arguments arguments{
