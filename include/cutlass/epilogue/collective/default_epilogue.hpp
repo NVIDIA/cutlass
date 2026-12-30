@@ -221,6 +221,9 @@ public:
     auto residue_cD = shape_MN - cD_mn(_0{});                                                                  // (m,n)
     auto residue_tCcD = shape_MN - tCcD_mn(_0{});                                                              // (m,n)
 
+    // Full-rank zero: tCcD(i) omits trailing sub-modes of M and N that the thread does not span, elem_less would skip them
+    auto zero_MN = repeat_like(shape_MN, _0{});
+
     // Fully OOB tile
     if (not elem_less(repeat_like(residue_cD, _0{}), residue_cD)) {
       return;
@@ -234,7 +237,7 @@ public:
       CUTLASS_PRAGMA_UNROLL
       for (int i = 0; i < size(accumulators); ++i) {
         FragCType fragC;
-        bool pred = elem_less(tCcD(i), residue_tCcD);
+        bool pred = elem_less(zero_MN + tCcD(i), residue_tCcD);
         arch::global_load<FragCType, sizeof(FragCType)>(fragC, &tCgC(i), pred);
         FragDType fragD = epilogue_op(accumulators(i), fragC);
         arch::global_store<FragDType, sizeof(FragDType)>(fragD, &tCgD(i), pred);
@@ -244,7 +247,7 @@ public:
     else {
       CUTLASS_PRAGMA_UNROLL
       for (int i = 0; i < size(accumulators); ++i) {
-        bool pred = elem_less(tCcD(i), residue_tCcD);
+        bool pred = elem_less(zero_MN + tCcD(i), residue_tCcD);
         FragDType fragD = epilogue_op(accumulators(i));
         arch::global_store<FragDType, sizeof(FragDType)>(fragD, &tCgD(i), pred);
       }
