@@ -88,6 +88,16 @@ The cluster_reduce function handles:
 - Setting up the expected transaction count
 - Performing async cross-CTA stores
 - Waiting for all stores to complete
+- Fencing the buffer readers, so the buffer can be reused after it returns
+
+Reusing the Buffer and Mbarrier
+-------------------------------
+`block_reduce` ends with a block barrier and `cluster_reduce` ends with a
+cluster arrive/wait, so callers can reuse `reduction_buffer` right away.
+
+An mbarrier flips its phase after each completed reduction. Callers that reuse
+one mbarrier must pass `mbar_phase=0` to the first call, `1` to the second,
+`0` to the third, and so on.
 
 Usage Example
 -------------
@@ -119,7 +129,8 @@ Usage Example
             reduction_buffer,
             mbar_ptr,
             cluster_n,
-            init_val=Float32(0.0)
+            init_val=Float32(0.0),
+            mbar_phase=0,  # flip on each reuse of mbar_ptr
         )
 
 References
@@ -314,6 +325,8 @@ def block_reduce(
     block_reduce_val = init_val
     if lane_idx < warps_per_row:
         block_reduce_val = reduction_buffer[row_idx, lane_idx]
+    # Every warp must finish reading before any warp can reuse the buffer
+    cute.arch.barrier()
     return cute.arch.warp_reduction(block_reduce_val, op)
 
 
@@ -330,6 +343,7 @@ def cluster_reduce(
     mbar_ptr: cute.Pointer,
     cluster_n: cutlass.Constexpr[int],
     init_val: Float32,
+    mbar_phase=0,
 ) -> Float32:
     """
     Reduce values across all CTAs within a cluster using distributed shared memory.
@@ -349,6 +363,8 @@ def cluster_reduce(
         mbar_ptr: Pointer to an initialized mbarrier in shared memory
         cluster_n: Number of CTAs in the cluster (compile-time constant)
         init_val: Identity element for the reduction (0 for sum, -inf for max)
+        mbar_phase: Current phase parity (0 or 1) of the mbarrier. Start at 0
+                    and flip after every call that uses the same mbarrier
 
     Returns:
         The cluster-reduced result (same value across all threads in all CTAs)
@@ -377,7 +393,7 @@ def cluster_reduce(
             )
 
             # Initialize mbarrier (once per kernel)
-            mbar = cute.make_smem_tensor(cute.make_layout((1,)), cute.arch.Mbarrier)
+            mbar = cute.make_smem_tensor(cute.make_layout((1,)), cutlass.Int64)
             cute.arch.mbarrier_init(mbar.iterator, thread_count)
 
             # Perform cluster reduction
@@ -415,7 +431,7 @@ def cluster_reduce(
         )
 
     # Wait for all cross-CTA stores to complete
-    cute.arch.mbarrier_wait(mbar_ptr, phase=0)
+    cute.arch.mbarrier_wait(mbar_ptr, phase=mbar_phase)
 
     # Now each CTA has all values from all CTAs in the cluster
     # Reduce across all collected values
@@ -427,6 +443,11 @@ def cluster_reduce(
         idx = lane_idx + i * 32
         if idx < num_total:
             block_reduce_val = op(block_reduce_val, reduction_buffer[row_idx, idx])
+
+    # Peer CTAs write into this buffer, so the whole cluster must finish
+    # reading before any CTA starts the next reduction
+    cute.arch.cluster_arrive()
+    cute.arch.cluster_wait()
 
     return cute.arch.warp_reduction(block_reduce_val, op)
 
@@ -445,6 +466,7 @@ def row_reduce(
     mbar_ptr,
     cluster_n: cutlass.Constexpr[int],
     init_val: Float32,
+    mbar_phase=0,
 ):
     """
     Perform hierarchical row reduction with automatic selection of reduction strategy.
@@ -466,6 +488,8 @@ def row_reduce(
         mbar_ptr: Mbarrier pointer (only used if cluster_n > 1)
         cluster_n: Number of CTAs in cluster (1 for single-CTA reduction)
         init_val: Identity element for the reduction
+        mbar_phase: Mbarrier phase parity, see `cluster_reduce` (only used if
+                    cluster_n > 1)
 
     Returns:
         The fully reduced result for each row
@@ -525,7 +549,13 @@ def row_reduce(
         else:
             # Multiple CTAs: use cluster reduction
             return cluster_reduce(
-                warp_val, warp_op, reduction_buffer, mbar_ptr, cluster_n, init_val
+                warp_val,
+                warp_op,
+                reduction_buffer,
+                mbar_ptr,
+                cluster_n,
+                init_val,
+                mbar_phase,
             )
     else:
         # Single warp handles entire row: warp reduction is sufficient
