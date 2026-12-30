@@ -743,14 +743,14 @@ struct CollectiveMma<
       if constexpr (ScaleMsPerTile  > 1 && ScaleNsPerTile == 1) {
         ElementSF scale_b = tCrScaleBViewAsC.data()[0];
         CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < size(tCrScaleAViewAsC); i++) {
+        for (int i = 0; i < size(filter_zeros(tCrScaleAViewAsC)); i++) {
           tCrScaleAViewAsC.data()[i] = tCrScaleAViewAsC.data()[i] * scale_b;
         }
       }
       if constexpr (ScaleMsPerTile == 1 && ScaleNsPerTile  > 1) {
         ElementSF scale_a = tCrScaleAViewAsC.data()[0];
         CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < size(tCrScaleBViewAsC); i++) {
+        for (int i = 0; i < size(filter_zeros(tCrScaleBViewAsC)); i++) {
           tCrScaleBViewAsC.data()[i] = tCrScaleBViewAsC.data()[i] * scale_a;
         }
       }
