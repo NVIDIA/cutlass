@@ -1255,6 +1255,7 @@ def broadcast_to(
     """Broadcast a scalar or narrower ``Vector`` to ``target_shape``."""
     from ..base_dsl.typing import Numeric
 
+    dtype = src.dtype if isinstance(src, (Numeric, Vector)) else None
     target_shape = _shape_tuple(target_shape)
     if isinstance(src, (int, float, bool)):
         elem_type = _infer_element_type(src)
@@ -1275,7 +1276,8 @@ def broadcast_to(
         )
 
     target_type = T.vector(*target_shape, elem_type)
-    return vector.broadcast(target_type, src, loc=loc, ip=ip)
+    result = vector.broadcast(target_type, src, loc=loc, ip=ip)
+    return Vector(result, dtype=dtype, loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -1288,11 +1290,16 @@ def full(
     ip: ir.InsertionPoint | None = None,
 ) -> Vector:
     """Return a new ``Vector`` of ``shape`` filled with ``fill_value``."""
+    from ..base_dsl.typing import Numeric
+
+    if dtype is None and isinstance(fill_value, Numeric):
+        dtype = fill_value.dtype
     shape = _shape_tuple(shape)
     elem_type = _infer_element_type(fill_value) if dtype is None else dtype.mlir_type
     fill_val = _value_to_ir_value(fill_value, elem_type, loc=loc, ip=ip)
     res_type = T.vector(*shape, elem_type)
-    return vector.broadcast(res_type, fill_val, loc=loc, ip=ip)
+    result = vector.broadcast(res_type, fill_val, loc=loc, ip=ip)
+    return Vector(result, dtype=dtype, loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -1364,14 +1371,16 @@ def where(
     elif isinstance(y, Vector):
         result_dtype = y.dtype
 
-    def _promote(v: object) -> object:
+    def _promote(v: object) -> Vector:
         if isinstance(v, Vector):
             return v
         if isinstance(v, (int, float, bool)):
             return full(cond.shape, v, result_dtype, loc=loc, ip=ip)
         return broadcast_to(v, cond.shape, loc=loc, ip=ip)
 
-    return arith.select(cond, _promote(x), _promote(y), loc=loc, ip=ip)
+    x, y = _promote(x), _promote(y)
+    result = arith.select(cond, x, y, loc=loc, ip=ip)
+    return Vector(result, dtype=x.dtype, loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -1424,7 +1433,7 @@ def outerproduct(
         raise ValueError(f"'b' must be 1-D, got shape {b.shape}")
 
     result_type = ir.VectorType.get([a.shape[0], b.shape[0]], element_type(a.type))
-    return vector.outerproduct(
+    result = vector.outerproduct(
         result_type,
         a,
         b,
@@ -1433,6 +1442,7 @@ def outerproduct(
         loc=loc,
         ip=ip,
     )
+    return Vector(result, dtype=a.dtype, loc=loc, ip=ip)
 
 
 @dsl_user_op
