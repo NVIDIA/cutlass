@@ -1273,6 +1273,16 @@ struct Sm90ScalarBroadcastPtrArray {
     }
   }
 
+  CUTLASS_HOST_DEVICE bool
+  is_device_scalar() const {
+    bool is_device = false;
+    CUTLASS_PRAGMA_UNROLL
+    for (int i = 0; i < BroadcastCount; ++i) {
+      is_device |= params_ptr->scalar_ptrs[i] != nullptr || params_ptr->scalar_ptr_arrays[i] != nullptr;
+    }
+    return is_device;
+  }
+
   Element scalar;
   Params const* params_ptr;
 
