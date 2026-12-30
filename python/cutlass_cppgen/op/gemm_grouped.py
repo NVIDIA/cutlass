@@ -172,7 +172,7 @@ class GroupedGemm(Gemm):
 
         self.epilogue_functor = self._reset_epilogue_functor_alignment(alignment_C, self.epilogue_functor)
 
-        tensor_A = TensorDescription(self._element_a, self._layout_b, alignment_A)
+        tensor_A = TensorDescription(self._element_a, self._layout_a, alignment_A)
         tensor_B = TensorDescription(self._element_b, self._layout_b, alignment_B)
         tensor_C = TensorDescription(self._element_c, self._layout_c, alignment_C)
 
