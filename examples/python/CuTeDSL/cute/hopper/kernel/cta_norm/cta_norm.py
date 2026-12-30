@@ -91,7 +91,8 @@ class CtaNorm:
         heu_warps = (self.N + elems_per_warp - 1) // elems_per_warp // 4
         heu_warps = max(heu_warps, 1) # at least one warp
         heu_warps = (heu_warps + 1) // 2 * 2 # be multiple of 2
-        heu_threads = heu_warps * 32
+        heu_warps = min(heu_warps, 32) # cap at 32 warps (1024 threads per CTA)
+        heu_threads = heu_warps * self.warp_size
         return heu_threads
 
     @cute.jit
