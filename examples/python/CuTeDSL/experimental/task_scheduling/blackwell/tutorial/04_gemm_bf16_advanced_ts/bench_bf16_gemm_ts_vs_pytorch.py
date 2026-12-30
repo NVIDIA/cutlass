@@ -249,6 +249,12 @@ def _create_inputs(
     b = make_tensor(n, k)
     c_ts = torch.empty(m, n, dtype=cutlass_torch.dtype(io_dtype), device="cuda")
     c_torch = torch.empty_like(c_ts)
+    # The fills above run on the current (default) stream, but the kernels
+    # that read these tensors run on a separate non-blocking stream. Wait
+    # here so that neither the reference nor the TS kernel reads half-filled
+    # inputs, and the caching allocator does not hand a block still being
+    # read by a fill to an output.
+    torch.cuda.current_stream().synchronize()
     return InputSet(
         a_view=from_dlpack(a).mark_layout_dynamic(),
         b_view=from_dlpack(b).mark_layout_dynamic(),
