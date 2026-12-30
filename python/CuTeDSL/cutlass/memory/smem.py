@@ -19,6 +19,7 @@ from cutlass.cute.tensor import _Tensor
 from cutlass import AddressSpace
 from cutlass.cutlass_dsl import (
     SMEM_CAPACITY_MAP,
+    Arch,
     CuTeDSL,
     Boolean,
     Int8,
@@ -116,21 +117,34 @@ class SmemAllocator:
     """
 
     @staticmethod
-    def capacity_in_bytes(compute_capability: Optional[str] = None) -> int:
+    def capacity_in_bytes(
+        compute_capability: Optional[Union[str, Arch]] = None,
+    ) -> int:
         """Get the shared memory capacity in bytes for a given compute capability.
 
         Returns the maximum shared memory capacity in bytes available for the specified
         GPU compute capability.
 
-        :param compute_capability: The compute capability string (e.g. "70", "75", "80")
-        :type compute_capability: Optional[str]
+        :param compute_capability: The compute capability, as a target name
+            (e.g. "sm_90", "sm_100", "sm_100a") or an ``Arch``. Defaults to the
+            compile target.
+        :type compute_capability: Optional[Union[str, Arch]]
         :return: The shared memory capacity in bytes
         :rtype: int
         :raises ValueError: If the compute capability is not supported
         """
         if compute_capability is None:
-            arch = CuTeDSL._get_dsl().get_arch_enum()
-            compute_capability = f"sm_{arch.major}{arch.minor}"
+            compute_capability = CuTeDSL._get_dsl().get_arch_enum()
+        elif (
+            compute_capability not in SMEM_CAPACITY_MAP
+            and compute_capability in Arch.__members__
+        ):
+            # A suffixed target name, e.g. "sm_100a" or "sm_100f"
+            compute_capability = Arch[compute_capability]
+        if isinstance(compute_capability, Arch):
+            compute_capability = (
+                f"sm_{compute_capability.major}{compute_capability.minor}"
+            )
         if compute_capability not in SMEM_CAPACITY_MAP:
             raise ValueError(f"Unsupported compute capability: {compute_capability}")
         return SMEM_CAPACITY_MAP[compute_capability]
