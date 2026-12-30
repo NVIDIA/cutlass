@@ -42,6 +42,7 @@
 #include "cutlass/matrix_coord.h"
 #include "cutlass/complex.h"
 #include "cutlass/semaphore.h"
+#include "cutlass/subbyte_reference.h"
 #include "cutlass/gemm/kernel/gemm_universal.hpp"
 
 #include "cutlass/layout/matrix.h"
@@ -503,8 +504,10 @@ public:
       offset_k = threadblock_tile_offset.k() * params.gemm_k_size;
     }
     else if (params.mode == GemmUniversalMode::kBatched) {
-      ptr_A += threadblock_tile_offset.k() * params.batch_stride_A;
-      ptr_B += threadblock_tile_offset.k() * params.batch_stride_B;
+      ptr_A = ReferenceFactory<ElementA>::add_pointer_offset(
+        ptr_A, threadblock_tile_offset.k() * params.batch_stride_A);
+      ptr_B = ReferenceFactory<ElementB>::add_pointer_offset(
+        ptr_B, threadblock_tile_offset.k() * params.batch_stride_B);
     }
     else if (params.mode == GemmUniversalMode::kArray) {
       ptr_A = static_cast<ElementA * const *>(params.ptr_A)[threadblock_tile_offset.k()];
@@ -615,11 +618,14 @@ public:
       }
     }
     else if (params.mode == GemmUniversalMode::kGemmSplitKParallel) {
-      ptr_D += threadblock_tile_offset.k() * params.batch_stride_D;
+      ptr_D = ReferenceFactory<ElementC>::add_pointer_offset(
+        ptr_D, threadblock_tile_offset.k() * params.batch_stride_D);
     }
     else if (params.mode == GemmUniversalMode::kBatched) {
-      ptr_C += threadblock_tile_offset.k() * params.batch_stride_C;
-      ptr_D += threadblock_tile_offset.k() * params.batch_stride_D;
+      ptr_C = ReferenceFactory<ElementC>::add_pointer_offset(
+        ptr_C, threadblock_tile_offset.k() * params.batch_stride_C);
+      ptr_D = ReferenceFactory<ElementC>::add_pointer_offset(
+        ptr_D, threadblock_tile_offset.k() * params.batch_stride_D);
     }
     else if (params.mode == GemmUniversalMode::kArray) {
       ptr_C = static_cast<ElementC * const *>(params.ptr_C)[threadblock_tile_offset.k()];

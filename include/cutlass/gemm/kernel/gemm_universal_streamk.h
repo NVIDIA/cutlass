@@ -42,6 +42,7 @@
 #include "cutlass/complex.h"
 #include "cutlass/barrier.h"
 #include "cutlass/block_striped.h"
+#include "cutlass/subbyte_reference.h"
 
 #include "cutlass/trace.h"
 
@@ -646,7 +647,8 @@ protected:
 
     // Update input pointers based on batched/array mode
     if (mode == GemmUniversalMode::kBatched) {
-      ptr_A += tile_work.tiled_coord.k() * params.batch_stride_A;
+      ptr_A = ReferenceFactory<ElementA>::add_pointer_offset(
+        ptr_A, tile_work.tiled_coord.k() * params.batch_stride_A);
     }
     if (mode == GemmUniversalMode::kArray) {
       ptr_A = static_cast<ElementA * const *>(params.ptr_A)[tile_work.tiled_coord.k()];
@@ -675,7 +677,8 @@ protected:
 
     // Update input pointers based on batched/array mode
     if (mode == GemmUniversalMode::kBatched) {
-      ptr_B += tile_work.tiled_coord.k() * params.batch_stride_B;
+      ptr_B = ReferenceFactory<ElementB>::add_pointer_offset(
+        ptr_B, tile_work.tiled_coord.k() * params.batch_stride_B);
     }
     if (mode == GemmUniversalMode::kArray) {
       ptr_B = static_cast<ElementB * const *>(params.ptr_B)[tile_work.tiled_coord.k()];
@@ -825,8 +828,10 @@ protected:
 
     // Update pointers for batched/array mode(s)
     if (params.mode == GemmUniversalMode::kBatched) {
-      ptr_C += tile_work.tiled_coord.k() * params.batch_stride_C;
-      ptr_D += tile_work.tiled_coord.k() * params.batch_stride_D;
+      ptr_C = ReferenceFactory<ElementC>::add_pointer_offset(
+        ptr_C, tile_work.tiled_coord.k() * params.batch_stride_C);
+      ptr_D = ReferenceFactory<ElementC>::add_pointer_offset(
+        ptr_D, tile_work.tiled_coord.k() * params.batch_stride_D);
     }
     if (params.mode == GemmUniversalMode::kArray) {
       ptr_C = static_cast<ElementC * const *>(params.ptr_C)[tile_work.tiled_coord.k()];
