@@ -3116,6 +3116,8 @@ class DenseGemmEFC:
                         space="cta",
                     )
                     if cutlass.const_expr(self.efc.kernel.smem_read):
+                        # Every lane has waited and read before lane 0 releases the stage.
+                        cute.arch.sync_warp()
                         c_pipeline.consumer_release(c_pipeline_consumer_state)
                         mark_mlir("cpasync cons: released")
 
