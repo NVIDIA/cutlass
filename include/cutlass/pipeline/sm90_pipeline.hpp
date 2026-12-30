@@ -715,6 +715,8 @@ private:
   void producer_acquire([[maybe_unused]] uint32_t stage, uint32_t count) {
     if (params_.always_wait || count > UnacquiredStages) {
       tma_store_wait<UnacquiredStages>();
+      // The stores have read the stage (async proxy) before it is written again (generic proxy).
+      cutlass::arch::fence_view_async_shared();
     }
   }
 
