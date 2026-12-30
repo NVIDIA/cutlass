@@ -119,6 +119,8 @@ class PredicatedScaleBiasVectorAccessIterator<ThreadblockShape_,
 
   bool guard_;
 
+  bool mask_cleared_;
+
   TensorCoord::Index residue_size_;
 
  public:
@@ -148,6 +150,8 @@ class PredicatedScaleBiasVectorAccessIterator<ThreadblockShape_,
     problem_size_k_ = problem_size_k;
 
     is_residue_tile_ = true;
+
+    mask_cleared_ = false;
 
     residue_size_ = (problem_size_k_ - threadblock_offset.contiguous()) % ThreadblockShape::kContiguous;
 
@@ -188,7 +192,7 @@ class PredicatedScaleBiasVectorAccessIterator<ThreadblockShape_,
   void add_tile_offset(
       TensorCoord const &tile_offset) {
 
-    guard_ = threadIdx.x < kThreads * 2;
+    guard_ = (!mask_cleared_) && (threadIdx.x < kThreads * 2);
 
     TensorCoord offset = is_residue_tile_ ?
       TensorCoord(residue_size_ + ThreadblockShape::kContiguous * (tile_offset.contiguous() - 1), 0)
@@ -227,6 +231,7 @@ class PredicatedScaleBiasVectorAccessIterator<ThreadblockShape_,
   /// Clears the predicate set efficiently
   CUTLASS_HOST_DEVICE
   void clear_mask(bool enable = true) {
+    mask_cleared_ |= enable;
     guard_ &= (!enable);
   }
 
