@@ -122,6 +122,19 @@ copy_unpack(AnyCPYTraits            const&,
   constexpr int RegNumSrc = extent<RegistersSrc>::value;
   constexpr int RegNumDst = extent<RegistersDst>::value;
 
+  if constexpr (is_static<decltype(size(src))>::value) {
+    static_assert(
+      size_t(decltype(size(src))::value) * size_t(sizeof_bits_v<remove_cvref_t<typename SEngine::value_type>>) >=
+      size_t(RegNumSrc) * size_t(sizeof_bits_v<RegTypeSrc>),
+      "Copy_Traits: src tensor is smaller than the CopyOp source register width.");
+  }
+  if constexpr (is_static<decltype(size(dst))>::value) {
+    static_assert(
+      size_t(decltype(size(dst))::value) * size_t(sizeof_bits_v<remove_cvref_t<typename DEngine::value_type>>) >=
+      size_t(RegNumDst) * size_t(sizeof_bits_v<RegTypeDst>),
+      "Copy_Traits: dst tensor is smaller than the CopyOp destination register width.");
+  }
+
   Tensor rS = recast<RegTypeSrc>(src);
   Tensor rD = recast<RegTypeDst>(dst);
 
