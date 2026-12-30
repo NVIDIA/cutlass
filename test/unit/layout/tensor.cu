@@ -36,6 +36,8 @@
 
 #include "cutlass/layout/tensor.h"
 #include "cutlass/tensor_coord.h"
+#include "cutlass/tensor_view.h"
+#include "cutlass/util/device_memory.h"
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
 namespace test {
@@ -151,3 +153,85 @@ TEST(Layout_Tensor, NCHW_32_12_10_14) {
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+template <typename Layout, typename Coord>
+__global__ void evaluate_layout(
+    Layout layout, typename Layout::TensorCoord extent, Coord coord, int64_t *result) {
+  result[0] = layout.capacity(extent);
+  result[1] = layout(coord);
+}
+
+template <typename Layout, typename Coord>
+void check_large_layout(
+    typename Layout::TensorCoord extent, Coord coord, int64_t expected_capacity, int64_t expected_offset) {
+  Layout layout = Layout::packed(extent);
+  EXPECT_EQ(expected_capacity, layout.capacity(extent));
+  EXPECT_EQ(expected_offset, layout(coord));
+
+  // Only the capacity and offset need storage, even for multi-billion element tensors.
+  cutlass::device_memory::allocation<int64_t> device_result(2);
+  evaluate_layout<<<1, 1>>>(layout, extent, coord, device_result.get());
+  ASSERT_EQ(cudaSuccess, cudaGetLastError());
+
+  int64_t result[2];
+  device_result.copy_to_host(result);
+  EXPECT_EQ(expected_capacity, result[0]);
+  EXPECT_EQ(expected_offset, result[1]);
+}
+
+} // namespace
+
+TEST(Layout_Tensor, NHWC_LongIndex) {
+  using Layout = cutlass::layout::TensorNHWC;
+  cutlass::Tensor4DCoord extent(32, 512, 512, 1024);
+  cutlass::Tensor4DCoord coord(17, 1, 2, 3);
+  int const hwc = (1 * 512 + 2) * 1024 + 3;
+  int64_t const offset = 17LL * 512 * 512 * 1024 + hwc;
+
+  check_large_layout<Layout>(extent, coord, 8589934592LL, offset);
+  check_large_layout<Layout>(extent, cutlass::PitchLinearCoord(hwc, 17), 8589934592LL, offset);
+
+  // Check the large offset without forming a pointer outside the backing array.
+  cutlass::half_t data[4];
+  auto view = cutlass::make_TensorView(data, Layout::packed(extent), extent);
+  EXPECT_EQ(8589934592LL, view.capacity());
+  EXPECT_EQ(offset, view.offset(coord));
+  EXPECT_EQ(data + 3, &view.at({0, 0, 0, 3}));
+}
+
+TEST(Layout_Tensor, NHWC_LongIndex_SignBit) {
+  check_large_layout<cutlass::layout::TensorNHWC>(
+      {9, 512, 512, 1024}, cutlass::Tensor4DCoord(8, 511, 511, 1023), 2415919104LL, 2415919103LL);
+}
+
+TEST(Layout_Tensor, NCHW_LongIndex) {
+  check_large_layout<cutlass::layout::TensorNCHW>(
+      {32, 512, 512, 1024}, cutlass::Tensor4DCoord(31, 511, 511, 1023), 8589934592LL, 8589934591LL);
+}
+
+TEST(Layout_Tensor, NCxHWx_LongIndex) {
+  check_large_layout<cutlass::layout::TensorNCxHWx<32>>(
+      {32, 512, 512, 1024}, cutlass::Tensor4DCoord(31, 511, 511, 1023), 8589934592LL, 8589934591LL);
+}
+
+TEST(Layout_Tensor, CxRSKx_LongIndex) {
+  using Layout = cutlass::layout::TensorCxRSKx<32>;
+  cutlass::Tensor4DCoord extent(32, 512, 512, 1024);
+  cutlass::Tensor4DCoord coord(3, 1, 2, 17 * 32 + 5);
+  int const rsk = (1 * 512 + 2) * 32 + 3;
+  int64_t const offset = 17LL * 512 * 512 * 32 * 32 + rsk * 32 + 5;
+
+  check_large_layout<Layout>(extent, coord, 8589934592LL, offset);
+  check_large_layout<Layout>(extent, cutlass::PitchLinearCoord(coord.c(), rsk), 8589934592LL, offset);
+}
+
+TEST(Layout_Tensor, NDHWC_LongIndex) {
+  using Layout = cutlass::layout::TensorNDHWC;
+  cutlass::Tensor5DCoord extent(32, 4, 128, 512, 1024);
+  cutlass::Tensor5DCoord coord(31, 3, 127, 511, 1023);
+  cutlass::PitchLinearCoord pitch(4 * 128 * 512 * 1024 - 1, 31);
+
+  check_large_layout<Layout>(extent, coord, 8589934592LL, 8589934591LL);
+  check_large_layout<Layout>(extent, pitch, 8589934592LL, 8589934591LL);
+}

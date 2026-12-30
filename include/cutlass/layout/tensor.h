@@ -142,15 +142,15 @@ public:
   CUTLASS_HOST_DEVICE
   LongIndex operator()(TensorCoord const &coord) const {
     return coord.c() + 
-      LongIndex(stride_[0] * coord.w()) + 
-      LongIndex(stride_[1] * coord.h()) +
-      LongIndex(stride_[2] * coord.n());
+      LongIndex(stride_[0]) * LongIndex(coord.w()) +
+      LongIndex(stride_[1]) * LongIndex(coord.h()) +
+      LongIndex(stride_[2]) * LongIndex(coord.n());
   }
   
   /// Returns the offset of a pitchlinear coordinate in linear memory. 
   CUTLASS_HOST_DEVICE
   LongIndex operator()(PitchLinearCoord coord) const {
-    return coord.contiguous() + LongIndex(coord.strided() * stride_[2]);
+    return coord.contiguous() + LongIndex(coord.strided()) * LongIndex(stride_[2]);
   }
 
   /// Returns the logical coordinate (n, h, w, c) from a given offset in linear memory.
@@ -206,11 +206,11 @@ public:
     // and we could not rely on the capacity calculation in such cases
     // we could move this checkers to debug code only
     if ((extent.c() > stride_[0])
-        || (extent.w() * stride_[0] > stride_[1]) 
-        || (extent.h() * stride_[1] > stride_[2])) {
+        || (LongIndex(extent.w()) * LongIndex(stride_[0]) > stride_[1])
+        || (LongIndex(extent.h()) * LongIndex(stride_[1]) > stride_[2])) {
       assert(0);
     }
-    return extent.n() * stride_[2];
+    return LongIndex(extent.n()) * LongIndex(stride_[2]);
   }
 };
 
@@ -270,9 +270,9 @@ public:
   CUTLASS_HOST_DEVICE
   LongIndex operator()(TensorCoord const &coord) const {
     return coord.w() + 
-      LongIndex(stride_[0] * coord.h()) + 
-      LongIndex(stride_[1] * coord.c()) + 
-      LongIndex(stride_[2] * coord.n());
+      LongIndex(stride_[0]) * LongIndex(coord.h()) +
+      LongIndex(stride_[1]) * LongIndex(coord.c()) +
+      LongIndex(stride_[2]) * LongIndex(coord.n());
   }
 
   /// Returns the stride of the layout
@@ -290,7 +290,7 @@ public:
   /// Compute the number of contiguous elements needed to store a tensor with the given size
   CUTLASS_HOST_DEVICE
   LongIndex capacity(TensorCoord const &extent) const {
-    return extent.n() * stride_[2];
+    return LongIndex(extent.n()) * LongIndex(stride_[2]);
   }
 };
 
@@ -378,10 +378,10 @@ public:
     Index c_major = (coord.c() / kInterleave);
 
     return c_minor + 
-      LongIndex(kInterleave * coord.w()) + 
-      LongIndex(stride_[0] * coord.h()) + 
-      LongIndex(stride_[1] * c_major) + 
-      LongIndex(stride_[2] * coord.n());
+      LongIndex(kInterleave) * LongIndex(coord.w()) +
+      LongIndex(stride_[0]) * LongIndex(coord.h()) +
+      LongIndex(stride_[1]) * LongIndex(c_major) +
+      LongIndex(stride_[2]) * LongIndex(coord.n());
   }
 
   /// Returns the stride of the layout
@@ -399,7 +399,7 @@ public:
   /// Compute the number of contiguous elements needed to store a tensor with the given size
   CUTLASS_HOST_DEVICE
   LongIndex capacity(TensorCoord const &extent) const {
-    return extent.n() * stride_[2];
+    return LongIndex(extent.n()) * LongIndex(stride_[2]);
   }
 };
 
@@ -488,18 +488,18 @@ public:
     Index c_major = (coord.c() / kInterleave);
 
     return c_minor + 
-      LongIndex(kInterleave * coord.n()) + 
-      LongIndex(stride_[0] * coord.w()) + 
-      LongIndex(stride_[1] * coord.h()) + 
-      LongIndex(stride_[2] * c_major);
+      LongIndex(kInterleave) * LongIndex(coord.n()) +
+      LongIndex(stride_[0]) * LongIndex(coord.w()) +
+      LongIndex(stride_[1]) * LongIndex(coord.h()) +
+      LongIndex(stride_[2]) * LongIndex(c_major);
   }
 
   /// Returns the offset of a pitchlinear coordinate in linear memory. 
   CUTLASS_HOST_DEVICE
   LongIndex operator()(PitchLinearCoord const &coord) const {
     return (coord.contiguous() % kInterleave) +
-      LongIndex((coord.contiguous() / kInterleave) * stride_[2]) +
-      LongIndex(coord.strided() * kInterleave);
+      LongIndex(coord.contiguous() / kInterleave) * LongIndex(stride_[2]) +
+      LongIndex(coord.strided()) * LongIndex(kInterleave);
   }
 
   /// Returns the stride of the layout
@@ -517,7 +517,7 @@ public:
   /// Compute the number of contiguous elements needed to store a tensor with the given size
   CUTLASS_HOST_DEVICE
   LongIndex capacity(TensorCoord const &extent) const {
-    return (extent.c() / kInterleave * stride_[2]);
+    return LongIndex(extent.c() / kInterleave) * LongIndex(stride_[2]);
   }
 };
 
@@ -598,16 +598,16 @@ public:
   CUTLASS_HOST_DEVICE
   LongIndex operator()(TensorCoord const &coord) const {
     return coord.c() + 
-      LongIndex(stride_[0] * coord.w()) + 
-      LongIndex(stride_[1] * coord.h()) +
-      LongIndex(stride_[2] * coord.d()) +
-      LongIndex(stride_[3] * coord.n());
+      LongIndex(stride_[0]) * LongIndex(coord.w()) +
+      LongIndex(stride_[1]) * LongIndex(coord.h()) +
+      LongIndex(stride_[2]) * LongIndex(coord.d()) +
+      LongIndex(stride_[3]) * LongIndex(coord.n());
   }
 
   /// Returns the offset of a pitchlinear coordinate in linear memory. 
   CUTLASS_HOST_DEVICE
   LongIndex operator()(PitchLinearCoord coord) const {
-    return coord.contiguous() + LongIndex(coord.strided() * stride_[3]);
+    return coord.contiguous() + LongIndex(coord.strided()) * LongIndex(stride_[3]);
   }
   
   /// Returns the stride of the layout
@@ -629,12 +629,12 @@ public:
     // and we could not rely on the capacity calculation in such cases
     // we could move this checkers to debug code only
     if ((extent.c() > stride_[0])
-        || (extent.w() * stride_[0] > stride_[1]) 
-        || (extent.h() * stride_[1] > stride_[2])
-        || (extent.d() * stride_[2] > stride_[3])) {
+        || (LongIndex(extent.w()) * LongIndex(stride_[0]) > stride_[1])
+        || (LongIndex(extent.h()) * LongIndex(stride_[1]) > stride_[2])
+        || (LongIndex(extent.d()) * LongIndex(stride_[2]) > stride_[3])) {
       assert(0);
     }
-    return extent.n() * stride_[3];
+    return LongIndex(extent.n()) * LongIndex(stride_[3]);
   }
 };
 
