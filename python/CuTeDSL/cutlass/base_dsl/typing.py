@@ -1150,6 +1150,18 @@ def _binary_op(
             lhs_val, rhs_val = rhs_val, lhs_val
 
         res_val = op(lhs_val, rhs_val)
+        if (
+            op in (operator.floordiv, operator.mod)
+            and type(res_val) in (int, float)
+            and get_current_compile_options().divmod_semantics != "python"
+        ):
+            # Fold like the legacy ops that ArithValue emits for dynamic operands.
+            if op is operator.mod:
+                rem = abs(lhs_val) % abs(rhs_val)
+                res_val = -rem if lhs_val < 0 else rem
+            elif type(res_val) is float:
+                quot = lhs_val / rhs_val
+                res_val = float(math.floor(quot)) if math.isfinite(quot) else quot
         res = res_type(res_val, loc=loc, ip=ip)
         # A Python-payload compute is a trace-time fold: propagate its sources.
         if type(res_val) in (bool, int, float):
