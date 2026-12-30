@@ -35,6 +35,7 @@ cutlass_test_unit_add_executable(
   epilogue_simt_sm60.cu
   epilogue_simt_sm61.cu
   epilogue_tensor_op.cu
+  epilogue_direct_store_warp_decomposition.cu
   epilogue_volta_tensor_op.cu
   epilogue_wmma_tensor_op_sm70.cu
   epilogue_planar_complex.cu
