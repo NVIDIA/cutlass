@@ -908,6 +908,12 @@ def _promote_float(
     a_width = getattr(a_type, "width", 0)
     b_width = getattr(b_type, "width", 0)
 
+    # recast_width(16) would introduce Float16 and narrow BFloat16's range.
+    if (a_type is BFloat16 and b_type in (Int16, Uint16)) or (
+        b_type is BFloat16 and a_type in (Int16, Uint16)
+    ):
+        return _apply_promotion(a, b, BFloat16)
+
     # If one type is integer, convert it to the float type
     if a_type.is_float and not b_type.is_float:
         b_type = a_type.recast_width(max(a_width, b_width))  # type: ignore[attr-defined]
