@@ -807,6 +807,9 @@ struct CollectiveMma<
         auto k_block_next = ((k_block + 1) == K_BLOCK_MAX) ? 0 : (k_block + 1);
 
         if (k_block == K_BLOCK_MAX - 1) {
+          // This thread read the stage with ldmatrix (generic proxy); the producer refills it with
+          // TMA (async proxy) after the release below. Order the reads before that refill.
+          cutlass::arch::fence_view_async_shared();
           cutlass::arch::NamedBarrier::sync(
           thr_size(tiled_mma), cutlass::arch::ReservedNamedBarriers::Sm120MainloopBarrier);
           // UNLOCK smem_pipe_read, done _computing_ on it
@@ -838,6 +841,9 @@ struct CollectiveMma<
       auto k_block_next = ((k_block + 1) == K_BLOCK_MAX) ? 0 : (k_block + 1);
 
       if (k_block == K_BLOCK_MAX - 1) {
+        // This thread read the stage with ldmatrix (generic proxy); the producer refills it with
+        // TMA (async proxy) after the release below. Order the reads before that refill.
+        cutlass::arch::fence_view_async_shared();
         cutlass::arch::NamedBarrier::sync(
         thr_size(tiled_mma), cutlass::arch::ReservedNamedBarriers::Sm120MainloopBarrier);
         // UNLOCK smem_pipe_read, done _computing_ on it
