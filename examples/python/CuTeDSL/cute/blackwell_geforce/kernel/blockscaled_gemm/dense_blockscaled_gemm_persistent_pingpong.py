@@ -979,32 +979,39 @@ class Sm120BlockScaledGemmKernel:
                             mainloop_pipeline.consumer_wait(
                                 mainloop_consumer_state, peek_ab_full_status
                             )
-                        # Copy data from smem to tCrA/tCrB for the next k_block
-                        cute.copy(
-                            smem_tiled_copy_A,
-                            tCsA_p[None, None, k_block_next],
-                            tCrA_copy_view[None, None, k_block_next],
-                        )
-                        cute.copy(
-                            smem_tiled_copy_B,
-                            tCsB_p[None, None, k_block_next],
-                            tCrB_copy_view[None, None, k_block_next],
-                        )
 
-                        tCsSFA_p_filtered = cute.filter_zeros(tCsSFA_p)
-                        tCsSFB_p_filtered = cute.filter_zeros(tCsSFB_p)
-                        tCrSFA_copy_view_filtered = cute.filter_zeros(tCrSFA_copy_view)
-                        tCrSFB_copy_view_filtered = cute.filter_zeros(tCrSFB_copy_view)
-                        cute.copy(
-                            smem_tiled_copy_SFA,
-                            tCsSFA_p_filtered[None, None, k_block_next],
-                            tCrSFA_copy_view_filtered[None, None, k_block_next],
-                        )
-                        cute.copy(
-                            smem_tiled_copy_SFB,
-                            tCsSFB_p_filtered[None, None, k_block_next],
-                            tCrSFB_copy_view_filtered[None, None, k_block_next],
-                        )
+                        # Copy data from smem to tCrA/tCrB for the next k_block.
+                        # With more than one k_block it is issued before the MMA;
+                        # with exactly one it wraps onto the fragment the MMA
+                        # has yet to read, so it follows the MMA.
+                        def prefetch_next_k_block() -> None:
+                            cute.copy(
+                                smem_tiled_copy_A,
+                                tCsA_p[None, None, k_block_next],
+                                tCrA_copy_view[None, None, k_block_next],
+                            )
+                            cute.copy(
+                                smem_tiled_copy_B,
+                                tCsB_p[None, None, k_block_next],
+                                tCrB_copy_view[None, None, k_block_next],
+                            )
+                            cute.copy(
+                                smem_tiled_copy_SFA,
+                                cute.filter_zeros(tCsSFA_p)[None, None, k_block_next],
+                                cute.filter_zeros(tCrSFA_copy_view)[
+                                    None, None, k_block_next
+                                ],
+                            )
+                            cute.copy(
+                                smem_tiled_copy_SFB,
+                                cute.filter_zeros(tCsSFB_p)[None, None, k_block_next],
+                                cute.filter_zeros(tCrSFB_copy_view)[
+                                    None, None, k_block_next
+                                ],
+                            )
+
+                        if cutlass.const_expr(num_k_blocks > 1):
+                            prefetch_next_k_block()
                         # Mixed FP4 x FP8 register-side bit shift before mma.sync to
                         # move the FP4 nibble (loaded into the LOW half of each Int8
                         # register byte by ldsm.b4x16_p64) into the MIDDLE of the byte
@@ -1042,6 +1049,8 @@ class Sm120BlockScaledGemmKernel:
                             ],
                             accumulators,
                         )
+                        if cutlass.const_expr(num_k_blocks == 1):
+                            prefetch_next_k_block()
                         # end of for loop
                 # end of for loop
                 # Hoist out last k_tile
