@@ -734,7 +734,7 @@ bool TestAllConv2d(
     return true;
   }
 
-  // CUTLASS DGRAD's *strided* specialization does not support split-k mode 
+  // CUTLASS DGRAD's *strided* specialization supports split-k only for unity stride (1x1).
   if ((ImplicitGemm::kConvolutionalOperator == cutlass::conv::Operator::kDgrad ||
           ImplicitGemm::kConvolutionalOperator == cutlass::conv::Operator::kDeconv) &&
       (ImplicitGemm::UnderlyingKernel::Mma::IteratorA::kStrideSupport == 
@@ -751,6 +751,10 @@ bool TestAllConv2d(
       cutlass::from_real<typename ImplicitGemm::ElementCompute>(2.0), 
       cutlass::from_real<typename ImplicitGemm::ElementCompute>(2.0));
 
+    if (!passed) {
+      return false;
+    }
+
     passed = testbed.run(
       cutlass::conv::Conv2dProblemSize(
       {1, 56, 56, 8},   // input size (NHWC)
@@ -761,6 +765,22 @@ bool TestAllConv2d(
       .reset_split_k_slices(2),
       cutlass::conv::SplitKMode::kSerial,
       cutlass::from_real<typename ImplicitGemm::ElementCompute>(2.0), 
+      cutlass::from_real<typename ImplicitGemm::ElementCompute>(2.0));
+
+    if (!passed) {
+      return false;
+    }
+
+    passed = testbed.run(
+      cutlass::conv::Conv2dProblemSize(
+      {1, 8, 8, 16},    // input size (NHWC)
+      {64, 3, 3, 16},   // filter size (KRSC)
+      {1, 1, 1, 1},     // padding (pad_h, _, pad_w, _)
+      {1, 1},           // stride (stride_h, stride_w)
+      {1, 1})           // dilation (dilation_h, dilation_w)
+      .reset_split_k_slices(2),
+      cutlass::conv::SplitKMode::kParallel,
+      cutlass::from_real<typename ImplicitGemm::ElementCompute>(2.0),
       cutlass::from_real<typename ImplicitGemm::ElementCompute>(2.0));
 
     if (!passed) {
