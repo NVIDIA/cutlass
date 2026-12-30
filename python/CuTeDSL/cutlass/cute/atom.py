@@ -10,6 +10,7 @@
 # is strictly prohibited.
 
 from abc import ABC, ABCMeta, abstractmethod
+from contextlib import AbstractContextManager, nullcontext
 from typing import ClassVar, Type, Union, Optional, Any, overload, List, Tuple
 
 from .typing import (
@@ -833,6 +834,26 @@ class CopyAtom(Atom):
     The Copy Atom class.
     """
 
+    def _issue_region(
+        self, *, loc: Optional[ir.Location], ip: Optional[ir.InsertionPoint]
+    ) -> AbstractContextManager[Optional[ir.InsertionPoint]]:
+        from .nvgpu.cpasync import CopyBulkTensorTileS2GOp
+
+        if not isinstance(self.op, CopyBulkTensorTileS2GOp):
+            return nullcontext(ip)
+
+        # Unlike TMA loads, tiled stores lower to a per-thread instruction
+        # without an internal election. Guard only the issue, after preparing
+        # the warp-uniform operands. Do not introduce another warp collective.
+        from cutlass._mlir.dialects import scf
+        from .arch import lane_idx
+        from .arch.elect import IfOpRegion
+
+        with ip if ip is not None else nullcontext():
+            issuer = lane_idx(loc=loc) == 0
+            branch = scf.IfOp(issuer.ir_value(loc=loc), loc=loc)
+        return IfOpRegion(branch.then_block, loc=loc)
+
     def __str__(self) -> str:
         res = "Copy Atom\n"
         res += "  ThrID:         " + str(self.thr_id) + "\n"
@@ -1563,7 +1584,10 @@ def copy_atom_call(
         pred = pred.value
     src_vals = [t.value for t in src_list]
     dst_vals = [t.value for t in dst_list]
-    return _cute_ir.copy_atom_call(value, src_vals, dst_vals, pred=pred, loc=loc, ip=ip)
+    with atom._issue_region(loc=loc, ip=ip) as issue_ip:
+        return _cute_ir.copy_atom_call(
+            value, src_vals, dst_vals, pred=pred, loc=loc, ip=issue_ip
+        )
 
 
 @dsl_user_op

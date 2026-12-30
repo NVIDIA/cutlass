@@ -660,7 +660,10 @@ def copy(
 
         src_vals = [t.value for t in src_list]
         dst_vals = [t.value for t in dst_list]
-        op = _cute_ir.copy(value, src_vals, dst_vals, pred=pred_value, loc=loc, ip=ip)
+        with atom._issue_region(loc=loc, ip=ip) as issue_ip:
+            op = _cute_ir.copy(
+                value, src_vals, dst_vals, pred=pred_value, loc=loc, ip=issue_ip
+            )
 
         for name, attr in multicast_attr_pairs:
             op.attributes[name] = attr

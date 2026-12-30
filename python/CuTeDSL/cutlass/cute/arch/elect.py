@@ -114,8 +114,10 @@ def elect_one(
 
     Do NOT use ``elect_one()`` for operations that already handle single-threaded execution internally:
 
-    - **TMA copy operations** (``cute.copy`` with TMA atoms) - TMA partitioning ensures only one
-      thread within a warp issues the operation automatically. Wrapping in ``elect_one()`` can cause GPU deadlock.
+    - **TMA tile copies** - Call ``cute.copy`` with the issuing warp. Tiled loads
+      and reductions elect a thread internally. ``CopyBulkTensorTileS2GOp``
+      uses lane 0. An outer ``elect_one()`` can exclude lane 0 and suppress
+      the store or prevent participation in a required warp collective.
 
     .. code-block:: python
 

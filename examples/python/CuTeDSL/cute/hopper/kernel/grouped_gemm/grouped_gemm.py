@@ -372,9 +372,10 @@ class _FixedTensorMapManager(utils.TensorMapManager):
                     cute.nvgpu.cpasync.update_tma_descriptor(
                         atom, tensor, sptr, loc=loc, ip=ip
                     )
-            with cute.arch.elect_one(loc=loc, ip=ip):
-                cute.arch.cp_async_bulk_commit_group(loc=loc, ip=ip)
-                cute.arch.cp_async_bulk_wait_group(0, read=True, loc=loc, ip=ip)
+            # Bulk groups are per thread. Drain every lane, including the
+            # store issuer, before any lane replaces the global tensor map.
+            cute.arch.cp_async_bulk_commit_group(loc=loc, ip=ip)
+            cute.arch.cp_async_bulk_wait_group(0, read=True, loc=loc, ip=ip)
             cute.arch.sync_warp(loc=loc, ip=ip)
             if cutlass.const_expr(
                 self.tensormap_update_mode == utils.TensorMapUpdateMode.SMEM

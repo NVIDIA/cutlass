@@ -1095,8 +1095,15 @@ class CopyBulkTensorTileS2GOp(TmaCopyOp):
     """
     Bulk tensor asynchronous SMEM to GMEM Copy Operation using the TMA unit.
 
-    TMA store operations are issued by a single thread within a warp, but the DSL **automatically handles this** by
-    implicitly adding ``elect_one()`` around the copy operation.
+    Call the copy from one warp with warp-uniform operands and predicates.
+    The DSL selects lane 0 of that warp to issue each store. If lane 0
+    does not reach the call, no store is issued. An outer ``elect_one()``
+    may select a different lane.
+
+    Bulk groups are per thread. Lane 0 must commit and wait for the store.
+    A ``wait_group`` in any other lane does not cover that store. Synchronize
+    the warp after lane 0's wait before reusing the source shared memory.
+    If other warps reuse it, include them in the synchronization.
 
     .. code-block:: python
 
@@ -1106,13 +1113,16 @@ class CopyBulkTensorTileS2GOp(TmaCopyOp):
             smem_tensor,  # Source: shared memory
             gmem_tensor,  # Destination: global memory
         )
+        cute.arch.cp_async_bulk_commit_group()
+        cute.arch.cp_async_bulk_wait_group(0)
+        cute.arch.sync_warp()
 
-        # WRONG: Do NOT wrap in elect_one (causes deadlock)
+        # WRONG: Do not select a second issuer
         with cute.arch.elect_one():  # INCORRECT
             cute.copy(tma_atom, smem_tensor, gmem_tensor)
 
-    **PTX Programming Model**: In PTX, TMA store operations must be issued by a single thread.
-    The DSL automatically handles this.
+    **PTX Programming Model**: Each executing thread issues a separate transfer.
+    Only one thread should store a given tile.
 
     See the `PTX documentation <https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-cp-async-bulk-tensor>`__.
     This Operation uses TMA in the ``.tile`` mode.
