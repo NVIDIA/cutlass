@@ -3561,9 +3561,42 @@ def pack_from_irvalue(
     unflattened = tree_unflatten(pytree_def, ir_values)
     if body_name == "ifexp":
         return unflattened
-    return insert_read_only_frozen_dataclass(
+    packed = insert_read_only_frozen_dataclass(
         unflattened, mixed_values, full_write_args_count
     )
+    return [
+        _write_back_lists(original, rebuilt)
+        for original, rebuilt in zip(mixed_values, packed)
+    ]
+
+
+def _write_back_lists(original: Any, rebuilt: Any) -> Any:
+    """
+    Store a rebuilt list's elements into the original list object.
+
+    ``tree_unflatten`` rebuilds a list as a new object, so another reference to
+    the original list (a second name, or a tuple or list holding it) would keep
+    the values from before the control-flow region. Dicts are already updated in
+    place by ``default_dict_from_iterable``; this gives lists the same Python
+    semantics. Nested lists are handled recursively, and tuples are rebuilt
+    around their (preserved) inner lists.
+    """
+    if original is rebuilt:
+        return rebuilt
+    if (
+        type(original) is list
+        and type(rebuilt) is list
+        and len(original) == len(rebuilt)
+    ):
+        original[:] = [_write_back_lists(o, r) for o, r in zip(original, rebuilt)]
+        return original
+    if (
+        type(original) is tuple
+        and type(rebuilt) is tuple
+        and len(original) == len(rebuilt)
+    ):
+        return tuple(_write_back_lists(o, r) for o, r in zip(original, rebuilt))
+    return rebuilt
 
 
 def to_index(value: Union[Numeric, ir.Value, int]) -> ir.Value:
