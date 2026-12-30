@@ -79,6 +79,7 @@ if (CUTLASS_NVCC_MAX_ARCH GREATER_EQUAL 80)
 
   add_dependencies(
     cutlass_test_unit_conv_device
+    cutlass_test_unit_conv_device_fprop_fusion_sm80
     cutlass_test_unit_conv_device_tensorop_f16_sm80
     cutlass_test_unit_conv_device_tensorop_f32_sm80
     cutlass_test_unit_conv_device_tensorop_f32_tf32_sm80
@@ -86,6 +87,7 @@ if (CUTLASS_NVCC_MAX_ARCH GREATER_EQUAL 80)
 
   add_dependencies(
     test_unit_conv_device
+    test_unit_conv_device_fprop_fusion_sm80
     test_unit_conv_device_tensorop_f16_sm80
     test_unit_conv_device_tensorop_f32_sm80
     test_unit_conv_device_tensorop_f32_tf32_sm80
@@ -187,6 +189,11 @@ cutlass_test_unit_add_executable(
 
 if (CUTLASS_NVCC_MAX_ARCH GREATER_EQUAL 80)
   
+  cutlass_test_unit_add_executable(
+    cutlass_test_unit_conv_device_fprop_fusion_sm80
+    conv_fprop_fusion_sm80.cu
+  )
+
   # Conv - F16 input, F16 output, F16 accumulation 
   cutlass_test_unit_add_executable(
     cutlass_test_unit_conv_device_tensorop_f16_sm80

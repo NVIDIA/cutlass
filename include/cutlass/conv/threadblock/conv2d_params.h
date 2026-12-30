@@ -867,21 +867,23 @@ struct Conv2dWgradActivationIteratorOptimizedParams {
 
 struct PredicatedScaleBiasVectorAccessIteratorParams {
   public:
+    int split_k_slices = 1;
+
     /// Default ctor
     CUTLASS_HOST_DEVICE
     PredicatedScaleBiasVectorAccessIteratorParams() { }
 
-    // Default ctor
     CUTLASS_HOST_DEVICE
     PredicatedScaleBiasVectorAccessIteratorParams(
       Conv2dProblemSize const &problem_size,
-      layout::PitchLinear const &layout) {}
+      layout::PitchLinear const &layout)
+      : split_k_slices(problem_size.split_k_slices) {}
 
-    // Default ctor
     CUTLASS_HOST_DEVICE
     PredicatedScaleBiasVectorAccessIteratorParams(
       Conv2dProblemSize const &problem_size,
-      layout::RowMajor const &layout) {}
+      layout::RowMajor const &layout)
+      : split_k_slices(problem_size.split_k_slices) {}
 };
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
