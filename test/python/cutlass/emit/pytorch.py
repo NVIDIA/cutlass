@@ -37,10 +37,14 @@ Tests emitting a CUTLASS kernel to a PyTorch CUDA extension
 import random
 import tempfile
 import unittest
+from pathlib import Path
 
-from cutlass_library import ConvMode
+from cutlass_library import ConvMode, DataType, LayoutType, OpcodeClass
 
 import cutlass_cppgen
+from cutlass_cppgen.backend.epilogue import LinearCombination
+from cutlass_cppgen.backend.gemm_operation import GemmOperationUniversal
+from cutlass_cppgen.backend.library import MathInstruction, TensorDescription, TileDescription
 
 if cutlass_cppgen.utils.datatypes.is_torch_available():
     import torch
@@ -116,6 +120,40 @@ def _generate_conv2d_problem(conv_kind, dtype, ps):
     return [torch.ceil(torch.empty(size, dtype=dtype, device='cuda').uniform_(-4.5, 3.5)).to(memory_format=torch.channels_last) for size in sizes]
 
 
+class PyTorchGemmSourceTest(unittest.TestCase):
+    def test_gemm_3x_output_types(self):
+        # Build an SM90 operation directly so source generation also runs on pre-Hopper hosts.
+        cases = [
+            (DataType.e4m3, DataType.f32, "torch::kF32"),
+            (DataType.s8, DataType.s32, "torch::kI32"),
+            (DataType.bf16, DataType.f32, "torch::kF32"),
+            (DataType.void, DataType.bf16, "torch::kBFloat16"),
+            (DataType.f32, DataType.e4m3, "torch::kFloat8_e4m3fn"),
+            (DataType.f32, DataType.e5m2, "torch::kFloat8_e5m2"),
+            (DataType.s32, DataType.s8, "torch::kI8"),
+            (DataType.s32, DataType.u8, "torch::kU8"),
+        ]
+        for element_c, element_d, torch_type in cases:
+            with self.subTest(c=element_c, d=element_d), tempfile.TemporaryDirectory() as tmpdir:
+                integer = element_c in (DataType.s8, DataType.s32)
+                ab = DataType.s8 if integer else DataType.e4m3
+                acc = DataType.s32 if integer else DataType.f32
+                instruction = MathInstruction([64, 128, 32], ab, ab, acc, OpcodeClass.TensorOp)
+                op = GemmOperationUniversal(
+                    90, TileDescription([128, 128, 128], None, [4, 1, 1], instruction),
+                    TensorDescription(ab, LayoutType.RowMajor, 16),
+                    TensorDescription(ab, LayoutType.ColumnMajor, 16),
+                    TensorDescription(element_c, LayoutType.RowMajor, 16),
+                    LinearCombination(element_d, 4, acc, acc),
+                )
+                cutlass_cppgen.emit.pytorch(op, "gemm", 90, sourcedir=tmpdir)
+                source = (Path(tmpdir) / "gemm_kernel.cu").read_text()
+                self.assertIn("const DeviceKernel::ElementC* C, DeviceKernel::ElementD* D", source)
+                self.assertIn("DeviceKernel::ElementC* ptrC", source)
+                self.assertIn(f"D = B.new_empty({{M, N}}, {torch_type})", source)
+                self.assertIn("reinterpret_cast<typename DeviceKernel::ElementD*>(D.", source)
+
+
 @unittest.skipIf(not cutlass_cppgen.utils.datatypes.is_torch_available(), 'PyTorch must be available to run PyTorch extension tests')
 class PyTorchExtensionTest(unittest.TestCase):
 
@@ -149,6 +187,46 @@ class PyTorchExtensionTest(unittest.TestCase):
         D_ref = (A @ B) * alpha + (beta * C)
         D = mod.run(A, B, C, alpha, beta)
         assert torch.allclose(D, D_ref)
+
+    def test_gemm_mixed_output(self):
+        cc = cutlass_cppgen.device_cc()
+        if cc < 80:
+            self.skipTest("BF16 GEMM requires SM80 or later")
+        torch.manual_seed(1663)
+        cases = [
+            (torch.float16, torch.float32),
+            (torch.bfloat16, torch.float32),
+            (torch.int8, torch.int32),
+        ]
+        if cc >= 89 and hasattr(torch, "float8_e4m3fn"):
+            cases.append((torch.float8_e4m3fn, torch.float32))
+
+        for dtype, output in cases:
+            with self.subTest(dtype=dtype), tempfile.TemporaryDirectory() as tmpdir:
+                plan = cutlass_cppgen.op.Gemm(
+                    element=dtype, element_D=output, element_accumulator=output,
+                    layout=LayoutType.RowMajor,
+                )
+                op = plan.construct()
+                mod = cutlass_cppgen.emit.pytorch(
+                    op, name=f"gemm_{op.A.element.name}", cc=cc, sourcedir=tmpdir, jit=True
+                )
+                self.assertEqual(op.C.element, op.A.element)
+                A, B, C, _ = _initialize(dtype, 128, 256, 64)
+                if output == torch.int32:
+                    ref = (A.cpu().int() @ B.cpu().int()).cuda()
+                else:
+                    ref = A.float() @ B.float()
+
+                for result, expected in [
+                    (mod.run(A, B), ref),
+                    (mod.run(A, B, C, 2.0, -1.0), 2 * ref - C.to(output)),
+                ]:
+                    self.assertEqual(result.dtype, output)
+                    if output == torch.int32:
+                        self.assertTrue(torch.equal(result, expected))
+                    else:
+                        self.assertTrue(torch.allclose(result, expected))
 
     def test_grouped_gemm(self):
         random.seed(2023)
@@ -227,6 +305,26 @@ class PyTorchExtensionTest(unittest.TestCase):
         D_parallel_split_k = mod.run(A, B, C, stride, padding, alpha=alpha, beta=beta, split_k_mode="parallel", split_k_slices=7)
         assert torch.allclose(D, D_parallel_split_k)
 
+
+    def test_conv2d_mixed_output(self):
+        plan = cutlass_cppgen.op.Conv2d(
+            kind="fprop", element=torch.float16, element_D=torch.float32,
+            element_accumulator=torch.float32,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mod = cutlass_cppgen.emit.pytorch(
+                plan.construct(), name="mixed_fprop", cc=plan.cc, sourcedir=tmpdir, jit=True
+            )
+
+        # A nontrivial spatial extent distinguishes channels-last from contiguous NCHW.
+        A, B, C = [
+            torch.randint(-3, 4, size, device="cuda").half().to(memory_format=torch.channels_last)
+            for size in [(1, 16, 6, 6), (16, 16, 3, 3), (1, 16, 4, 4)]
+        ]
+        D = mod.run(A, B, C, padding=(0, 0), beta=1.0)
+        self.assertEqual(D.dtype, torch.float32)
+        self.assertTrue(D.is_contiguous(memory_format=torch.channels_last))
+        self.assertTrue(torch.allclose(D, torch.nn.functional.conv2d(A.float(), B.float()) + C.float()))
 
     def test_conv2d_dgrad(self):
         torch.manual_seed(2023)
