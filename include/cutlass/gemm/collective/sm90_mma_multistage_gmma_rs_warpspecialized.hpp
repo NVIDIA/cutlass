@@ -330,7 +330,7 @@ struct CollectiveMma<
       tBpB(n,0) = get<0>(tBcB(0,n,0)) < get<1>(residue_mnk);  // blk_n coord < residue_n
     }
 
-    // 0-th stage with predication on k to account for residue
+    // 0-th stage with predication on k to account for residue (only in the 0th k_tile, stream-K can start at a later one)
     {
       // LOCK smem_pipe_write for _writing_
       pipeline.producer_acquire(smem_pipe_write);
@@ -340,7 +340,7 @@ struct CollectiveMma<
       Tensor tAgAk = tAgA(_,_,_,*k_tile_iter);
       CUTLASS_PRAGMA_UNROLL
       for (int k = 0; k < size<2>(tAsA); ++k) {
-        if (get<1>(tAcA(0,0,k)) >= -get<2>(residue_mnk)) {      // blk_k coord < residue_k (gA shifted)
+        if (*k_tile_iter != 0 || get<1>(tAcA(0,0,k)) >= -get<2>(residue_mnk)) {      // blk_k coord < residue_k (gA shifted)
           copy_if(gmem_tiled_copy_a, tApA(_,k), tAgAk(_,_,k), tAsA(_,_,k,write_stage));
         }
         else {
@@ -350,7 +350,7 @@ struct CollectiveMma<
       Tensor tBgBk = tBgB(_,_,_,*k_tile_iter);
       CUTLASS_PRAGMA_UNROLL
       for (int k = 0; k < size<2>(tBsB); ++k) {
-        if (get<1>(tBcB(0,0,k)) >= -get<2>(residue_mnk)) {      // blk_k coord < residue_k (gB shifted)
+        if (*k_tile_iter != 0 || get<1>(tBcB(0,0,k)) >= -get<2>(residue_mnk)) {      // blk_k coord < residue_k (gB shifted)
           copy_if(gmem_tiled_copy_b, tBpB(_,k), tBgBk(_,_,k), tBsB(_,_,k,write_stage));
         }
         else {
