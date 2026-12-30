@@ -293,7 +293,7 @@ struct alignas(1) float8_base {
             if (rshift < FP32_NUM_BITS) {
                 mantissa |= (1 << FP32_NUM_MANTISSA_BITS);
 
-                sticky_bit = ((mantissa & ((1 << rshift) - 1)) != 0);
+                sticky_bit = ((mantissa & ((1u << rshift) - 1u)) != 0);
 
                 mantissa = (mantissa >> rshift);
                 u = (uint8_t(mantissa >> (FP32_NUM_MANTISSA_BITS- FP8_NUM_MANTISSA_BITS)) & FP8_MANTISSA_MASK);
