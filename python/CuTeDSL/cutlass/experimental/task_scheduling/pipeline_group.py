@@ -93,6 +93,8 @@ The merge/fork topology is auto-derived from the kind decomposition:
 
 from dataclasses import dataclass, field, replace
 import cutlass.pipeline as pipeline
+from cutlass._mlir.dialects import nvvm as _nvvm
+from cutlass.pipeline.helpers import _tma_mbarrier_scope
 import cutlass.cute as cute
 import cutlass
 from typing import List, Optional, cast
@@ -889,6 +891,43 @@ class PipelineGroup(MemoryResource):
         # access the first member's pipeline via ``group_pipeline``.
         pass
 
+    def _barrier_scope(self, cfg: PipelineConfig, *, full: bool) -> _nvvm.MemScopeKind:
+        # A merged config may use Async as a placeholder. A shared barrier
+        # must cover the union of the actual members' signaling paths.
+        assert self.pipeline_config is not None
+        layout = self.pipeline_config.cta_layout_vmnk
+        if layout is None or cute.size(layout) == 1:
+            return _nvvm.MemScopeKind.CTA
+        if not isinstance(layout, cute.Layout):
+            layout = cute.make_layout(layout)
+        shared = self.mode != (
+            PipelineGroupMode.Merge if full else PipelineGroupMode.Fork
+        )
+        members = [cast(PipelineConfig, m.pipeline_config) for m in self.members]
+        tma_types = (PipelineType.TmaAsync, PipelineType.TmaUmma)
+        for member in members if shared else [cfg]:
+            kind = member.pipeline_type
+            if kind == PipelineType.AsyncAsync:
+                continue
+            if kind in tma_types:
+                if full and member.num_bytes_per_warp_per_cta is not None:
+                    return _nvvm.MemScopeKind.CLUSTER
+                modes = member.mcast_mode_mn
+                if not full and kind == PipelineType.TmaAsync:
+                    # Match _build_member_pipeline: mixed groups release
+                    # locally, otherwise the default signal uses both axes.
+                    if any(c.pipeline_type not in tma_types for c in members):
+                        continue
+                    modes = (1, 1)
+                scope = _tma_mbarrier_scope(
+                    layout, modes, include_peers=kind == PipelineType.TmaUmma
+                )
+                if scope == _nvvm.MemScopeKind.CLUSTER:
+                    return scope
+            elif cute.size(layout, mode=[0]) > 1:
+                return _nvvm.MemScopeKind.CLUSTER
+        return _nvvm.MemScopeKind.CTA
+
     def _make_full_sync_object(
         self,
         cfg: "PipelineConfig",
@@ -930,6 +969,7 @@ class PipelineGroup(MemoryResource):
             cfg.num_stages,
             producer_agent,
             tx_count,
+            scope=self._barrier_scope(cfg, full=True),
             defer_init=defer_init,
         )
 
@@ -1013,6 +1053,7 @@ class PipelineGroup(MemoryResource):
             empty_ptr,
             cfg.num_stages,
             consumer_agent,
+            scope=self._barrier_scope(cfg, full=False),
             defer_init=defer_init,
         )
 

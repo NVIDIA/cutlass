@@ -49,6 +49,7 @@ from cutlass.memory import (
 from cutlass.tensor_utils import LayoutEnum
 from cutlass.cute.nvgpu import cpasync, tcgen05
 import cutlass.pipeline as pipeline
+from cutlass.pipeline.helpers import _tma_mbarrier_scope
 from dataclasses import dataclass
 from cutlass.pipeline import (
     Agent,
@@ -255,11 +256,19 @@ class PipelineTmaCpAsyncUmma(PipelineAsync):
         producer = (PipelineOp.AsyncLoad, cpasync_producer_group)
         consumer = (PipelineOp.TCGen05Mma, consumer_group)
 
+        scope = _tma_mbarrier_scope(cta_layout_vmnk, mcast_mode_mn, include_peers=True)
         sync_object_full = pipeline.PipelineTmaUmma._make_sync_object(
-            barrier_storage.align(min_align=8), num_stages, producer, tx_count
+            barrier_storage.align(min_align=8),
+            num_stages,
+            producer,
+            tx_count,
+            scope=scope,
         )
         sync_object_empty = pipeline.PipelineTmaUmma._make_sync_object(
-            barrier_storage.align(min_align=8) + num_stages, num_stages, consumer
+            barrier_storage.align(min_align=8) + num_stages,
+            num_stages,
+            consumer,
+            scope=scope,
         )
 
         cta_group = (
@@ -396,11 +405,12 @@ class PipelineTmaCpAsyncUmma(PipelineAsync):
         (producer_mask holds the leader rank). In a non-2CTA cluster every CTA
         consumes its own SFA, so the arrive stays on the local barrier.
         """
-        bar = self.sync_object_full.get_barrier(stage_index)
-        if cutlass.const_expr(self.cta_group == cute.nvgpu.tcgen05.CtaGroup.TWO):
-            cute.arch.mbarrier_arrive(bar, self.producer_mask)
-        else:
-            cute.arch.mbarrier_arrive(bar)
+        dst = (
+            self.producer_mask
+            if cutlass.const_expr(self.cta_group == cute.nvgpu.tcgen05.CtaGroup.TWO)
+            else None
+        )
+        self.sync_object_full.arrive_mbarrier(stage_index, dst)
 
 
 class Sm100BlockScaledDenseImplicitGemmFpropKernel:

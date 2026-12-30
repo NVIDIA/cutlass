@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from cutlass._mlir import ir
+from cutlass._mlir.dialects import nvvm as _nvvm
 from cutlass.cutlass_dsl import Boolean, dsl_user_op, if_generate
 import cutlass
 import cutlass.cute as cute
@@ -203,20 +204,26 @@ class TSPipelineUmmaUmma(cutlass_pipeline.PipelineAsync):
         offset_empty = (
             num_stages if storage_offset_empty is None else storage_offset_empty
         )
+        paired = (
+            cta_layout_vmnk is not None and cute.size(cta_layout_vmnk, mode=[0]) > 1
+        )
+        scope = _nvvm.MemScopeKind.CLUSTER if paired else _nvvm.MemScopeKind.CTA
         sync_object_full = cutlass_pipeline.PipelineTmaUmma._make_sync_object(
             barrier_storage.align(min_align=8) + offset_full,
             num_stages,
             (cutlass_pipeline.PipelineOp.TCGen05Mma, producer_group),
+            scope=scope,
             defer_init=defer_init,
         )
         sync_object_empty = cutlass_pipeline.PipelineTmaUmma._make_sync_object(
             barrier_storage.align(min_align=8) + offset_empty,
             num_stages,
             (cutlass_pipeline.PipelineOp.TCGen05Mma, consumer_group),
+            scope=scope,
             defer_init=defer_init,
         )
 
-        if cta_layout_vmnk is None or cute.size(cta_layout_vmnk, mode=[0]) == 1:
+        if not paired:
             producer_mask = None
             consumer_mask = None
         else:
@@ -227,9 +234,9 @@ class TSPipelineUmmaUmma(cutlass_pipeline.PipelineAsync):
             consumer_mask = peer_cta_mask
 
         cta_group = (
-            cute.nvgpu.tcgen05.CtaGroup.ONE
-            if cta_layout_vmnk is None or cute.size(cta_layout_vmnk, mode=[0]) == 1
-            else cute.nvgpu.tcgen05.CtaGroup.TWO
+            cute.nvgpu.tcgen05.CtaGroup.TWO
+            if paired
+            else cute.nvgpu.tcgen05.CtaGroup.ONE
         )
 
         if not defer_sync:
@@ -375,26 +382,32 @@ class TSPipelineAsyncUmma(cutlass_pipeline.PipelineAsyncUmma):
         offset_empty = (
             num_stages if storage_offset_empty is None else storage_offset_empty
         )
+        paired = (
+            cta_layout_vmnk is not None and cute.size(cta_layout_vmnk, mode=[0]) > 1
+        )
+        scope = _nvvm.MemScopeKind.CLUSTER if paired else _nvvm.MemScopeKind.CTA
         sync_object_full = cutlass_pipeline.PipelineTmaUmma._make_sync_object(
             barrier_storage.align(min_align=8) + offset_full,
             num_stages,
             (cutlass_pipeline.PipelineOp.AsyncLoad, producer_group),
+            scope=scope,
             defer_init=defer_init,
         )
         sync_object_empty = cutlass_pipeline.PipelineTmaUmma._make_sync_object(
             barrier_storage.align(min_align=8) + offset_empty,
             num_stages,
             (cutlass_pipeline.PipelineOp.TCGen05Mma, consumer_group),
+            scope=scope,
             defer_init=defer_init,
         )
         cta_group = (
-            cute.nvgpu.tcgen05.CtaGroup.ONE
-            if cta_layout_vmnk is None or cute.size(cta_layout_vmnk, mode=[0]) == 1
-            else cute.nvgpu.tcgen05.CtaGroup.TWO
+            cute.nvgpu.tcgen05.CtaGroup.TWO
+            if paired
+            else cute.nvgpu.tcgen05.CtaGroup.ONE
         )
         consumer_mask = (
             None
-            if cta_layout_vmnk is None or cute.size(cta_layout_vmnk, mode=[0]) == 1
+            if not paired
             else cutlass_pipeline.PipelineAsyncUmma._compute_peer_cta_mask(
                 cta_layout_vmnk,
             )
@@ -436,7 +449,7 @@ class TSPipelineAsyncUmma(cutlass_pipeline.PipelineAsyncUmma):
                 state.index, loc=loc, ip=ip
             ).toint(loc=loc, ip=ip) & cutlass.Int32(0xFEFFFFFF)
             cute.arch.inline_ptx(
-                "mbarrier.arrive.shared::cluster.b64 _, [{$r0}];",
+                "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [{$r0}];",
                 read_only_args=[mbar_addr],
                 loc=loc,
                 ip=ip,

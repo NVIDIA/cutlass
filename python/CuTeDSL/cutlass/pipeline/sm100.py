@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Literal, Optional, cast
 from typing_extensions import Self
 
 from cutlass._mlir import ir
+from cutlass._mlir.dialects import nvvm as _nvvm
 
 import cutlass
 import cutlass.cute as cute
@@ -39,7 +40,7 @@ from cutlass.pipeline import (
     alloc_reserved_mbarrier,
     agent_sync,
 )
-from cutlass.pipeline.helpers import _get_thread_arrive_count
+from cutlass.pipeline.helpers import _get_thread_arrive_count, _tma_mbarrier_scope
 from cutlass.pipeline.profiling import register_barrier
 
 if TYPE_CHECKING:
@@ -71,6 +72,7 @@ class PipelineTmaUmma(PipelineAsync):
         phase: Literal["", "full", "empty"] = "",
         *,
         defer_init: bool = False,
+        scope: Optional[_nvvm.MemScopeKind] = None,
         loc: Optional[ir.Location] = None,
         ip: Optional[ir.InsertionPoint] = None,
     ) -> SyncObject:
@@ -93,6 +95,7 @@ class PipelineTmaUmma(PipelineAsync):
                 tx_count=tx_count,
                 mbarrier_layout=mbarrier_layout,
                 name=full_name,
+                scope=scope,
                 defer_init=defer_init,
                 loc=loc,
                 ip=ip,
@@ -286,6 +289,7 @@ class PipelineTmaUmma(PipelineAsync):
 
         consumer = (consumer_type, thread_consumer_group)
 
+        scope = _tma_mbarrier_scope(cta_layout_vmnk, mcast_mode_mn, include_peers=True)
         sync_object_full = PipelineTmaUmma._make_sync_object(
             barrier_storage.align(min_align=8) + offset_full,
             num_stages,
@@ -293,6 +297,7 @@ class PipelineTmaUmma(PipelineAsync):
             tx_count,
             name=name,
             phase="full",
+            scope=scope,
             defer_init=defer_init,
             loc=loc,
             ip=ip,
@@ -303,6 +308,7 @@ class PipelineTmaUmma(PipelineAsync):
             consumer,
             name=name,
             phase="empty",
+            scope=scope,
             defer_init=defer_init,
             loc=loc,
             ip=ip,
@@ -554,12 +560,16 @@ class PipelineAsyncUmma(PipelineAsync):
         producer = (producer_type, producer_group)
         consumer = (consumer_type, consumer_group)
 
+        # Only the V dimension participates in the paired MMA handoff.
+        cta_v_size = cute.size(cta_layout_vmnk, mode=[0], loc=loc, ip=ip)
+        scope = _nvvm.MemScopeKind.CLUSTER if cta_v_size > 1 else _nvvm.MemScopeKind.CTA
         sync_object_full = PipelineTmaUmma._make_sync_object(
             barrier_storage.align(min_align=8) + offset_full,
             num_stages,
             producer,
             name=name,
             phase="full",
+            scope=scope,
             defer_init=defer_init,
             loc=loc,
             ip=ip,
@@ -570,6 +580,7 @@ class PipelineAsyncUmma(PipelineAsync):
             consumer,
             name=name,
             phase="empty",
+            scope=scope,
             defer_init=defer_init,
             loc=loc,
             ip=ip,
@@ -578,13 +589,12 @@ class PipelineAsyncUmma(PipelineAsync):
         if name:
             register_barrier(name, num_stages, "PipelineAsyncUmma")
 
-        cta_v_size = cute.size(cta_layout_vmnk, mode=[0], loc=loc, ip=ip)
         cta_group = (
             cute.nvgpu.tcgen05.CtaGroup.ONE
-            if cute.size(cta_layout_vmnk, mode=[0], loc=loc, ip=ip) == 1
+            if cta_v_size == 1
             else cute.nvgpu.tcgen05.CtaGroup.TWO
         )
-        if cute.size(cta_layout_vmnk, mode=[0], loc=loc, ip=ip) == 1:
+        if cta_v_size == 1:
             # No mcast mask if we're not using 2CTA tcgen05 MMA
             producer_mask = None
             consumer_mask = None
@@ -744,12 +754,16 @@ class PipelineUmmaAsync(PipelineAsync):
         producer = (producer_type, producer_group)
         consumer = (consumer_type, consumer_group)
 
+        # Only the V dimension participates in the paired MMA handoff.
+        cta_v_size = cute.size(cta_layout_vmnk, mode=[0], loc=loc, ip=ip)
+        scope = _nvvm.MemScopeKind.CLUSTER if cta_v_size > 1 else _nvvm.MemScopeKind.CTA
         sync_object_full = PipelineTmaUmma._make_sync_object(
             barrier_storage.align(min_align=8) + offset_full,
             num_stages,
             producer,
             name=name,
             phase="full",
+            scope=scope,
             defer_init=defer_init,
             loc=loc,
             ip=ip,
@@ -760,6 +774,7 @@ class PipelineUmmaAsync(PipelineAsync):
             consumer,
             name=name,
             phase="empty",
+            scope=scope,
             defer_init=defer_init,
             loc=loc,
             ip=ip,
@@ -776,7 +791,7 @@ class PipelineUmmaAsync(PipelineAsync):
                 cta_layout_vmnk, loc=loc, ip=ip
             )
 
-        if cute.size(cta_layout_vmnk, mode=[0], loc=loc, ip=ip) == 1:
+        if cta_v_size == 1:
             # Set mask to None if not using 2CTA instructions
             consumer_mask = None
         else:
@@ -784,7 +799,7 @@ class PipelineUmmaAsync(PipelineAsync):
 
         cta_group = (
             cute.nvgpu.tcgen05.CtaGroup.ONE
-            if cute.size(cta_layout_vmnk, mode=[0], loc=loc, ip=ip) == 1
+            if cta_v_size == 1
             else cute.nvgpu.tcgen05.CtaGroup.TWO
         )
 
@@ -955,6 +970,11 @@ class PipelineClcFetchAsync(PipelineAsync):
 
         producer = (producer_type, producer_group)
         consumer = (consumer_type, consumer_group)
+        scope = (
+            _nvvm.MemScopeKind.CLUSTER
+            if cute.size(cta_layout_vmnk) > 1
+            else _nvvm.MemScopeKind.CTA
+        )
         sync_object_full = PipelineTmaUmma._make_sync_object(
             barrier_storage.align(min_align=8) + offset_full,
             num_stages,
@@ -962,6 +982,7 @@ class PipelineClcFetchAsync(PipelineAsync):
             tx_count,
             name=name,
             phase="full",
+            scope=scope,
             defer_init=defer_init,
         )
         sync_object_empty = PipelineTmaUmma._make_sync_object(
@@ -970,6 +991,7 @@ class PipelineClcFetchAsync(PipelineAsync):
             consumer,
             name=name,
             phase="empty",
+            scope=scope,
             defer_init=defer_init,
         )
 
@@ -1318,6 +1340,7 @@ class PipelineTmaMultiConsumersAsync(PipelineAsync):
         producer = (producer_type, producer_group)
         consumer = (consumer_type, consumer_group)
 
+        scope = _tma_mbarrier_scope(cta_layout_vmnk, mcast_mode_mn, include_peers=True)
         sync_object_full = PipelineTmaUmma._make_sync_object(
             barrier_storage.align(min_align=8),
             num_stages,
@@ -1326,6 +1349,7 @@ class PipelineTmaMultiConsumersAsync(PipelineAsync):
             mbarrier_layout=full_barrier_layout,
             name=name,
             phase="full",
+            scope=scope if full_barrier_layout == MbarrierLayout.V0 else None,
         )
         sync_object_empty = PipelineTmaUmma._make_sync_object(
             barrier_storage.align(min_align=8) + num_stages,
@@ -1333,6 +1357,7 @@ class PipelineTmaMultiConsumersAsync(PipelineAsync):
             consumer,
             name=name,
             phase="empty",
+            scope=scope,
         )
 
         if name:

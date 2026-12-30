@@ -512,11 +512,21 @@ def mbarrier_wait_conditional(
         yield_out([p], loc=loc, ip=ip)
 
 
+def _mbarrier_wait_scope(scope: _nvvm.MemScopeKind) -> _nvvm.MBarrierScopeKind:
+    # NVVM parity waits use a narrower scope enum than arrivals.
+    if scope == _nvvm.MemScopeKind.CTA:
+        return _nvvm.MBarrierScopeKind.CTA
+    if scope == _nvvm.MemScopeKind.CLUSTER:
+        return _nvvm.MBarrierScopeKind.CLUSTER
+    raise ValueError("mbarrier wait scope must be CTA or CLUSTER")
+
+
 @dsl_user_op
 def mbarrier_wait(
     mbar_ptr: Pointer,
     phase: Int,
     *,
+    scope: _nvvm.MemScopeKind = _nvvm.MemScopeKind.CTA,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> None:
@@ -527,20 +537,29 @@ def mbarrier_wait(
     :type mbar_ptr:  Pointer
     :param phase:    The phase to wait for (either 0 or 1)
     :type phase:     Int
+    :param scope:    Acquire scope. Use CLUSTER for arrivals from peer CTAs.
+                     The barrier itself must reside in the waiting CTA's SMEM.
     """
     BaseDSL._get_dsl().check_arch(lambda arch: arch >= base_dsl.Arch.sm_90)
 
     timeout_ns = 10_000_000
 
-    # Using intrinsics is recommended by NVVM compiler for production; the prep
-    # pass expands this to an explicit retry loop over nvvm.mbarrier.try_wait.
-    _nvvm.mbarrier_try_wait_parity(
-        mbar_ptr.to_llvm_ptr(loc=loc, ip=ip),
-        Int32(phase).ir_value(loc=loc, ip=ip),
-        Int32(timeout_ns).ir_value(loc=loc, ip=ip),
-        loc=loc,
-        ip=ip,
-    )
+    addr = mbar_ptr.to_llvm_ptr(loc=loc, ip=ip)
+    parity = Int32(phase).ir_value(loc=loc, ip=ip)
+    ticks = Int32(timeout_ns).ir_value(loc=loc, ip=ip)
+
+    # The blocking intrinsic has implicit CTA scope. Keep its optimized retry
+    # loop for local barriers. A scoped try_wait may time out, so retry it.
+    if scope == _nvvm.MemScopeKind.CTA:
+        _nvvm.mbarrier_try_wait_parity(addr, parity, ticks, loc=loc, ip=ip)
+        return
+
+    wait_scope = _mbarrier_wait_scope(scope)
+    with while_generate([Boolean(False)], lambda done: done == False, loc=loc, ip=ip):
+        done = _nvvm.mbarrier_try_wait_parity_timelimit(
+            addr, parity, ticks, scope=wait_scope, loc=loc
+        )
+        yield_out([Boolean(done)], loc=loc)
 
 
 @dsl_user_op
@@ -548,6 +567,7 @@ def mbarrier_try_wait(
     mbar_ptr: Pointer,
     phase: Int,
     *,
+    scope: _nvvm.MemScopeKind = _nvvm.MemScopeKind.CTA,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> Boolean:
@@ -560,6 +580,8 @@ def mbarrier_try_wait(
     :type mbar_ptr:  Pointer
     :param phase:    The phase to wait for (either 0 or 1)
     :type phase:     Int
+    :param scope:    Acquire scope. Use CLUSTER for arrivals from peer CTAs.
+                     The barrier itself must reside in the waiting CTA's SMEM.
     :return:         A boolean value indicating whether the wait operation was successful
     :rtype:          Boolean
     """
@@ -570,6 +592,7 @@ def mbarrier_try_wait(
             mbar_ptr.to_llvm_ptr(loc=loc, ip=ip),
             Int32(phase).ir_value(loc=loc, ip=ip),
             _nvvm.MBarrierWaitKind.TRY,
+            scope=_mbarrier_wait_scope(scope),
             loc=loc,
             ip=ip,
         )
@@ -581,6 +604,7 @@ def mbarrier_test_wait(
     mbar_ptr: Pointer,
     phase: Int,
     *,
+    scope: _nvvm.MemScopeKind = _nvvm.MemScopeKind.CTA,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> Boolean:
@@ -591,6 +615,8 @@ def mbarrier_test_wait(
     :type mbar_ptr:  Pointer
     :param phase:    The phase to wait for (either 0 or 1)
     :type phase:     Int
+    :param scope:    Acquire scope. Use CLUSTER for arrivals from peer CTAs.
+                     The barrier itself must reside in the waiting CTA's SMEM.
     :return:         A boolean value indicating whether the wait operation was successful
     :rtype:          Boolean
     """
@@ -601,6 +627,7 @@ def mbarrier_test_wait(
             mbar_ptr.to_llvm_ptr(loc=loc, ip=ip),
             Int32(phase).ir_value(loc=loc, ip=ip),
             _nvvm.MBarrierWaitKind.TEST,
+            scope=_mbarrier_wait_scope(scope),
             loc=loc,
             ip=ip,
         )
@@ -613,6 +640,7 @@ def mbarrier_conditional_try_wait(
     mbar_ptr: Pointer,
     phase: Int,
     *,
+    scope: _nvvm.MemScopeKind = _nvvm.MemScopeKind.CTA,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> Boolean:
@@ -625,13 +653,15 @@ def mbarrier_conditional_try_wait(
     :type mbar_ptr:  Pointer
     :param phase:    The phase to wait for (either 0 or 1)
     :type phase:     Int
+    :param scope:    Acquire scope. Use CLUSTER for arrivals from peer CTAs.
+                     The barrier itself must reside in the waiting CTA's SMEM.
     :return:         A boolean value indicating whether the wait operation was successful
     :rtype:          Boolean
     """
     BaseDSL._get_dsl().check_arch(lambda arch: arch >= base_dsl.Arch.sm_90)
     return if_generate(  # type: ignore[return-value]
         cond,
-        lambda: mbarrier_try_wait(mbar_ptr, phase, loc=loc, ip=ip),
+        lambda: mbarrier_try_wait(mbar_ptr, phase, scope=scope, loc=loc),
         lambda: Boolean(True).ir_value(loc=loc, ip=ip),
         None,
         [Boolean],

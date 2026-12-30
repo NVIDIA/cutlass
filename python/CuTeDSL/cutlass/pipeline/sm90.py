@@ -14,6 +14,7 @@ from typing import Any, Literal, Optional, cast
 
 import cutlass.cute as cute
 from cutlass._mlir import ir
+from cutlass._mlir.dialects import nvvm as _nvvm
 from cutlass.cute.arch.constants import (
     WARP_SIZE,
 )
@@ -33,7 +34,7 @@ from cutlass.pipeline import (
     make_pipeline_state,
     agent_sync,
 )
-from cutlass.pipeline.helpers import _get_thread_arrive_count
+from cutlass.pipeline.helpers import _get_thread_arrive_count, _tma_mbarrier_scope
 from cutlass.pipeline.profiling import register_barrier
 
 ##############################################################################
@@ -138,6 +139,7 @@ class PipelineAsync:
         name: str = "",
         phase: Literal["", "full", "empty"] = "",
         defer_init: bool = False,
+        scope: Optional[_nvvm.MemScopeKind] = None,
     ) -> SyncObject:
         """
         Returns a SyncObject corresponding to an agent's PipelineOp.
@@ -155,6 +157,7 @@ class PipelineAsync:
                 agent=agent,
                 tx_count=tx_count,
                 name=full_name,
+                scope=scope,
                 defer_init=defer_init,
             )
         elif agent[0] is PipelineOp.TmaStore:
@@ -231,6 +234,7 @@ class PipelineAsync:
             producer,
             name=name,
             phase="full",
+            scope=_nvvm.MemScopeKind.CLUSTER if producer_mask is not None else None,
             defer_init=defer_init,
         )
         sync_object_empty = PipelineAsync._make_sync_object(
@@ -239,6 +243,7 @@ class PipelineAsync:
             consumer,
             name=name,
             phase="empty",
+            scope=_nvvm.MemScopeKind.CLUSTER if consumer_mask is not None else None,
             defer_init=defer_init,
         )
 
@@ -466,6 +471,7 @@ class PipelineCpAsync(PipelineAsync):
             consumer,
             name=name,
             phase="empty",
+            scope=_nvvm.MemScopeKind.CLUSTER if consumer_mask is not None else None,
         )
 
         if name:
@@ -675,6 +681,7 @@ class PipelineTmaAsync(PipelineAsync):
         producer = (producer_type, thread_producer_group)
         consumer = (consumer_type, thread_consumer_group)
 
+        scope = _tma_mbarrier_scope(cta_layout_vmnk, mcast_mode_mn)
         sync_object_full = PipelineAsync._make_sync_object(
             barrier_storage.align(min_align=8) + offset_full,
             num_stages,
@@ -682,6 +689,7 @@ class PipelineTmaAsync(PipelineAsync):
             tx_count,
             name=name,
             phase="full",
+            scope=scope,
             defer_init=defer_init,
         )
         sync_object_empty = PipelineAsync._make_sync_object(
@@ -690,6 +698,7 @@ class PipelineTmaAsync(PipelineAsync):
             consumer,
             name=name,
             phase="empty",
+            scope=scope,
             defer_init=defer_init,
         )
 
