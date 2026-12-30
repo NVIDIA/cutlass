@@ -288,7 +288,7 @@ private:
 
   Index stride_;
 
-  Index batch_stride_;
+  LongIndex batch_stride_;
   
 public:
   //
@@ -303,7 +303,7 @@ public:
     D3_ = extent.column();
 
     stride_ = stride * D1;
-    batch_stride_ = D2 * stride_;
+    batch_stride_ = LongIndex(D2) * stride_;
   }
 
   /// Constructor
@@ -327,7 +327,7 @@ public:
     Index pbatch = i;
     MatrixCoord pcoord{k, l + j * D3_};
 
-    return pbatch * LongIndex(batch_stride_) + pcoord.row() * LongIndex(stride_) + pcoord.column();
+    return pbatch * batch_stride_ + pcoord.row() * LongIndex(stride_) + pcoord.column();
   }
 
   /// Computes the offset after Permute Op in logical elements
@@ -348,7 +348,7 @@ private:
 
   Index stride_;
 
-  Index batch_stride_;
+  LongIndex batch_stride_;
   
 public:
   //
@@ -366,7 +366,7 @@ public:
 
     stride_ = stride / D1;
 
-    batch_stride_ = D2 * stride_;
+    batch_stride_ = LongIndex(D2) * stride_;
   }
 
   /// Constructor
@@ -391,7 +391,7 @@ public:
     Index pbatch = j + i * D1;
     MatrixCoord pcoord{k, l};
 
-    return pbatch * LongIndex(batch_stride_) + pcoord.row() * LongIndex(stride_) + pcoord.column();
+    return pbatch * batch_stride_ + pcoord.row() * LongIndex(stride_) + pcoord.column();
   }
 
   /// Computes the offset after Permute Op in logical elements
@@ -424,7 +424,7 @@ private:
 
   Index stride_;
 
-  Index batch_stride_;
+  LongIndex batch_stride_;
   
 public:
   //
@@ -439,7 +439,7 @@ public:
     Index D3 = extent.column();
 
     stride_ = stride * D1;
-    batch_stride_ = stride_ * D3;
+    batch_stride_ = LongIndex(stride_) * D3;
   }
 
   /// Constructor
@@ -462,7 +462,7 @@ public:
     Index pbatch = i;
     MatrixCoord pcoord{k + j * D2_, l};
 
-    return pbatch * LongIndex(batch_stride_) + pcoord.row() + pcoord.column() * LongIndex(stride_);
+    return pbatch * batch_stride_ + pcoord.row() + pcoord.column() * LongIndex(stride_);
   }
 
   /// Computes the offset after Permute Op in logical elements
@@ -483,7 +483,7 @@ private:
 
   Index stride_;
 
-  Index batch_stride_;
+  LongIndex batch_stride_;
   
 public:
   //
@@ -500,7 +500,7 @@ public:
     Index D3 = extent.column();
 
     stride_ = stride / D1;
-    batch_stride_ = stride_ * D3;
+    batch_stride_ = LongIndex(stride_) * D3;
   }
 
   /// Constructor
@@ -523,7 +523,7 @@ public:
     Index pbatch = i * D1 + j;
     MatrixCoord pcoord{k, l};
 
-    return pbatch * LongIndex(batch_stride_) + pcoord.row() + pcoord.column() * LongIndex(stride_);
+    return pbatch * batch_stride_ + pcoord.row() + pcoord.column() * LongIndex(stride_);
   }
 
   /// Computes the offset after Permute Op in logical elements
