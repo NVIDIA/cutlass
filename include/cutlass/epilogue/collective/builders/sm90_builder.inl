@@ -285,17 +285,12 @@ template <
   class ElementCompute,
   class ElementC_,
   class GmemLayoutTagC_,
-  int AlignmentC,
   class ElementD_,
   class GmemLayoutTagD,
-  int AlignmentD,
   class FusionOpOrCallbacks,
   class DispatchPolicy
 >
 struct Sm90TmaBuilderImpl {
-  // C/D should meet TMA alignment requirement if not void
-  static_assert(detail::is_aligned<ElementC_, AlignmentC, ElementD_, AlignmentD>(),
-                "C/D Should meet TMA alignment requirement\n");
   // Passing void D disables destination store + smem allocation
   using ElementD = cute::conditional_t<cute::is_void_v<ElementD_>,
                      fusion::get_element_aux_t<FusionOpOrCallbacks>, ElementD_>;
@@ -364,6 +359,100 @@ struct Sm90TmaBuilderImpl {
       CopyAtomC,
       CopyOpR2R
     >;
+};
+
+///////////////////////////////////////////////////////////////////////////////
+// Preserve the original host API, including the types of the stride arguments.
+// The device collective sees both the problem and the C/D strides in (N,M) order.
+template<class Original, class Transposed>
+struct Sm90SwapABEpilogue : Transposed {
+  using Transposed::Transposed;
+  using Arguments = typename Original::Arguments;
+  using StrideC = typename Original::StrideC;
+  using StrideD = typename Original::StrideD;
+
+  template<class ProblemShape>
+  static auto
+  to_underlying_arguments(ProblemShape const& shape, Arguments const& args, void* workspace) {
+    auto [m, n, k, l] = cute::append<4>(shape, 1);
+    return Transposed::to_underlying_arguments(
+      cute::make_shape(n, m, k, l),
+      {args.thread, args.ptr_C, get_epilogue_stride<gemm::EpilogueTransposed>(args.dC),
+                    args.ptr_D, get_epilogue_stride<gemm::EpilogueTransposed>(args.dD)},
+      workspace);
+  }
+
+  template<class ProblemShape>
+  static bool
+  can_implement(ProblemShape const& shape, Arguments const& args) {
+    return Original::can_implement(shape, args);
+  }
+
+  template<class ProblemShape>
+  static size_t
+  get_workspace_size(ProblemShape const& shape, Arguments const& args) {
+    return Original::get_workspace_size(shape, args);
+  }
+
+  template<class ProblemShape>
+  static cutlass::Status
+  initialize_workspace(ProblemShape const& shape, Arguments const& args, void* workspace,
+                       cudaStream_t stream, CudaHostAdapter* adapter = nullptr) {
+    return Original::initialize_workspace(shape, args, workspace, stream, adapter);
+  }
+};
+
+template<class Stride>
+using Sm90SwappedStride = decltype(get_epilogue_stride<gemm::EpilogueTransposed>(Stride{}));
+
+template<class C, class SC, class SD, class Op>
+struct Sm90Epilogue<Sm90TmaWarpSpecializedAdapter<
+    DefaultEpilogue<C, SC, SD, Op, gemm::EpilogueDefault>>, true> {
+  template<class X, class Y>
+  using Epilogue = Sm90TmaWarpSpecializedAdapter<
+    DefaultEpilogue<C, X, Y, Op, gemm::EpilogueDefault>>;
+  using type = Sm90SwapABEpilogue<Epilogue<SC, SD>,
+    Epilogue<Sm90SwappedStride<SC>, Sm90SwappedStride<SD>>>;
+};
+
+// The deprecated bias builder returns a derived collective with row-specific coordinates.
+template<int StagesC, int StagesD, int Fragment, class... Args>
+struct Sm90Epilogue<Sm90EpilogueTmaWarpSpecializedBiasElementwise<
+    StagesC, StagesD, Fragment, Args...>, true> {
+  static_assert(cutlass::detail::dependent_false<Args...>,
+                "The deprecated bias epilogue does not support SM90 FP32/TF32 SwapAB.");
+};
+
+// Only scalar linear combinations and elementwise activations are invariant
+// under an M/N swap. Row/column broadcasts and auxiliary tensors need their
+// own layout handling; never silently reuse them in transposed coordinates.
+template<class Op>
+constexpr bool sm90_swap_ab_elementwise_v = false;
+
+template<class D, class Compute, class C, class Scalar, FloatRoundStyle Round>
+constexpr bool sm90_swap_ab_elementwise_v<
+    fusion::LinearCombination<D, Compute, C, Scalar, Round>> = true;
+
+template<template<class> class Act, class D, class Compute, class C, class Scalar, FloatRoundStyle Round>
+constexpr bool sm90_swap_ab_elementwise_v<
+    fusion::LinCombEltAct<Act, D, Compute, C, Scalar, Round>> = true;
+
+// Rebuild the shared-memory layouts and copy atoms for transposed TMA descriptors.
+template<int StagesC, int StagesD, int Fragment, bool Reuse, bool Delay,
+         class Tile, class EpiTile, class C, class SC, class D, class SD,
+         class Callbacks, class... Copies>
+struct Sm90Epilogue<CollectiveEpilogue<
+    Sm90TmaWarpSpecialized<StagesC, StagesD, Fragment, Reuse, Delay>,
+    Tile, EpiTile, C, SC, D, SD, Callbacks, Copies...>, true> {
+  using Policy = Sm90TmaWarpSpecialized<StagesC, StagesD, Fragment, Reuse, Delay>;
+  using Traits = fusion::FusionCallbacksTraits<Callbacks>;
+  static_assert(sm90_swap_ab_elementwise_v<typename Traits::Operation>,
+                "SM90 FP32/TF32 SwapAB requires a transpose-compatible TMA epilogue.");
+  using Compute = typename Traits::ElementCompute;
+  using Original = CollectiveEpilogue<Policy, Tile, EpiTile, C, SC, D, SD, Callbacks, Copies...>;
+  using Transposed = typename Sm90TmaBuilderImpl<Tile, EpiTile, float, Compute,
+    C, Sm90SwappedStride<SC>, D, Sm90SwappedStride<SD>, Callbacks, Policy>::CollectiveOp;
+  using type = Sm90SwapABEpilogue<Original, Transposed>;
 };
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -553,6 +642,8 @@ struct CollectiveBuilder<
                       cute::is_same_v<Schedule, TmaWarpSpecializedCooperative> ||
                       detail::sm90_is_ptr_array_tma_v<Schedule>>> {
 private:
+  static_assert(detail::is_aligned<ElementC, AlignmentC, ElementD_, AlignmentD>(),
+                "C/D Should meet TMA alignment requirement\n");
   using ElementD = cute::conditional_t<cute::is_void_v<ElementD_>,
                      fusion::get_element_aux_t<FusionOperation>, ElementD_>;
   using EpilogueTile_MN =
@@ -569,10 +660,8 @@ public:
       ElementCompute,
       ElementC,
       GmemLayoutTagC,
-      AlignmentC,
       ElementD_,
       GmemLayoutTagD,
-      AlignmentD,
       FusionOperation,
       DispatchPolicy
     >::CollectiveOp;

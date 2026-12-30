@@ -303,6 +303,7 @@ cutlass_test_unit_gemm_device_add_executable(
   sm90_gemm_f8_f8_f32_tensor_op_fp32.cu
   sm90_gemm_f8_f8_bf16_tensor_op_fp32.cu
   sm90_gemm_f8_f8_f8_tensor_op_fp32.cu
+  sm90_gemm_swap_ab_auto.cu
 )
 
 cutlass_test_unit_gemm_device_add_executable(
