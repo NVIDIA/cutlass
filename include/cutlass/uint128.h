@@ -107,8 +107,10 @@ uint64_t udiv128(uint64_t high, uint64_t low, uint64_t divisor, uint64_t *remain
     else {
       r = ((low >> i) & bit);
     }
+    // Preserve the carry from the shift; the mathematical remainder may be 65 bits.
+    uint64_t remainder_carry = remainder >> 63;
     remainder = (remainder << 1) | r;
-    if (remainder >= divisor) {
+    if (remainder_carry || remainder >= divisor) {
       remainder -= divisor;
       quotient |= (bit << i);
     }
