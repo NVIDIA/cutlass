@@ -38,8 +38,25 @@ from math import ceil
 import unittest
 
 import cutlass_cppgen
-import cutlass_cppgen.utils.datatypes as datatypes
+from cutlass_cppgen.backend.epilogue import LinearCombination
+from cutlass_cppgen.backend.gemm_operation import GemmOperationUniversal
+from cutlass_cppgen.backend.library import (
+    MathInstruction,
+    TensorDescription,
+    TileDescription,
+)
 from cutlass_cppgen.backend.utils.device import device_cc
+from cutlass_cppgen.utils import check
+import cutlass_cppgen.utils.datatypes as datatypes
+from cutlass_library import (
+    DataType,
+    EpilogueScheduleType,
+    KernelScheduleType,
+    LayoutType,
+    MathOperation,
+    OpcodeClass,
+    OperationKind,
+)
 from utils import ExpectException
 
 
@@ -348,6 +365,152 @@ class GemmErrorTests(unittest.TestCase):
             if code_str in ops:
                 conflicting_td = ops[code_str]
                 assert False, f'Multiple tile descriptions emitted {code_str}\nTile descriptions are:\n{td}\n{conflicting_td}'
+
+
+class GemmClusterTileShapeTests(unittest.TestCase):
+    """
+    Tests multi-CTA cluster tile emission and shared memory sizing on SM90 vs SM100.
+    """
+
+    def _make_sm90_td(self, tile_shape, cluster_shape, stages=0):
+        mi = MathInstruction(
+            [0, 0, 0],
+            DataType.f16,
+            DataType.f16,
+            DataType.f32,
+            OpcodeClass.TensorOp,
+            MathOperation.multiply_add,
+        )
+        return TileDescription(
+            threadblock_shape=tile_shape,
+            stages=stages,
+            warp_count=[4, 1, 1],
+            math_instruction=mi,
+            cluster_shape=cluster_shape,
+            kernel_schedule=KernelScheduleType.TmaWarpSpecializedCooperative,
+            epilogue_schedule=EpilogueScheduleType.TmaWarpSpecializedCooperative,
+        )
+
+    def test_sm90_emit_preserves_cta_tile_shape_for_multicta_cluster(self):
+        td = self._make_sm90_td([128, 128, 64], [2, 1, 1])
+        op = GemmOperationUniversal(
+            arch=90,
+            tile_description=td,
+            A=TensorDescription(DataType.f16, LayoutType.RowMajor, 8),
+            B=TensorDescription(DataType.f16, LayoutType.ColumnMajor, 8),
+            C=TensorDescription(DataType.f16, LayoutType.RowMajor, 8),
+            epilogue_functor=LinearCombination(
+                DataType.f16, 8, DataType.f32, DataType.f32
+            ),
+        )
+        emitted = op.rt_module.emit()
+        self.assertIn("cute::Shape<cute::_128, cute::_128, cute::_64>", emitted)
+        self.assertNotIn("cute::Shape<cute::_64, cute::_128, cute::_64>", emitted)
+        self.assertIn("cute::Shape<cute::_2,cute::_1,cute::_1>", emitted)
+
+    def test_sm90_smem_usage_not_divided_by_cluster_shape(self):
+        td = self._make_sm90_td([128, 128, 64], [2, 2, 1], stages=8)
+        expected_per_stage = (16 * 128 * 64 // 8) + (16 * 64 * 128 // 8) + 32
+        self.assertEqual(
+            check.calculate_smem_usage_per_stage(td, OperationKind.Gemm),
+            expected_per_stage,
+        )
+        self.assertEqual(
+            check.calculate_smem_usage_per_stage(td, OperationKind.Gemm, cc=90),
+            expected_per_stage,
+        )
+        op = GemmOperationUniversal(
+            arch=90,
+            tile_description=td,
+            A=TensorDescription(DataType.f16, LayoutType.RowMajor, 8),
+            B=TensorDescription(DataType.f16, LayoutType.ColumnMajor, 8),
+            C=TensorDescription(DataType.f16, LayoutType.RowMajor, 8),
+            epilogue_functor=LinearCombination(
+                DataType.f16, 8, DataType.f32, DataType.f32
+            ),
+        )
+        self.assertEqual(check.calculate_smem_usage(op), expected_per_stage * 8)
+        valid, _ = check.valid_stage_count(90, 90, td, verbose=False)
+        self.assertFalse(valid)
+
+    def test_sm100_emit_and_smem_still_use_blackwell_shape(self):
+        mi_2sm = MathInstruction(
+            [256, 128, 16],
+            DataType.f16,
+            DataType.f16,
+            DataType.f32,
+            OpcodeClass.TensorOp,
+            MathOperation.multiply_add,
+        )
+        td_2sm = TileDescription(
+            threadblock_shape=[256, 256, 64],
+            stages=0,
+            warp_count=[4, 1, 1],
+            math_instruction=mi_2sm,
+            cluster_shape=[2, 2, 1],
+            kernel_schedule=KernelScheduleType.TmaWarpSpecialized2SmSm100,
+            epilogue_schedule=EpilogueScheduleType.TmaWarpSpecialized2Sm,
+        )
+        op_2sm = GemmOperationUniversal(
+            arch=100,
+            tile_description=td_2sm,
+            A=TensorDescription(DataType.f16, LayoutType.RowMajor, 8),
+            B=TensorDescription(DataType.f16, LayoutType.ColumnMajor, 8),
+            C=TensorDescription(DataType.f16, LayoutType.RowMajor, 8),
+            epilogue_functor=LinearCombination(
+                DataType.f16, 8, DataType.f32, DataType.f32
+            ),
+        )
+        emitted_2sm = op_2sm.rt_module.emit()
+        self.assertIn("cute::Shape<cute::_256, cute::_128, cute::_64>", emitted_2sm)
+        expected_2sm_per_stage = (16 * 128 * 64 // 8) + (16 * 64 * 128 // 8) + 32
+        self.assertEqual(
+            check.calculate_smem_usage_per_stage(td_2sm, OperationKind.Gemm),
+            expected_2sm_per_stage,
+        )
+        self.assertEqual(
+            check.calculate_smem_usage_per_stage(td_2sm, OperationKind.Gemm, cc=100),
+            expected_2sm_per_stage,
+        )
+
+        mi_1sm = MathInstruction(
+            [128, 256, 16],
+            DataType.f16,
+            DataType.f16,
+            DataType.f32,
+            OpcodeClass.TensorOp,
+            MathOperation.multiply_add,
+        )
+        td_1sm = TileDescription(
+            threadblock_shape=[512, 1024, 64],
+            stages=0,
+            warp_count=[4, 1, 1],
+            math_instruction=mi_1sm,
+            cluster_shape=[4, 4, 1],
+            kernel_schedule=KernelScheduleType.TmaWarpSpecialized1SmSm100,
+            epilogue_schedule=EpilogueScheduleType.TmaWarpSpecialized1Sm,
+        )
+        op_1sm = GemmOperationUniversal(
+            arch=100,
+            tile_description=td_1sm,
+            A=TensorDescription(DataType.f16, LayoutType.RowMajor, 8),
+            B=TensorDescription(DataType.f16, LayoutType.ColumnMajor, 8),
+            C=TensorDescription(DataType.f16, LayoutType.RowMajor, 8),
+            epilogue_functor=LinearCombination(
+                DataType.f16, 8, DataType.f32, DataType.f32
+            ),
+        )
+        emitted_1sm = op_1sm.rt_module.emit()
+        self.assertIn("cute::Shape<cute::_128, cute::_256, cute::_64>", emitted_1sm)
+        expected_1sm_per_stage = (16 * 128 * 64 // 8) + (16 * 64 * 256 // 8) + 32
+        self.assertEqual(
+            check.calculate_smem_usage_per_stage(td_1sm, OperationKind.Gemm),
+            expected_1sm_per_stage,
+        )
+        self.assertEqual(
+            check.calculate_smem_usage_per_stage(td_1sm, OperationKind.Gemm, cc=100),
+            expected_1sm_per_stage,
+        )
 
 
 if __name__ == '__main__':

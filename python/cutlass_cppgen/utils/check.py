@@ -42,7 +42,7 @@ import cutlass_cppgen
 from cutlass_cppgen.backend.library import TileDescription
 
 
-def calculate_smem_usage_per_stage(td: TileDescription, operation_kind: OperationKind) -> int:
+def calculate_smem_usage_per_stage(td: TileDescription, operation_kind: OperationKind, cc: int = None) -> int:
     """
     Returns the amount of shared memory in bytes consumed in a single stage of a kernel.
 
@@ -50,13 +50,26 @@ def calculate_smem_usage_per_stage(td: TileDescription, operation_kind: Operatio
     :type td: TileDescription
     :param operation_kind: identifier for the type of operation being performed
     :type operation_kind: cutlass_library.OperationKind
+    :param cc: compute capability targeted by the kernel (optional)
+    :type cc: int
 
     :return: number of bytes of shared memory consumed by a single stage
     :rtype: int
     """
-    m, n, k = td.blackwell_threadblock_shape
-    if td.is_2sm:
-        m //= 2
+    is_blackwell = (
+        cc in [100, 101, 103]
+        if cc is not None
+        else (
+            td.kernel_schedule is not None
+            and ("1sm" in KernelScheduleSuffixes[td.kernel_schedule] or "2sm" in KernelScheduleSuffixes[td.kernel_schedule])
+        )
+    )
+    if is_blackwell:
+        m, n, k = td.blackwell_threadblock_shape
+        if td.is_2sm:
+            m //= 2
+    else:
+        m, n, k = td.threadblock_shape
 
     if operation_kind == OperationKind.Gemm:
         stage_barrier_bytes = 32
@@ -76,7 +89,7 @@ def calculate_smem_usage(operation) -> int:
     :return: number of bytes of shared memory consumed by the operation
     :return: int
     """
-    _per_stage = calculate_smem_usage_per_stage(operation.tile_description, operation.operation_kind)
+    _per_stage = calculate_smem_usage_per_stage(operation.tile_description, operation.operation_kind, cc=operation.arch)
     return _per_stage * operation.tile_description.stages
 
 
@@ -131,7 +144,7 @@ def valid_stage_count(
     # only catches cases in which the mainloop exceeds the device's shared memory capacity.
     # This is not a concern for CUTLASS 2.x kernels, for which the shared memory of the
     # mainloop and epilogue is shared.
-    smem_per_stage = calculate_smem_usage_per_stage(td, OperationKind.Gemm)
+    smem_per_stage = calculate_smem_usage_per_stage(td, OperationKind.Gemm, cc=kernel_cc)
     smem_usage_mainloop = (smem_per_stage * td.stages)
     smem_arch = SharedMemPerCC[cc] << 10
     if smem_usage_mainloop > smem_arch:
