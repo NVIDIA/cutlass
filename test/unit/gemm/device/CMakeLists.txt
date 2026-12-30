@@ -311,6 +311,8 @@ cutlass_test_unit_gemm_device_add_executable(
   sm90_gemm_stream_k_scheduler.cu
   sm90_gemm_f16_f16_f16_tensor_op_f32_cooperative_stream_k.cu
   sm90_gemm_f8_f8_f32_tensor_op_f32_cooperative_stream_k.cu
+  sm90_gemm_universal_3x_batch_count.cu
+  EXTRA_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/../../../../tools/library/include
 )
 
 # Alignment tests
