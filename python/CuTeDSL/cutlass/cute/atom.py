@@ -1438,6 +1438,52 @@ def make_tiled_copy_C_atom(
     return _make_tiled_copy(atom, layout_tv, tiler_mn, loc=loc, ip=ip)
 
 
+def _validate_universal_copy_width(
+    atom: CopyAtom,
+    src: Tensor,
+    dst: Tensor,
+    *,
+    loc: Optional[ir.Location],
+    ip: Optional[ir.InsertionPoint],
+) -> None:
+    from .nvgpu.common import CopyUniversalOp
+
+    if not isinstance(atom.op, CopyUniversalOp):
+        return
+    # Limit this check to nested V-modes of single-mode atom calls.
+    if not any(
+        isinstance(shape, tuple) and len(shape) == 1 and isinstance(shape[0], tuple)
+        for shape in (src.shape, dst.shape)
+    ):
+        return
+    tv = atom.layout_src_tv
+    # An automatic atom has a zero value stride and no requested width.
+    if tv.stride == (0, 0):
+        return
+    # The internal atom type can differ from the operand element type.
+    bits = size(tv, mode=[1], loc=loc, ip=ip) * atom.value_type.width
+    values = bits // src.element_type.width
+    if values <= 1:
+        return
+
+    for name, tensor in (("src", src), ("dst", dst)):
+        if not _cute_ir.LayoutType.isinstance(tensor.layout.type):
+            continue
+        # Coalesce adjacent contiguous submodes before checking vector boundaries.
+        leading = coalesce(tensor.layout, loc=loc, ip=ip)[0]
+        stride, extent = leading.stride, leading.shape
+        if (
+            not isinstance(stride, int)
+            or stride != 1
+            or not isinstance(extent, int)
+            or extent % values != 0
+        ):
+            raise ValueError(
+                f"`copy_atom_call` cannot vectorize {name} to {values} elements: "
+                f"expected contiguous groups of {values} in {tensor.layout}"
+            )
+
+
 def _normalize_variadic_tensor_operand(
     x: Union["Tensor", List["Tensor"], Tuple["Tensor", ...]], name: str
 ) -> List["Tensor"]:
@@ -1511,6 +1557,8 @@ def copy_atom_call(
     :type ip: Any, optional
     :param kwargs: Additional copy atom specific arguments
     :type kwargs: Dict[str, Any]
+    :raises ValueError: If an explicit universal vector width requires noncontiguous
+        elements or cannot be proven contiguous for a nested V-mode with a plain layout
     :raises TypeError: If source and destination element type bit widths differ
     :return: None
     :rtype: None
@@ -1550,6 +1598,10 @@ def copy_atom_call(
             raise TypeError(
                 "`copy_atom_call` currently only supports equal source and destination "
                 "element type bit width"
+            )
+        if len(src_list) == len(dst_list) == 1:
+            _validate_universal_copy_width(
+                atom, src_list[0], dst_list[0], loc=loc, ip=ip
             )
 
     if rank(src_list[0], mode=[0]) > 2 or rank(dst_list[0], mode=[0]) > 2:
