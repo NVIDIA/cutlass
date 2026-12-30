@@ -1005,6 +1005,23 @@ CUTE_DEVICE static void fence_view_async_tmem_store() {
 #endif
 }
 
+// Orders the executing thread's prior asynchronous tcgen05 operations before its subsequent tcgen05 operations
+// and execution ordering operations (PTX ISA tcgen05.fence::before_thread_sync). Needed, e.g., before a tcgen05.cp
+// that overwrites Tensor Memory which earlier tcgen05.mma operations of the same thread read: tcgen05.mma ->
+// tcgen05.cp is not one of the ISA's pipelined pairs.
+CUTE_DEVICE static void fence_tcgen05_before_thread_sync() {
+#if defined(CUTLASS_ARCH_TCGEN_ENABLED)
+  asm volatile (
+    "{\n\t"
+    "tcgen05.fence::before_thread_sync; \n"
+    "}"
+    ::
+    : "memory");
+#else
+    CUTLASS_NOT_IMPLEMENTED();
+#endif
+}
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 // ClusterTransactionBarrier with V1 mbarrier layout, and primary/conditional wait phases.

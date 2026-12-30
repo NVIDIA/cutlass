@@ -1015,6 +1015,9 @@ struct CollectiveMma<
         barrier_token = mainloop_pipeline.consumer_try_wait(mainloop_pipe_consumer_state, skip_wait);
 
         if (cute::elect_one_sync()) {
+          // The scale factors' Tensor Memory is not staged: order the previous k-tile's MMAs, which read it, before
+          // the copies that overwrite it (tcgen05.mma -> tcgen05.cp is not a pipelined pair in the PTX ISA).
+          cutlass::arch::fence_tcgen05_before_thread_sync();
           copy(tiled_copy_s2t_SFA, thr_tCsSFA_s2t(_,_,_,_,read_stage), thr_tCtSFA_s2t);
           copy(tiled_copy_s2t_SFB, thr_tCsSFB_s2t(_,_,_,_,read_stage), thr_tCtSFB_s2t);
         }
@@ -1062,6 +1065,9 @@ struct CollectiveMma<
       barrier_token = mainloop_pipeline.consumer_try_wait(mainloop_pipe_consumer_state, skip_wait);
 
       if (cute::elect_one_sync()) {
+        // The scale factors' Tensor Memory is not staged: order the previous k-tile's MMAs, which read it, before
+        // the copies that overwrite it (tcgen05.mma -> tcgen05.cp is not a pipelined pair in the PTX ISA).
+        cutlass::arch::fence_tcgen05_before_thread_sync();
         copy(tiled_copy_s2t_SFA, thr_tCsSFA_s2t(_,_,_,_,read_stage), thr_tCtSFA_s2t);
         copy(tiled_copy_s2t_SFB, thr_tCsSFB_s2t(_,_,_,_,read_stage), thr_tCtSFB_s2t);
       }
