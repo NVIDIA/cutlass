@@ -29,6 +29,7 @@
 add_subdirectory(thread)
 add_subdirectory(warp)
 add_subdirectory(threadblock)
+add_subdirectory(fusion)
 
 add_custom_target(
   cutlass_test_unit_epilogue
@@ -36,6 +37,7 @@ add_custom_target(
   cutlass_test_unit_epilogue_thread
   cutlass_test_unit_epilogue_warp
   cutlass_test_unit_epilogue_threadblock
+  cutlass_test_unit_epilogue_fusion
   )
 
 add_custom_target(
@@ -44,4 +46,5 @@ add_custom_target(
   test_unit_epilogue_thread
   test_unit_epilogue_warp
   test_unit_epilogue_threadblock
+  test_unit_epilogue_fusion
  )
