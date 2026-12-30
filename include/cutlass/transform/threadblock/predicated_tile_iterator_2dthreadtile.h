@@ -191,8 +191,18 @@ class PredicatedTileIterator2dThreadTile<Shape_, Element_, layout::PitchLinear, 
                                    ThreadMap, AccessType>;
 
   /// Fragment object to be loaded or stored
-  using Fragment = cutlass::Array<Element, ThreadMap::Iterations::kCount *
-                                               ThreadMap::ThreadAccessShape::kCount>;
+  using Fragment = cutlass::AlignedArray<
+      Element,
+      ThreadMap::Iterations::kCount * ThreadMap::ThreadAccessShape::kCount,
+      (alignof(AccessType) >
+               alignof(cutlass::Array<Element,
+                                      ThreadMap::Iterations::kCount *
+                                          ThreadMap::ThreadAccessShape::kCount>)
+           ? int(alignof(AccessType))
+           : int(alignof(cutlass::Array<
+                         Element,
+                         ThreadMap::Iterations::kCount *
+                             ThreadMap::ThreadAccessShape::kCount>)))>;
 
   /// Predicate vector stores mask to guard accesses
   using Mask = typename TileAccessIterator::Mask;
@@ -436,7 +446,7 @@ public:
   using AccessType = typename UnderlyingIterator::AccessType;
 
   /// Fragment object to be loaded or stored
-  using Fragment = cutlass::Array<Element, ThreadMap::Iterations::kCount * ThreadMap::ThreadAccessShape::kCount>;
+  using Fragment = typename UnderlyingIterator::Fragment;
 
   /// Predicate vector stores mask to guard accesses
   using Mask = typename UnderlyingIterator::Mask;
@@ -633,7 +643,7 @@ public:
   using AccessType = typename UnderlyingIterator::AccessType;
 
   /// Fragment object to be loaded or stored
-  using Fragment = cutlass::Array<Element, ThreadMap::Iterations::kCount * ThreadMap::ThreadAccessShape::kCount>;
+  using Fragment = typename UnderlyingIterator::Fragment;
 
   /// Predicate vector stores mask to guard accesses
   using Mask = typename UnderlyingIterator::Mask;
