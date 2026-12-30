@@ -37,13 +37,21 @@ Tests various configurations of:
 - Cluster mode for large N (SM90+/SM100)
 """
 
+import cuda.bindings.driver as cuda
 import pytest
+import torch
 
 import cutlass
+import cutlass.torch as cutlass_torch
+from cutlass import Float32, Int32
+from cutlass.cute.runtime import make_ptr
 
 from blackwell.kernel.rmsnorm.rmsnorm import (
-    run,
+    RMSNormConfig,
+    get_compiled_kernel,
     get_sm_version,
+    rmsnorm_ref,
+    run,
     supports_cluster,
 )
 
@@ -119,6 +127,68 @@ class TestRMSNormClusterPath:
             skip_ref_check=False,
             benchmark=False,
         )
+
+    @pytest.mark.parametrize(
+        "dtype,N,expected_cluster_n",
+        [
+            (cutlass.BFloat16, 16392, 2),
+            (cutlass.Float16, 16392, 2),
+            (cutlass.BFloat16, 32776, 4),
+            (cutlass.Float32, 32772, 2),
+            (cutlass.Float32, 65540, 4),
+        ],
+    )
+    def test_cluster_config_covers_full_n(self, dtype, N, expected_cluster_n):
+        """Cluster tiling must cover all N columns when N is vector-aligned."""
+        cfg = RMSNormConfig(dtype, N, sm_version=90)
+        assert cfg.cluster_n == expected_cluster_n
+        assert cfg.cols_per_tile >= cfg.N_per_cta
+        assert cfg.cluster_n * cfg.cols_per_tile >= N
+
+    @pytest.mark.skipif(
+        not supports_cluster(), reason="Cluster not supported on this GPU"
+    )
+    @pytest.mark.parametrize(
+        "dtype,N,tolerance",
+        [
+            (cutlass.BFloat16, 16392, 1e-2),
+            (cutlass.Float16, 16392, 1e-2),
+            (cutlass.BFloat16, 32776, 1e-2),
+            (cutlass.Float32, 32772, 1e-4),
+        ],
+    )
+    @pytest.mark.parametrize("has_weight", [True, False])
+    def test_cluster_path_non_divisible_vector_aligned(
+        self, dtype, N, tolerance, has_weight
+    ):
+        """Test cluster path when N is 16B-aligned but not divisible by cluster_n * vec_size."""
+        M = 16
+        eps = 1e-6
+        torch_dtype = cutlass_torch.dtype(dtype)
+
+        x = torch.randn(M, N, device="cuda", dtype=torch_dtype)
+        # Place distinct non-zero values in trailing columns so dropped tails
+        # visibly affect both trailing outputs and the global RMS scale.
+        x[:, -16:] = 3.0
+        weight = (
+            torch.randn(N, device="cuda", dtype=torch_dtype) if has_weight else None
+        )
+        sentinel = -123.0
+        out = torch.full_like(x, sentinel)
+
+        torch_stream = torch.cuda.current_stream()
+        stream = cuda.CUstream(torch_stream.cuda_stream)
+        compiled_kernel = get_compiled_kernel(dtype, N, has_weight, stream)
+
+        x_ptr = make_ptr(dtype, x.data_ptr())
+        w_ptr = make_ptr(dtype, weight.data_ptr()) if weight is not None else None
+        out_ptr = make_ptr(dtype, out.data_ptr())
+
+        compiled_kernel(x_ptr, w_ptr, out_ptr, Int32(M), Float32(eps), stream)
+        torch.cuda.synchronize()
+
+        ref = rmsnorm_ref(x, weight, eps)
+        torch.testing.assert_close(out, ref, atol=tolerance, rtol=tolerance)
 
 
 class TestRMSNormLargeN:
