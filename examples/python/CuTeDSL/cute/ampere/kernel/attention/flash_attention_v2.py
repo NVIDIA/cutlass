@@ -1010,15 +1010,19 @@ class FlashAttentionForwardAmpere:
             if cutlass.const_expr(not is_first_n_block):
                 row_max_prev_row = row_max_prev[r]
                 row_max_cur_row = cute.arch.fmax(row_max_prev_row, row_max_cur_row)
+            # Keep the true running maximum for subsequent tiles. A fully
+            # masked tile needs a finite subtraction reference to avoid
+            # -inf - -inf, but must not leave a spurious maximum of zero.
+            row_max_safe = row_max_cur_row
             if cutlass.const_expr(self._is_causal):
-                row_max_cur_row = (
+                row_max_safe = (
                     0.0 if row_max_cur_row == -cutlass.Float32.inf else row_max_cur_row
                 )
 
             # compute exp(x - max) using exp2(x * log_2(e) - max * log_2(e))
             acc_S_row_exp = cute.math.exp2(
                 acc_S_row * softmax_params.softmax_scale_log2
-                - row_max_cur_row * softmax_params.softmax_scale_log2,
+                - row_max_safe * softmax_params.softmax_scale_log2,
                 fastmath=True,
             )
             # acc_S_row_sum => f32
@@ -1029,7 +1033,7 @@ class FlashAttentionForwardAmpere:
             if cutlass.const_expr(not is_first_n_block):
                 prev_minus_cur_exp = cute.math.exp2(
                     row_max_prev_row * softmax_params.softmax_scale_log2
-                    - row_max_cur_row * softmax_params.softmax_scale_log2,
+                    - row_max_safe * softmax_params.softmax_scale_log2,
                     fastmath=True,
                 )
                 acc_S_row_sum = (
