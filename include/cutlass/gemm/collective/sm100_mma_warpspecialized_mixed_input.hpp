@@ -1025,6 +1025,10 @@ public:
       // Copy scale/zero vector from SMEM
       Utils::copy_scale_zeros_for_transform(partitioned_extra_info, load2transform_consumer_index);
 
+      // Order this thread's generic-proxy reads of the stage before the TMA (async proxy)
+      // refill that the release below allows. Every transform thread has to fence its own reads.
+      cutlass::arch::fence_view_async_shared();
+
       // Loads from SMEM are done. Signal the mainloop load as early as possible
       transform_bar.sync();
       load2transform_pipeline.consumer_release(curr_load2transform_pipeline_consumer_state);
