@@ -11323,6 +11323,38 @@ def GenerateSM100_TensorOp_fp8_UMMA_conv3x(manifest, cuda_version,
                           conv_kind = ConvKind.Fprop,
                           log_indent_level = log_indent_level)
 
+def _sm120_epilogue_supports_tile(tile_size, data_type):
+  """Returns whether the SM120 RowMajor epilogue supports tile_size for data_type."""
+  cta_n = tile_size[1]
+  d_type = data_type["d_type"]
+  c_type = data_type["c_type"]
+  sfd_type = data_type["sfd_type"]
+
+  # sm120_builder.inl: FP6 ElementD with RowMajor D requires CTA_N % 128 == 0
+  # and uses EpilogueTileN = 128.
+  if d_type in (DataType.e3m2, DataType.e2m3):
+    if cta_n % 128 != 0:
+      return False
+    epi_n = 128
+  else:
+    epi_n = min(cta_n, 32)
+    # sm90_common.inl ss_smem_selector<GMMA::Major::K>:
+    # EpiN must be a multiple of size<1>(Layout_K_INTER_Atom<Element>) = 128 / sizeof_bits(Element).
+    for elem in (d_type, c_type):
+      if elem != DataType.void:
+        inter_atom_n = 128 // DataTypeSize[elem]
+        if epi_n % inter_atom_n != 0:
+          return False
+
+  # sm120_visitor_store_tma_warpspecialized.hpp Sm120BlockScaleFactorRowStore:
+  # EpilogueTileN must be divisible by SFVecSize.
+  if sfd_type["type"] != DataType.void and sfd_type["layout"] == LayoutType.RowMajor:
+    sf_vec_size = sfd_type["vector_size"]
+    if epi_n % sf_vec_size != 0:
+      return False
+
+  return True
+
 def GenerateSM120_TensorOp_mixed_8bits_UMMA_gemm_with_block_scaled(manifest, cuda_version, gemm_kind=GemmKind.BlockScaledUniversal3x):
   # SM120 MMA with mixed F4/F6/F8 inputs + block scale
   if not CudaToolkitVersionSatisfies(cuda_version, 12, 8):
@@ -11341,19 +11373,20 @@ def GenerateSM120_TensorOp_mixed_8bits_UMMA_gemm_with_block_scaled(manifest, cud
   # Cooperative supports TileN >= 8 (see sm120_blockscaled_mma_builder.inl AtomLayoutMNK).
   # Pingpong uses AtomLayout Shape<_2,_2,_1>, giving a natural TiledMma N of 16,
   # so pingpong tiles start at N = 16.
+  # Keep the default 128x128 tile first so unfiltered builds select it.
   tile_sizes_cooperative = [
-    [128,   8, 128],
-    [128,  16, 128],
-    [128,  32, 128],
+    [128, 128, 128],
     [128,  64, 128],
-    [128, 128, 128]
+    [128,  32, 128],
+    [128,  16, 128],
+    [128,   8, 128]
   ]
 
   tile_sizes_pingpong = [
-    [128,  16, 128],
-    [128,  32, 128],
+    [128, 128, 128],
     [128,  64, 128],
-    [128, 128, 128]
+    [128,  32, 128],
+    [128,  16, 128]
   ]
 
   cluster_shape = [1,1,1]
@@ -11463,7 +11496,11 @@ def GenerateSM120_TensorOp_mixed_8bits_UMMA_gemm_with_block_scaled(manifest, cud
           TileDescription(tile_size, 0, [4, 1, 1], math_inst, min_cc, max_cc, cluster_shape))
 
       for data_type in data_types:
-        CreateGemmUniversal3xOperator(manifest, layouts, tile_descriptions, data_type,
+        valid_tile_descriptions = [
+          td for td in tile_descriptions
+          if _sm120_epilogue_supports_tile(td.threadblock_shape, data_type)
+        ]
+        CreateGemmUniversal3xOperator(manifest, layouts, valid_tile_descriptions, data_type,
           [[kernel_schedule, EpilogueScheduleType.ScheduleAuto]],
           tile_schedulers = tile_schedulers(data_type["sfd_type"], kernel_schedule),
           gemm_kind = gemm_kind
@@ -11488,29 +11525,30 @@ def GenerateSM120_TensorOp_fp4_UMMA_gemm_with_block_scaled(manifest, cuda_versio
   # Cooperative supports TileN >= 8 (see sm120_blockscaled_mma_builder.inl AtomLayoutMNK).
   # Pingpong uses AtomLayout Shape<_2,_2,_1>, giving a natural TiledMma N of 16,
   # so pingpong tiles start at N = 16.
+  # Keep the default 128x128 tile first so unfiltered builds select it.
   tile_sizes_cooperative = [
-    [128,   8, 128],
-    [128,   8, 256],
-    [128,  16, 128],
-    [128,  16, 256],
-    [128,  32, 128],
-    [128,  32, 256],
-    [128,  64, 128],
-    [128,  64, 256],
     [128, 128, 128],
     [128, 128, 256],
-    [256, 128, 128]
+    [256, 128, 128],
+    [128,  64, 128],
+    [128,  64, 256],
+    [128,  32, 128],
+    [128,  32, 256],
+    [128,  16, 128],
+    [128,  16, 256],
+    [128,   8, 128],
+    [128,   8, 256]
   ]
 
   tile_sizes_pingpong = [
-    [128,  16, 128],
-    [128,  16, 256],
-    [128,  32, 128],
-    [128,  32, 256],
+    [128, 128, 128],
+    [128, 128, 256],
     [128,  64, 128],
     [128,  64, 256],
-    [128, 128, 128],
-    [128, 128, 256]
+    [128,  32, 128],
+    [128,  32, 256],
+    [128,  16, 128],
+    [128,  16, 256]
   ]
 
   cluster_shape = [1,1,1]
@@ -11669,7 +11707,11 @@ def GenerateSM120_TensorOp_fp4_UMMA_gemm_with_block_scaled(manifest, cuda_versio
         layout[2][1] = 128 // DataTypeSize[data_types[0]["d_type"]]
 
       for data_type in data_types:
-        CreateGemmUniversal3xOperator(manifest, layouts, tile_descriptions, data_type,
+        valid_tile_descriptions = [
+          td for td in tile_descriptions
+          if _sm120_epilogue_supports_tile(td.threadblock_shape, data_type)
+        ]
+        CreateGemmUniversal3xOperator(manifest, layouts, valid_tile_descriptions, data_type,
           [[kernel_schedule, EpilogueScheduleType.ScheduleAuto]],
           tile_schedulers = tile_schedulers(data_type["sfd_type"], kernel_schedule),
           gemm_kind = gemm_kind
