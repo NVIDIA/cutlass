@@ -620,7 +620,8 @@ public:
 
       ElementC *ptr_C = static_cast<ElementC *>(params.ptr_C[problem_idx]);
 
-      // HER2K kernel needs Alpha to be complex and is conj(Alpha) is applied to the second HERK.
+      // HER2K kernel needs Alpha to be complex and conj(Alpha) is applied to the second HERK,
+      // which reads the partial result back from D using ldd.
       if (kBlasMode == BlasMode::kHermitian) {
         ptr_C = static_cast<ElementC *>(params.ptr_D[problem_idx]);
       }
@@ -632,7 +633,8 @@ public:
 
       // Tile iterator loading from source tensor.
       typename Epilogue::OutputTileIterator iterator_C(
-        typename Epilogue::OutputTileIterator::Params(params.ldc[problem_idx]),
+        typename Epilogue::OutputTileIterator::Params(
+          kBlasMode == BlasMode::kHermitian ? params.ldd[problem_idx] : params.ldc[problem_idx]),
         ptr_C,
         problem_size.mn(),
         thread_idx,

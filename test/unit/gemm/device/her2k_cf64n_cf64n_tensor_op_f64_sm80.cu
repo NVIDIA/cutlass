@@ -146,4 +146,110 @@ TEST(SM80_Device_Her2k_cf64h_cf64n_u_tensor_op_f64, 32x32x16_16x16x16) {
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+TEST(SM80_Device_Her2k_cf64n_cf64n_u_tensor_op_f64, 32x32x16_16x16x16_ldd_neq_ldc) {
+
+  using ElementA = cutlass::complex<double>;
+  using LayoutA = cutlass::layout::ColumnMajor;
+
+  using ElementB = cutlass::complex<double>;
+  using LayoutB = cutlass::layout::ColumnMajor;
+
+  using ElementC = cutlass::complex<double>;
+  using LayoutC = cutlass::layout::ColumnMajor;
+  using ElementAccumulator = cutlass::complex<double>;
+
+  using Rank2K = cutlass::gemm::device::Rank2K<
+    ElementA,
+    LayoutA,
+    ElementB,
+    LayoutB,
+    ElementC,
+    LayoutC,
+    cutlass::FillMode::kUpper,
+    ElementAccumulator,
+    cutlass::arch::OpClassTensorOp,
+    cutlass::arch::Sm80,
+    cutlass::gemm::GemmShape<32, 32, 16>,
+    cutlass::gemm::GemmShape<16, 16, 16>,
+    cutlass::gemm::GemmShape<8, 8, 4>,
+    cutlass::epilogue::thread::LinearCombination<
+      ElementC,
+      1,
+      ElementAccumulator,
+      ElementAccumulator
+    >,
+    cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>,
+    4,     // kStages
+    1,     // AlignmentA
+    1,     // AlignmentB
+    false, // SplitKSerial
+    cutlass::arch::OpMultiplyAddComplex,
+    cutlass::ComplexTransform::kNone,
+    cutlass::ComplexTransform::kNone,
+    cutlass::BlasMode::kHermitian
+  >;
+
+  int const n = 64;
+  int const k = 32;
+  int const ldc = n;
+  int const ldd = n + 7;
+
+  std::vector<ElementA> host_A(n * k);
+  std::vector<ElementB> host_B(n * k, ElementB(1.0, 0.0));
+  std::vector<ElementC> host_C(ldc * n, ElementC(0.0, 0.0));
+  std::vector<ElementC> host_D(ldd * n, ElementC(0.0, 0.0));
+
+  for (int p = 0; p < k; ++p) {
+    for (int i = 0; i < n; ++i) {
+      host_A[p * n + i] = ElementA(double(i + 1), 0.0);
+    }
+  }
+  for (int j = 0; j < n; ++j) {
+    for (int i = 0; i <= j; ++i) {
+      host_C[j * ldc + i] = ElementC(double(i + 2 * j + 1), 0.0);
+    }
+  }
+
+  cutlass::device_memory::allocation<ElementA> dev_A(host_A.size());
+  cutlass::device_memory::allocation<ElementB> dev_B(host_B.size());
+  cutlass::device_memory::allocation<ElementC> dev_C(host_C.size());
+  cutlass::device_memory::allocation<ElementC> dev_D(host_D.size());
+  dev_A.copy_from_host(host_A.data());
+  dev_B.copy_from_host(host_B.data());
+  dev_C.copy_from_host(host_C.data());
+
+  // Verify both beta=0 and beta=2 with ldd != ldc so epilogue 1 reads C (ldc)
+  // and epilogue 2 reads D (ldd).
+  for (double beta_val : {0.0, 2.0}) {
+    dev_D.copy_from_host(host_D.data());
+    typename Rank2K::Arguments args(
+      cutlass::gemm::GemmUniversalMode::kGemm,
+      {n, n, k},
+      1,
+      {ElementAccumulator(1.0, 0.0), ElementAccumulator(beta_val, 0.0)},
+      dev_A.get(), dev_B.get(), dev_C.get(), dev_D.get(),
+      n * k, n * k, ldc * n, ldd * n,
+      n, n, ldc, ldd
+    );
+    Rank2K op;
+    ASSERT_EQ(op.can_implement(args), cutlass::Status::kSuccess);
+    ASSERT_EQ(op.initialize(args), cutlass::Status::kSuccess);
+    ASSERT_EQ(op(), cutlass::Status::kSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::vector<ElementC> out_D(ldd * n);
+    dev_D.copy_to_host(out_D.data(), ldd * n);
+    for (int j = 0; j < n; ++j) {
+      for (int i = 0; i <= j; ++i) {
+        ElementC got = out_D[j * ldd + i];
+        double expected_real = double(k * (i + j + 2)) + beta_val * double(i + 2 * j + 1);
+        EXPECT_NEAR(got.real(), expected_real, 1e-9);
+        EXPECT_NEAR(got.imag(), 0.0, 1e-9);
+      }
+    }
+  }
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
 #endif // #if defined(CUTLASS_ARCH_MMA_SM80_SUPPORTED)
