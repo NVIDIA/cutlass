@@ -205,7 +205,7 @@ def make_unique_filename(fpath: Path, new_ext: str | None = None) -> Path:
     random_part = random.randint(0, 999999)
     timestamp = time.time()
     hash_input = f"{fpath}_{timestamp}_{random_part}".encode()
-    hash_code = hashlib.md5(hash_input).hexdigest()[:16]  # Shorter hash for readability
+    hash_code = hashlib.md5(hash_input, usedforsecurity=False).hexdigest()[:16]  # Shorter hash for readability
     stem_with_hash = f"{fpath.stem}_{hash_code}"
     return fpath.with_name(stem_with_hash).with_suffix(new_ext or fpath.suffix)
 
