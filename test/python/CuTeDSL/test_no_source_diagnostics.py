@@ -69,7 +69,12 @@ class TestReplSurvivesDslError(unittest.TestCase):
         self.assertIn("REPL-STILL-ALIVE", proc.stdout)
         self.assertEqual(proc.returncode, 0)
         self.assertNotIn("Internal Error", proc.stderr)
-        self.assertIn("Save the function to a .py file", proc.stderr)
+        if sys.version_info >= (3, 13):
+            # The REPL keeps the source of its input since Python 3.13: `run`
+            # compiles, and the DSL reports the lambda argument instead.
+            self.assertIn("ARG_UNSUPPORTED_TYPE", proc.stderr)
+        else:
+            self.assertIn("Save the function to a .py file", proc.stderr)
 
     def test_uncaught_dsl_error_in_script_still_exits_nonzero(self):
         script = textwrap.dedent(
