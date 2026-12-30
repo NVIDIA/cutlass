@@ -1827,7 +1827,7 @@ def _build_string_api_tables() -> (
 
 
 _COMPACT_OPTION_NAMES: frozenset[str] = frozenset(
-    {"warnings", "remarks", "nvvm-diag"}
+    {"debug", "warnings", "remarks", "nvvm-diag"}
     | set(ExtraCompilerOpts.COMPACT_FLAGS)
 )
 
