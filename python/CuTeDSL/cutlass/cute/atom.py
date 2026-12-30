@@ -9,6 +9,7 @@
 # and related documentation outside the scope permitted by the EULA
 # is strictly prohibited.
 
+import math
 from abc import ABC, ABCMeta, abstractmethod
 from typing import ClassVar, Type, Union, Optional, Any, overload, List, Tuple
 
@@ -19,6 +20,7 @@ from .typing import (
     Tiler,
     Tensor,
     Numeric,
+    Pointer,
     Int32,
     XTuple,
     is_int_tuple_type,
@@ -1456,6 +1458,117 @@ def _normalize_variadic_tensor_operand(
     raise TypeError(f"`{name}` must be a Tensor or a sequence of Tensors")
 
 
+def _flatten_int_tuple(x: Any) -> List[Any]:
+    if isinstance(x, tuple):
+        out: List[Any] = []
+        for elem in x:
+            out.extend(_flatten_int_tuple(elem))
+        return out
+    return [x]
+
+
+def _contiguous_leading_elements(shape: Any, stride: Any) -> int:
+    """Count leading elements mapped contiguously with static unit stride."""
+    shapes = _flatten_int_tuple(shape)
+    strides = _flatten_int_tuple(stride)
+    contiguous = 1
+    for sh, st in zip(shapes, strides):
+        if type(sh) is int and sh == 1:
+            continue
+        if type(sh) is int and type(st) is int and st == contiguous:
+            contiguous *= sh
+        else:
+            break
+    return contiguous
+
+
+def _is_auto_universal_copy_atom(atom: CopyAtom) -> bool:
+    """Return True if ``atom`` is a default (num_bits_per_copy=0) CopyUniversalOp atom."""
+    from .nvgpu.common import CopyUniversalOp
+
+    # Handles CopyAtom, TiledCopy, and ThrCopy uniformly: a default
+    # universal_copy<T, 0 b> has layout_src_tv == (1, 1):(0, 0), whereas
+    # any explicit num_bits_per_copy > 0 has stride (0, 1).
+    return isinstance(atom.op, CopyUniversalOp) and atom.layout_src_tv.stride == (0, 0)
+
+
+def _resolve_universal_copy_atom(
+    atom: CopyAtom,
+    src: Tensor,
+    dst: Tensor,
+    *,
+    loc: Optional[ir.Location] = None,
+    ip: Optional[ir.InsertionPoint] = None,
+) -> CopyAtom:
+    """Resolve a safe explicit vector width for default CopyUniversalOp on nested V-modes.
+
+    The MLIR lowering for ``universal_copy<T, 0 b>`` can vectorize across a nested
+    V-mode whose leading sub-mode does not have static unit stride, emitting
+    misaligned or wrong-offset vector memory instructions (NVIDIA/cutlass#3936).
+    Resolving the maximal legal leading vector width here falls back cleanly to
+    scalar (or a smaller valid vector width) whenever full vectorization is illegal.
+    """
+    if not _is_auto_universal_copy_atom(atom):
+        return atom
+    if not (
+        isinstance(src.type, _cute_ir.MemRefType)
+        and isinstance(dst.type, _cute_ir.MemRefType)
+    ):
+        return atom
+    if not (
+        _cute_ir.LayoutType.isinstance(src.layout.type)
+        and _cute_ir.LayoutType.isinstance(dst.layout.type)
+    ):
+        return atom
+    if not (is_static(src.shape) and is_static(dst.shape)):
+        return atom
+    if not src.shape or not dst.shape:
+        return atom
+    # Only intercept nested V-modes; flat V-modes take the existing path unchanged.
+    if not (isinstance(src.shape[0], tuple) or isinstance(dst.shape[0], tuple)):
+        return atom
+
+    src_elem_type = src.element_type
+    dst_elem_type = dst.element_type
+    if is_int_tuple_type(src_elem_type) or is_int_tuple_type(dst_elem_type):
+        return atom
+    if src_elem_type.width != dst_elem_type.width:
+        return atom
+
+    src_iter = src.iterator
+    dst_iter = dst.iterator
+    if not (isinstance(src_iter, Pointer) and isinstance(dst_iter, Pointer)):
+        return atom
+
+    elem_width = src_elem_type.width
+    max_vec_elems = min(
+        _contiguous_leading_elements(src.layout.shape[0], src.layout.stride[0]),
+        _contiguous_leading_elements(dst.layout.shape[0], dst.layout.stride[0]),
+    )
+    align_elems = math.gcd(src.layout.max_alignment, dst.layout.max_alignment)
+    align_elems = math.gcd(align_elems, max_vec_elems)
+    max_bits = align_elems * elem_width
+    max_bits = math.gcd(max_bits, src_iter.max_alignment * 8)
+    max_bits = math.gcd(max_bits, dst_iter.max_alignment * 8)
+    num_bits = math.gcd(max_bits, 256)
+    if elem_width >= 8:
+        num_bits = max(num_bits, elem_width)
+    if (
+        num_bits < 8
+        or num_bits % elem_width != 0
+        or num_bits not in (8, 16, 32, 64, 128, 256)
+    ):
+        return atom
+
+    atom_type = _cute_nvgpu_ir.CopyAtomSIMTSyncCopyType.get(
+        atom.value_type.mlir_type,
+        num_bits,
+    )
+    new_val = make_atom(atom_type, loc=loc, ip=ip)
+    new_trait = new_from_mlir_values(atom._trait, [new_val])
+    return CopyAtom(atom.op, new_trait)
+
+
 @dsl_user_op
 def copy_atom_call(
     atom: CopyAtom,
@@ -1556,6 +1669,17 @@ def copy_atom_call(
         raise NotImplementedError(
             "V-mode (mode-0) with rank > 2 is not supported yet, "
             f"but got rank(src, mode=[0]) = {rank(src_list[0], mode=[0])} and rank(dst, mode=[0]) = {rank(dst_list[0], mode=[0])}"
+        )
+
+    if (
+        pred is None
+        and len(src_list) == 1
+        and len(dst_list) == 1
+        and len(src_list[0].shape) == 1
+        and len(dst_list[0].shape) == 1
+    ):
+        atom = _resolve_universal_copy_atom(
+            atom, src_list[0], dst_list[0], loc=loc, ip=ip
         )
 
     value = atom._unpack(loc=loc, ip=ip, **kwargs)

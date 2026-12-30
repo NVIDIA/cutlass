@@ -54,6 +54,7 @@ from .atom import (
     CopyAtom,
     make_atom,
     _normalize_variadic_tensor_operand,
+    _resolve_universal_copy_atom,
     copy_atom_call,
 )
 from .nvgpu.common import (
@@ -634,6 +635,11 @@ def copy(
             )
 
     multicast_attr_pairs = _parse_tma_multicast_args(kwargs)
+
+    if pred is None and len(src_list) == 1 and len(dst_list) == 1:
+        atom = _resolve_universal_copy_atom(
+            atom, src_primary, dst_primary, loc=loc, ip=ip
+        )
 
     # Unroll the loop per specified unroll_factor for static RestM case
     if is_static(src_primary_shape[1]) and unroll_factor is not None:
