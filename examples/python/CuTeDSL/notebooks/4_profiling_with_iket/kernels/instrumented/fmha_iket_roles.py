@@ -2391,6 +2391,9 @@ class BlackwellFusedMultiHeadAttentionForward:
                         tile_row_max_, tTMEM_LOADrS[i + 3, 2, 0, 0]
                     )
                 cute.arch.fence_view_async_tmem_store()
+                # The fourth quarter of S is still being loaded: wait for the loads
+                # (tcgen05.wait::ld) before handing the S stage back to the MMA warp.
+                cute.arch.fence_view_async_tmem_load()
                 si_handle.release()
                 # S0 -> P1 / S1 -> P0
                 inplace_producer.commit()
