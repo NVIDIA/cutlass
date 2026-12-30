@@ -831,7 +831,7 @@ class TensorOpGemm:
         # PDSL: base_bits is in bytes (copy_bits / 8), not in elements
         base_bits = int(math.log2(copy_bits // 8))
 
-        shift_bits = int(math.log2(copy_bits // dtype.width))
+        shift_bits = int(math.log2(128 * 8 // copy_bits))
         swizzle = cute.make_swizzle(swizzle_bits, base_bits, shift_bits)
 
         layout_atom_outer = (
