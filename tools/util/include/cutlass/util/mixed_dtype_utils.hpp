@@ -452,14 +452,119 @@ __global__ void reorder_tensor_kernel(
 
   using T = typename EngineDst::value_type;
 
+  auto shape_mn = make_shape(cute::min(size<0>(S), size<0>(D)),
+                             cute::min(size<1>(S), size<1>(D)));
+  if (blockIdx.z >= static_cast<unsigned>(cute::min(size<2>(S), size<2>(D)))) {
+    return;
+  }
+
   Tensor gS = local_tile(S, TileShape{}, make_coord(blockIdx.x, _, blockIdx.z));
   Tensor gD = local_tile(D, TileShape{}, make_coord(blockIdx.x, _, blockIdx.z));
+
+  Tensor cS = make_identity_tensor(shape_mn);
+  Tensor gC = local_tile(cS, TileShape{}, make_coord(blockIdx.x, _));
 
   auto thread_copy = tiled_copy.get_slice(threadIdx.x);
   Tensor tS = thread_copy.partition_S(gS);
   Tensor tD = thread_copy.partition_D(gD);
+  Tensor tC = thread_copy.partition_D(gC);
 
-  copy(tiled_copy, tS, tD);
+  int64_t const tile_m = static_cast<int64_t>(size<0>(TileShape{}));
+  int64_t const tile_k = static_cast<int64_t>(size<1>(typename TiledCopy::Tiler_MN{}));
+  bool const full_m = (static_cast<int64_t>(blockIdx.x) + 1) * tile_m <= static_cast<int64_t>(size<0>(shape_mn));
+  int const full_k_tiles = static_cast<int>(static_cast<int64_t>(size<1>(shape_mn)) / tile_k);
+
+  // Fast path for fully in-bounds interior tiles: keep the vectorized tiled_copy
+  // (or register-packed full-byte store for sub-byte types when only D is byte-contiguous).
+  int k_start = 0;
+  if (full_m && full_k_tiles > 0) {
+    if constexpr (sizeof_bits_v<T> >= 8) {
+      for (; k_start < full_k_tiles; ++k_start) {
+        copy(tiled_copy, tS(_, _, k_start), tD(_, _, k_start));
+      }
+    } else {
+      constexpr int N = shape_div(Int<8>{}, Int<sizeof_bits_v<T>>{});
+      auto all_divisible = [](auto const& strides) {
+        return all_of(flatten(strides), [](auto s) { return static_cast<int64_t>(s) % N == 0; });
+      };
+      auto coord0 = tC(Int<0>{}, Int<0>{}, Int<0>{});
+      if constexpr (CUTE_STATIC_V(max_common_vector(tS(_, 0, 0), tD(_, 0, 0))) >= N &&
+                    is_layout<LayoutSrc>::value && is_layout<LayoutDst>::value) {
+        bool const aligned =
+            (static_cast<int64_t>(D.layout()(get<0>(coord0), get<1>(coord0), blockIdx.z)) % N == 0) &&
+            (static_cast<int64_t>(S.layout()(get<0>(coord0), get<1>(coord0), blockIdx.z)) % N == 0) &&
+            all_divisible(stride<1>(tD)) && all_divisible(stride<2>(tD)) &&
+            all_divisible(stride<1>(tS)) && all_divisible(stride<2>(tS));
+        if (aligned) {
+          for (; k_start < full_k_tiles; ++k_start) {
+            copy(tiled_copy, tS(_, _, k_start), tD(_, _, k_start));
+          }
+        }
+      } else {
+        auto r_frag = make_tensor<T>(Int<N>{});
+        if constexpr (CUTE_STATIC_V(max_common_vector(r_frag, tD(_, 0, 0))) >= N &&
+                      is_layout<LayoutDst>::value) {
+          bool const dst_aligned =
+              (static_cast<int64_t>(D.layout()(get<0>(coord0), get<1>(coord0), blockIdx.z)) % N == 0) &&
+              all_divisible(stride<1>(tD)) && all_divisible(stride<2>(tD));
+          if (dst_aligned) {
+            for (; k_start < full_k_tiles; ++k_start) {
+              CUTE_UNROLL
+              for (int m = 0; m < size<1>(tC); ++m) {
+                recast<uint8_t>(r_frag)(Int<0>{}) = uint8_t(0);
+                CUTE_UNROLL
+                for (int v = 0; v < size<0>(tC); ++v) {
+                  r_frag(v) = static_cast<T>(tS(v, m, k_start));
+                }
+                recast<uint8_t>(tD(_, m, k_start))(Int<0>{}) = recast<uint8_t>(r_frag)(Int<0>{});
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Predicated path for boundary / unaligned tail tiles.
+  for (int k = k_start; k < size<2>(tC); ++k) {
+    CUTE_NO_UNROLL
+    for (int m = 0; m < size<1>(tC); ++m) {
+      if (elem_less(tC(size<0>(tC) - Int<1>{}, m, k), shape_mn)) {
+        if constexpr (sizeof_bits_v<T> >= 8) {
+          copy(tiled_copy, tS(_, m, k), tD(_, m, k));
+          continue;
+        } else {
+          constexpr int N = shape_div(Int<8>{}, Int<sizeof_bits_v<T>>{});
+          auto coord0 = tC(Int<0>{}, m, k);
+          bool dst_aligned = (static_cast<int64_t>(D.layout()(get<0>(coord0), get<1>(coord0), blockIdx.z)) % N == 0);
+          if constexpr (CUTE_STATIC_V(max_common_vector(tS(_, 0, 0), tD(_, 0, 0))) >= N) {
+            if (dst_aligned && (static_cast<int64_t>(S.layout()(get<0>(coord0), get<1>(coord0), blockIdx.z)) % N == 0)) {
+              copy(tiled_copy, tS(_, m, k), tD(_, m, k));
+              continue;
+            }
+          }
+          auto r_frag = make_tensor<T>(Int<N>{});
+          if constexpr (CUTE_STATIC_V(max_common_vector(r_frag, tD(_, 0, 0))) >= N) {
+            if (dst_aligned) {
+              recast<uint8_t>(r_frag)(Int<0>{}) = uint8_t(0);
+              CUTE_UNROLL
+              for (int v = 0; v < size<0>(tC); ++v) {
+                r_frag(v) = static_cast<T>(tS(v, m, k));
+              }
+              recast<uint8_t>(tD(_, m, k))(Int<0>{}) = recast<uint8_t>(r_frag)(Int<0>{});
+              continue;
+            }
+          }
+        }
+      }
+      CUTE_UNROLL
+      for (int v = 0; v < size<0>(tC); ++v) {
+        if (elem_less(tC(v, m, k), shape_mn)) {
+          tD(v, m, k) = static_cast<T>(tS(v, m, k));
+        }
+      }
+    }
+  }
 }
 
 template <class EngineSrc, class LayoutSrc, class EngineDst, class LayoutDst>
@@ -491,14 +596,26 @@ void reorder_tensor(
 
   // Assign a group of 16 rows to a threadblock; this matches the shuffle atom size for Hopper
   using TileShape = Shape<_16>;
-  auto tiled_D = group_modes<3,rank_v<LayoutDst>>(tiled_divide(D, TileShape{}));
-  dim3 blocks{unsigned(size<1>(tiled_D)), 1u, unsigned(size<3>(tiled_D))};
+  auto shape_mnl = make_shape(cute::min(size<0>(S), size<0>(D)),
+                              cute::min(size<1>(S), size<1>(D)),
+                              cute::min(size<2>(S), size<2>(D)));
+  if (size(shape_mnl) == 0) {
+    return;
+  }
+  dim3 blocks{
+    unsigned(ceil_div(size<0>(shape_mnl), size<0>(TileShape{}))),
+    1u,
+    unsigned(size<2>(shape_mnl))
+  };
 
   reorder_tensor_kernel<TileShape><<<blocks, NumThreads>>>(S, D, tiled_copy);
+  CUDA_CHECK(cudaGetLastError());
   CUDA_CHECK(cudaDeviceSynchronize());
 }
 
-// In-place version
+// Out-of-place version.
+// `src` must hold at least `cosize(layout_src)` elements and `dst` must hold at least
+// `cosize(layout_dst)` elements (rounded up to whole bytes for sub-byte types).
 template <class T, class LayoutSrc, class LayoutDst>
 void reorder_tensor(
   T const* src,
@@ -511,7 +628,14 @@ void reorder_tensor(
                  make_tensor(make_gmem_ptr<T>(dst), layout_dst));
 }
 
-// In-place version
+// In-place version.
+//
+// Buffer-size requirement: `data` must point to a device allocation of at least
+// `max(cosize(layout_src), cosize(layout_dst))` elements (rounded up to a whole
+// number of bytes for sub-byte types). Note that `tile_to_shape` may pad
+// `layout_dst` when the tensor shape is not divisible by the reordering atom,
+// making `cosize(layout_dst) > size(layout_src)`; callers must size `data`
+// accordingly (or use the out-of-place overload with a separately sized `dst`).
 template <class T, class LayoutSrc, class LayoutDst>
 void reorder_tensor(
   T * data,
@@ -519,9 +643,20 @@ void reorder_tensor(
   LayoutDst const& layout_dst)
 {
   using namespace cute;
-  cutlass::DeviceAllocation<T> temp(size(layout_src));
+  if (size(layout_src) == 0 || size(layout_dst) == 0) {
+    return;
+  }
+  size_t dst_size = static_cast<size_t>(cosize(layout_dst));
+  if constexpr (sizeof_bits_v<T> < 8) {
+    constexpr size_t kElementsPerByte = 8 / sizeof_bits_v<T>;
+    dst_size = ((dst_size + kElementsPerByte - 1) / kElementsPerByte) * kElementsPerByte;
+  }
+  cutlass::DeviceAllocation<T> temp(dst_size);
+  if (sizeof_bits_v<T> < 8 || dst_size > static_cast<size_t>(size(layout_src))) {
+    CUDA_CHECK(cudaMemset(temp.get(), 0, dst_size * sizeof_bits_v<T> / 8));
+  }
   reorder_tensor(data, layout_src, temp.get(), layout_dst);
-  cutlass::device_memory::copy_device_to_device(data, temp.get(), static_cast<size_t>(size(layout_src)));
+  cutlass::device_memory::copy_device_to_device(data, temp.get(), dst_size);
 }
 
 #undef CUDA_CHECK
