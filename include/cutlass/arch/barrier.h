@@ -979,6 +979,23 @@ void umma_arrive_2x1SM_sm0(uint64_t const* smem_ptr) {
 #endif
 }
 
+// Orders every asynchronous tcgen05 operation issued so far by this thread before its subsequent
+// tcgen05 operations (PTX ISA, tcgen05.fence::before_thread_sync). Needed where a later operation
+// overwrites Tensor Memory that an earlier tcgen05.mma reads and the pair is not a tcgen05 pipeline,
+// e.g. tcgen05.mma -> tcgen05.cp to the same cells.
+CUTE_DEVICE static void fence_tmem_before_thread_sync() {
+#if defined(CUTLASS_ARCH_TCGEN_ENABLED)
+  asm volatile (
+    "{\n\t"
+    "tcgen05.fence::before_thread_sync; \n"
+    "}"
+    ::
+    : "memory");
+#else
+    CUTLASS_NOT_IMPLEMENTED();
+#endif
+}
+
 CUTE_DEVICE static void fence_view_async_tmem_load() {
 #if defined(CUTLASS_ARCH_TCGEN_ENABLED)
   asm volatile (
