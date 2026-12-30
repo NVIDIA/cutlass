@@ -104,6 +104,19 @@ struct Copy_Traits<SM80_CP_ASYNC_CACHEALWAYS_ZFILL<S,D>>
     static_assert(is_gmem<TS>::value, "Expected gmem source for cp.async.");
     static_assert(is_smem<TD>::value, "Expected smem destination for cp.async.");
 
+    if constexpr (is_static<decltype(size(src))>::value) {
+      static_assert(
+        size_t(decltype(size(src))::value) * size_t(sizeof_bits_v<remove_cvref_t<typename TS::value_type>>) >=
+        size_t(sizeof_bits_v<S>),
+        "In CopyAtom, src tensor is smaller than the cp.async width.");
+    }
+    if constexpr (is_static<decltype(size(dst))>::value) {
+      static_assert(
+        size_t(decltype(size(dst))::value) * size_t(sizeof_bits_v<remove_cvref_t<typename TD::value_type>>) >=
+        size_t(sizeof_bits_v<D>),
+        "In CopyAtom, dst tensor is smaller than the cp.async width.");
+    }
+
     Tensor rS = recast<S>(src);
     Tensor rD = recast<D>(dst);
 
@@ -151,6 +164,19 @@ struct Copy_Traits<SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<S,D>>
   {
     static_assert(is_gmem<TS>::value, "Expected gmem source for cp.async.");
     static_assert(is_smem<TD>::value, "Expected smem destination for cp.async.");
+
+    if constexpr (is_static<decltype(size(src))>::value) {
+      static_assert(
+        size_t(decltype(size(src))::value) * size_t(sizeof_bits_v<remove_cvref_t<typename TS::value_type>>) >=
+        size_t(sizeof_bits_v<S>),
+        "In CopyAtom, src tensor is smaller than the cp.async width.");
+    }
+    if constexpr (is_static<decltype(size(dst))>::value) {
+      static_assert(
+        size_t(decltype(size(dst))::value) * size_t(sizeof_bits_v<remove_cvref_t<typename TD::value_type>>) >=
+        size_t(sizeof_bits_v<D>),
+        "In CopyAtom, dst tensor is smaller than the cp.async width.");
+    }
 
     Tensor rS = recast<S>(src);
     Tensor rD = recast<D>(dst);
