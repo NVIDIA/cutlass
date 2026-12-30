@@ -311,6 +311,20 @@ def _reject_block_scaled_disable_output_lane_kwargs(
         )
 
 
+def _verify_sm107_wide_k_m(op: Union["MmaOp", "BlockScaledMmaOp"]) -> None:
+    """The wide-K SM107 forms (more than 256 bits of K per row of A) need 128 rows per CTA:
+    Mma-M = 128 with CtaGroup.ONE, 256 with CtaGroup.TWO. Other M values pass PTX assembly but
+    raise an illegal instruction at run time."""
+    shape_mnk_tuple: Any = cast(Any, op.shape_mnk)
+    m = shape_mnk_tuple[0]
+    expected_m = 256 if op.cta_group == CtaGroup.TWO else 128
+    if m != expected_m:
+        raise DSLUserCodeError(
+            f"expects the M-mode to be {expected_m} for Mma-K = {shape_mnk_tuple[2]} "
+            f"with {op.cta_group}, but got {m}",
+        )
+
+
 def _supports_disable_output_lane_field(atom: ir.Value) -> bool:
     try:
         _cute_nvgpu_ir.resolve_atom_field_attr(
@@ -2413,8 +2427,8 @@ class SM107MmaFP8Op(MmaOp):
     **Constraints:**
 
     * A and B data types are independent (mixed FP8 allowed)
-    * CtaGroup.ONE: Mma-M in {64, 128}; 8 <= Mma-N <= 256, step 8
-    * CtaGroup.TWO: Mma-M in {128, 256}; 16 <= Mma-N <= 256, step 16
+    * CtaGroup.ONE: Mma-M in {64, 128} (128 for Mma-K = 64); 8 <= Mma-N <= 256, step 8
+    * CtaGroup.TWO: Mma-M in {128, 256} (256 for Mma-K = 64); 16 <= Mma-N <= 256, step 16
     * With B-major=MN: Mma-N step doubles (16 for CG1, 32 for CG2)
     * A and B support both K-major and MN-major (transpose), except with
       128B swizzling with 32B swizzle-atomicity. Transpose A requires
@@ -2529,6 +2543,8 @@ class SM107MmaFP8Op(MmaOp):
                 f"expects the instruction extent in the K-mode to be one of {instruction_k_list}, "
                 f"but got {shape_mnk_tuple[2]}",
             )
+        if shape_mnk_tuple[2] == 64:
+            _verify_sm107_wide_k_m(self)
 
     def _make_trait(
         self,
@@ -4135,6 +4151,8 @@ class SM107MmaMXF4NVF4Op(BlockScaledMmaOp):
                 f"expects the instruction extent in the K-mode to be one of {instruction_k_list}, "
                 f"but got {shape_mnk_tuple[2]}",
             )
+        if shape_mnk_tuple[2] in [96, 128]:
+            _verify_sm107_wide_k_m(self)
 
     def _make_trait(
         self,
@@ -4331,6 +4349,7 @@ class SM107BlockScaledMmaMXF8F6F4Op(BlockScaledMmaOp):
                 f"expects the instruction extent in the K-mode to be {instruction_k}, "
                 f"but got {shape_mnk_tuple[2]}",
             )
+        _verify_sm107_wide_k_m(self)
 
     def _make_trait(
         self,
