@@ -3924,6 +3924,9 @@ def run(
         window_size_left if window_size_left is None else Int32(window_size_left),
         window_size_right if window_size_right is None else Int32(window_size_right),
         current_stream,
+        options=(
+            "cute{use-auto-fdd-pass=true use-grid-invariant-code-motion-pass=true}"
+        ),
     )
     compilation_time = time.time() - start_time
     print(f"Compilation time: {compilation_time:.4f} seconds")
