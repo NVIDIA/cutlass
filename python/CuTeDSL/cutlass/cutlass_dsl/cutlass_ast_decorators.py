@@ -41,7 +41,8 @@ from ..base_dsl.pyir_runtime import (
 )
 from ..base_dsl.utils.logger import log
 from ..base_dsl import typing as t
-from ..base_dsl.typing import Boolean, Numeric, as_numeric, _binary_op_type_promote
+from ..base_dsl.typing import Boolean, Numeric, as_numeric
+from ..base_dsl.ast_helpers import promote_range_bounds
 from ..base_dsl.utils.tree_utils import (
     PyTreeDef,
     check_tree_equal,
@@ -425,23 +426,7 @@ def _loop_execute_range_dynamic(
                     f"Invalid dyn_yield_ops: {dyn_yield_ops} \n\tExpected ir.Value, got {type(d)}"
                 )
 
-        # Convert to Numeric, require integers, then promote to a common integer type
-        start_n = as_numeric(start)
-        stop_n = as_numeric(stop)
-        step_n = as_numeric(step)
-        for name, n in (("start", start_n), ("stop", stop_n), ("step", step_n)):
-            if not n.dtype.is_integer:
-                raise DSLUserCodeError(
-                    DiagId.ARG_WRONG_TYPE,
-                    name=name,
-                    dtype=n.dtype,
-                )
-        # Promote to a common integer type using pairwise type promotion
-        _, _, tmp_dtype = _binary_op_type_promote(start_n, stop_n)
-        _, _, dst_dtype = _binary_op_type_promote(start_n.to(tmp_dtype), step_n)
-        start_ = start_n.to(dst_dtype)
-        stop_ = stop_n.to(dst_dtype)
-        step_ = step_n.to(dst_dtype)
+        start_, stop_, step_ = promote_range_bounds(start, stop, step)
 
         # Attributes must be pure Python value, add a check
         _attr_const_check(unroll, int, "unroll")

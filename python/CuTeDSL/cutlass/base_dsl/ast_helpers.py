@@ -903,6 +903,35 @@ class DSLOptimizationWarning(Warning):
         return self.message
 
 
+def promote_range_bounds(start: Any, stop: Any, step: Any) -> tuple[Any, Any, Any]:
+    from .typing import _binary_op_type_promote, as_numeric
+
+    # Convert to Numeric, require integers, then promote to a common integer type
+    start_n = as_numeric(start)
+    stop_n = as_numeric(stop)
+    step_n = as_numeric(step)
+    for name, n in (("start", start_n), ("stop", stop_n), ("step", step_n)):
+        if not n.dtype.is_integer:
+            raise DSLUserCodeError(
+                DiagId.ARG_WRONG_TYPE,
+                name=name,
+                dtype=n.dtype,
+            )
+    # Promote to a common integer type using pairwise type promotion
+    _, _, tmp_dtype = _binary_op_type_promote(start_n, stop_n)
+    _, _, dst_dtype = _binary_op_type_promote(start_n.to(tmp_dtype), step_n)
+    return start_n.to(dst_dtype), stop_n.to(dst_dtype), step_n.to(dst_dtype)
+
+
+def normalize_range_select_operands(
+    start: Any, stop: Any, step: Any
+) -> tuple[Any, Any, Any]:
+    # Leave constant negative ranges on their existing Python expression path.
+    if all(type(value) is int for value in (start, stop, step)):
+        return start, stop, step
+    return promote_range_bounds(start, stop, step)
+
+
 def _range_value_check(
     args: tuple[Any, ...], *, warning_stacklevel: int
 ) -> tuple[int, int, int]:
