@@ -444,8 +444,8 @@ struct SM107_MMA_MXF4NVF4_2x1SM_SS
 {
   static_assert(M == 256,
                 "SM107_MMA_MXF4NVF4_2x1SM_SS M-mode size should be 256 for 2 CTA cluster MMA.");
-  static_assert((N % 8 == 0) && (8 <= N) && (N <= 256),
-                "SM107_MMA_MXF4NVF4_2x1SM_SS N-mode size should be a multiple of 8 between 8 and 256.");
+  static_assert((N % 16 == 0) && (16 <= N) && (N <= 256),
+                "SM107_MMA_MXF4NVF4_2x1SM_SS N-mode size should be a multiple of 16 between 16 and 256.");
   static_assert((VS == 16) || (VS == 32),
                 "SM107_MMA_MXF4NVF4_2x1SM_SS Vector size can only be 16 or 32.");
   static_assert(is_same_v<sf_type, cutlass::float_ue8m0_t> ||
