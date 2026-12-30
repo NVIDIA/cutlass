@@ -309,7 +309,11 @@ def cvt_i4_mxf8_intrinsic(
                 vec_i4x8_type, vec_i4, [src_pos], [8], [1], loc=loc, ip=ip
             )
             vec_mxf8x8 = cvt_i4x8_to_mxf8x8(
-                vec_i4x8, dst_type=Int8.mlir_type, loc=loc, ip=ip
+                vec_i4x8,
+                dst_type=Int8.mlir_type,
+                fp8_type=dst_mlir_type,
+                loc=loc,
+                ip=ip,
             )
             vec_dst = vector.insert_strided_slice(
                 vec_mxf8x8, vec_dst, [src_pos], [1], loc=loc, ip=ip
