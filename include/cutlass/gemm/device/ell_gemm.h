@@ -403,13 +403,21 @@ public:
     // Determine grid shape
     ThreadblockSwizzle threadblock_swizzle;
 
+    cutlass::gemm::GemmCoord tile_shape = kIsASparse
+      ? cutlass::gemm::GemmCoord{args.ell_blocksize, ThreadblockShape::kN, ThreadblockShape::kK}
+      : cutlass::gemm::GemmCoord{ThreadblockShape::kM, args.ell_blocksize, ThreadblockShape::kK};
+
     cutlass::gemm::GemmCoord tiled_shape = threadblock_swizzle.get_tiled_shape(
-                                              args.problem_size, 
-                                              {args.ell_blocksize,
-                                              ThreadblockShape::kN, ThreadblockShape::kK},
-                                              args.split_k_slices);
-      
-    tiled_shape.m() *= (args.ell_blocksize + ThreadblockShape::kM - 1 ) / ThreadblockShape::kM;
+      args.problem_size,
+      tile_shape,
+      args.split_k_slices);
+
+    if (kIsASparse) {
+      tiled_shape.m() *= (args.ell_blocksize + ThreadblockShape::kM - 1) / ThreadblockShape::kM;
+    }
+    else {
+      tiled_shape.n() *= (args.ell_blocksize + ThreadblockShape::kN - 1) / ThreadblockShape::kN;
+    }
     
     if (kSplitKSerial && args.split_k_slices > 1) {
 
@@ -444,12 +452,21 @@ public:
     // Determine grid shape
     ThreadblockSwizzle threadblock_swizzle;
 
+    cutlass::gemm::GemmCoord tile_shape = kIsASparse
+      ? cutlass::gemm::GemmCoord{args.ell_blocksize, ThreadblockShape::kN, ThreadblockShape::kK}
+      : cutlass::gemm::GemmCoord{ThreadblockShape::kM, args.ell_blocksize, ThreadblockShape::kK};
+
     cutlass::gemm::GemmCoord grid_shape = threadblock_swizzle.get_tiled_shape(
-      args.problem_size, 
-      {args.ell_blocksize, ThreadblockShape::kN, ThreadblockShape::kK},
+      args.problem_size,
+      tile_shape,
       args.split_k_slices);
 
-    grid_shape.m() *= (args.ell_blocksize + ThreadblockShape::kM - 1 ) / ThreadblockShape::kM;
+    if (kIsASparse) {
+      grid_shape.m() *= (args.ell_blocksize + ThreadblockShape::kM - 1) / ThreadblockShape::kM;
+    }
+    else {
+      grid_shape.n() *= (args.ell_blocksize + ThreadblockShape::kN - 1) / ThreadblockShape::kN;
+    }
 
     if (kSplitKSerial) {
       if (args.split_k_slices > 1) {
@@ -621,7 +638,7 @@ class EllGemm<ElementA_, LayoutA_, ElementB_, LayoutB_, ElementC_,
   static ComplexTransform const kTransformA = ComplexTransform::kNone;
   static ComplexTransform const kTransformB = ComplexTransform::kNone;
   static bool const kSplitKSerial = SplitKSerial;
-  static bool const kIsASparse = false;
+  static bool const kIsASparse = IsASparse;
 
   using UnderlyingOperator = EllGemm< 
     ElementB,
@@ -643,7 +660,7 @@ class EllGemm<ElementA_, LayoutA_, ElementB_, LayoutB_, ElementC_,
     kAlignmentA,
     SplitKSerial,
     Operator,
-    kIsASparse
+    !kIsASparse
   >;
 
   using UnderlyingArguments = typename UnderlyingOperator::Arguments;
@@ -740,25 +757,8 @@ public:
 
   /// Gets the workspace size
   static size_t get_workspace_size(Arguments const &args) {
-    
-    size_t bytes = 0;
 
-    // Determine grid shape
-    ThreadblockSwizzle threadblock_swizzle;
-
-    cutlass::gemm::GemmCoord tiled_shape = threadblock_swizzle.get_tiled_shape(
-      args.problem_size, 
-      {ThreadblockShape::kM, args.ell_blocksize, ThreadblockShape::kK},
-      args.split_k_slices);
-    
-    tiled_shape.n() *= (args.ell_blocksize + ThreadblockShape::kN - 1 ) / ThreadblockShape::kN;
-
-    if (kSplitKSerial && args.split_k_slices > 1) {
-
-      bytes += sizeof(int) * size_t(tiled_shape.m()) * size_t(tiled_shape.n());
-    }
-
-    return bytes;
+    return UnderlyingOperator::get_workspace_size(to_underlying_arguments(args));
   }
 
   Status set(Arguments const &args, cutlass::gemm::GemmCoord const &grid_shape, void *workspace){
@@ -769,42 +769,7 @@ public:
   /// Initializes GEMM state from arguments.
   Status initialize(Arguments const &args, void *workspace = nullptr, cudaStream_t stream = nullptr) {
 
-    // Determine grid shape
-    ThreadblockSwizzle threadblock_swizzle;
-
-    cutlass::gemm::GemmCoord grid_shape = threadblock_swizzle.get_tiled_shape(
-      {args.problem_size.n(), args.problem_size.m(), args.problem_size.k()}, 
-      {ThreadblockShape::kM, args.ell_blocksize, ThreadblockShape::kK},
-      args.split_k_slices);
-    
-    grid_shape.n() *= (args.ell_blocksize + ThreadblockShape::kN - 1 ) / ThreadblockShape::kN;
-
-    if (kSplitKSerial) {
-      if (args.split_k_slices > 1) {
-        if (!workspace) {
-          return Status::kErrorWorkspaceNull;
-        }
-
-        size_t bytes = get_workspace_size(args);
-      
-        cudaError_t result = cudaMemsetAsync(workspace, 0, bytes, stream);
-
-        if (result != cudaSuccess) {
-          return Status::kErrorInternal;
-        }
-      }
-    }
-    else {
-
-      if (args.split_k_slices > 1) {
-        return Status::kErrorInvalidProblem;
-      }
-    }
-
-    // Initialize the Params structure
-    set(args, grid_shape, workspace);
-
-    return Status::kSuccess;
+    return underlying_operator_.initialize(to_underlying_arguments(args), workspace, stream);
   }
 
   /// Lightweight update given a subset of arguments
