@@ -149,7 +149,12 @@ static_assert(is_valid_tile_scheduler, "SM70 kernel does not support specializin
   can_implement(Arguments const& args) {
     bool mode_implementable = args.mode == GemmUniversalMode::kGemm or
           (args.mode == GemmUniversalMode::kBatched && rank(ProblemShape{}) == 4);
-    return mode_implementable && TileScheduler::can_implement(args.scheduler, args.hw_info);
+    // The mainloop offsets A and B by the K residue, which must keep the vector loads of a K-major operand aligned
+    auto K = cute::size<2>(args.problem_shape);
+    bool k_aligned =
+          (!cutlass::detail::is_major<1, StrideA>() || K % CollectiveMainloop::GmemTiledCopyA::NumValSrc == 0) &&
+          (!cutlass::detail::is_major<1, StrideB>() || K % CollectiveMainloop::GmemTiledCopyB::NumValSrc == 0);
+    return mode_implementable && k_aligned && TileScheduler::can_implement(args.scheduler, args.hw_info);
   }
 
   static size_t
