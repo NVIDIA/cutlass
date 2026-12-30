@@ -1294,7 +1294,6 @@ class BlockScaledDenseGemmKernel:
                     mD,
                     cta_d_tile_coord,
                     tma_store_pipe,
-                    tma_store_warp_id,
                     self.epilogue_op,
                     amax_out=mAmax,
                     accumulator_drain=accumulator_drain,
