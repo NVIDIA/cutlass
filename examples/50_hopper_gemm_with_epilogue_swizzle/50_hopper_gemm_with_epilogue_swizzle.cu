@@ -482,8 +482,8 @@ int main(int argc, char const **args) {
   using PreSwizzleLayout = Layout< Shape< Shape <_32,_4   >,_64>,
                                    Stride<Stride< _1,_2048>,_32>>;
 
-  // 128 threads loading 16 elements each (to get vectorized global stores)
-  using TileShapeS2R = Shape<_128,_16>;
+  // 128 threads loading 4 elements each (to get vectorized global stores)
+  using TileShapeS2R = Shape<_128,_4>;
 
   // Layout to ensure bank-conflict free loads & stores
   using SmemLayout = ComposedLayout<
@@ -495,8 +495,8 @@ int main(int argc, char const **args) {
   // Note : CuTe will vectorize this copy if the tiling + swizzling above were right
   using TiledCopyS2R = TiledCopy<
                          Copy_Atom<DefaultCopy, ElementAcc>,
-                         Layout< Shape<_128,_16>, 
-                                 Stride<_16,_1>>,
+                         Layout< Shape<_128,_4>,
+                                 Stride<_4,_1>>,
                          TileShapeS2R>;
 
   using Epilogue = cutlass::epilogue::collective::detail::Sm90TmaWarpSpecializedAdapter<
