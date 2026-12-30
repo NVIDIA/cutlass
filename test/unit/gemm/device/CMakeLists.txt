@@ -236,6 +236,7 @@ cutlass_test_unit_gemm_device_add_executable(
   gemm_bf16n_bf16n_f32t_tensor_op_f32_sm80.cu
   gemm_bf16t_bf16t_bf16t_tensor_op_f32_sm80.cu
   gemm_f16n_f16n_f16n_direct_store_tensor_op_f32_sm80.cu
+  gemm_universal_splitk_parallel_sm80.cu
 )
 
 cutlass_test_unit_gemm_device_add_executable(

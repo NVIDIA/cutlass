@@ -555,8 +555,10 @@ public:
       params.mode == GemmUniversalMode::kGemmSplitKParallel) {
 
       if (threadblock_tile_offset.k() + 1 < params.grid_tiled_shape.k()) {
-
-        problem_size_k = (threadblock_tile_offset.k() + 1) * params.gemm_k_size; 
+        int end_k = (threadblock_tile_offset.k() + 1) * params.gemm_k_size;
+        if (end_k < problem_size_k) {
+          problem_size_k = end_k;
+        }
       }
 
       offset_k = threadblock_tile_offset.k() * params.gemm_k_size;
@@ -644,15 +646,16 @@ public:
     int gemm_k_iterations = (problem_size_k - offset_k + Mma::Shape::kK - 1) / Mma::Shape::kK;
 
     // Compute threadblock-scoped matrix multiply-add
-    mma(
-      gemm_k_iterations, 
-      accumulators, 
-      iterator_A, 
-      iterator_B,
-      iterator_var_mean,
-      iterator_gamma_beta, 
-      accumulators);
-
+    if (gemm_k_iterations > 0) {
+      mma(
+        gemm_k_iterations, 
+        accumulators, 
+        iterator_A, 
+        iterator_B,
+        iterator_var_mean,
+        iterator_gamma_beta, 
+        accumulators);
+    }
     //
     // Epilogue
     //
