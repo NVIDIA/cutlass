@@ -87,6 +87,10 @@ class Layout(LayoutBase):
       else:
         return crd2idx(args, self.shape, self.stride)
 
+  def slice_and_offset(self, crd):
+    return (Layout(slice_(crd, self.shape), slice_(crd, self.stride)),
+            crd2idx(crd, self.shape, self.stride))
+
   # operator []    (get-i like tuples)
   def __getitem__(self, i):
     if is_tuple(self.shape):
@@ -361,7 +365,5 @@ def tiled_product(layoutA, layoutB):
   return make_layout([result[0]] + [result[1][i] for i in range(len(result[1]))])
 
 
-def slice_and_offset(crd: tuple,
-                     layout: Layout):
-  return (Layout(slice_(crd, layout.shape), slice_(crd, layout.stride)),
-          crd2idx(crd, layout.shape, layout.stride))
+def slice_and_offset(crd, layout: LayoutBase):
+  return layout.slice_and_offset(crd)

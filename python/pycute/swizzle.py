@@ -106,7 +106,15 @@ class ComposedLayout(LayoutBase):
 
   # operator ()    (map coord to idx)
   def __call__(self, *args):
+    if has_none(args):
+      crd = args[0] if len(args) == 1 else args
+      return self.slice_and_offset(crd)[0]
     return self.layoutB(self.offset + self.layoutA(*args))
+
+  def slice_and_offset(self, crd):
+    sliced, offset = slice_and_offset(crd, self.layoutA)
+    # Keep the offset inside the composition so it is applied before the swizzle.
+    return ComposedLayout(self.layoutB, self.offset + offset, sliced), 0
 
   # operator []    (get-i like tuples)
   def __getitem__(self, i):
