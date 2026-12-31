@@ -43,6 +43,35 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class TestComposition(unittest.TestCase):
+  def test_composed_layout_slice(self):
+    swizzle = Swizzle(2, 0, 2)
+    layout = ComposedLayout(swizzle, 1, Layout((4, 4)))
+    for sliced in (layout(None, 2), layout((None, 2))):
+      self.assertEqual(sliced.size(), 4)
+      for i in range(4):
+        self.assertEqual(sliced(i), swizzle(1 + i + 8))
+
+  def test_composed_layout_slice_and_offset(self):
+    layout = ComposedLayout(Swizzle(2, 0, 2), 3, Layout(((2, 3), 4), ((1, 8), 2)))
+    sliced, offset = slice_and_offset(((None, 1), None), layout)
+    self.assertEqual(offset, 0)
+    self.assertEqual(sliced.size(), 8)
+    for i in range(2):
+      for j in range(4):
+        self.assertEqual(sliced(i, j), layout((i, 1), j))
+        self.assertEqual(sliced(i, None)(j), layout((i, 1), j))
+
+  def test_slice_offset_before_and_after_composition(self):
+    base = Layout((4, 3), (3, 1))
+    column, offset = slice_and_offset((2, None), base)
+    self.assertEqual(offset, 6)
+    inner = ComposedLayout(Swizzle(2, 0, 2), 1, base)
+    outer = ComposedLayout(Swizzle(1, 1, -2), 2, inner)
+    sliced = outer(2, None)
+    for j in range(3):
+      self.assertEqual(column(j) + offset, base(2, j))
+      self.assertEqual(sliced(j), outer(2, j))
+
   def helper_test_composition(self, layoutA, layoutB):
     layoutR = composition(layoutA, layoutB)
 
