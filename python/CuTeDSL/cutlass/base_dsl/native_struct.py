@@ -10,8 +10,18 @@
 # is strictly prohibited.
 
 import builtins
-from collections.abc import Iterator
-from typing import Any, get_origin, get_type_hints
+from collections.abc import Iterator, Mapping
+import sys
+import types
+from typing import (
+    Annotated,
+    Any,
+    ForwardRef,
+    Union,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 
 from .dsl import extract_mlir_values
 from .typing import DslType
@@ -20,6 +30,132 @@ from .._mlir import ir
 from .._mlir.dialects import llvm
 
 from .._mlir_helpers import dsl_user_op
+
+
+def _has_unresolved_ref(ann: Any) -> bool:
+    """Return True if ``ann`` is or contains a string / ForwardRef annotation."""
+    if isinstance(ann, (str, ForwardRef)):
+        return True
+    return any(_has_unresolved_ref(arg) for arg in get_args(ann))
+
+
+def _collect_caller_namespaces(
+    cls: type,
+    *,
+    extra_locals: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Collect defining module globals and enclosing caller locals for PEP 563."""
+    mod = sys.modules.get(getattr(cls, "__module__", ""), None)
+    globalns: dict[str, Any] = dict(vars(mod)) if mod is not None else {}
+
+    localns: dict[str, Any] = {}
+    try:
+        frame = sys._getframe(2)
+    except ValueError:
+        frame = None
+
+    frames: list[dict[str, Any]] = []
+    while frame is not None:
+        mod_name = frame.f_globals.get("__name__", "")
+        if not isinstance(mod_name, str) or not mod_name.startswith("cutlass."):
+            frames.append(frame.f_locals)
+        frame = frame.f_back
+
+    # Populate from outermost caller inward so inner lexical scopes shadow outer ones.
+    for f_locals in reversed(frames):
+        localns.update(f_locals)
+    if extra_locals:
+        localns.update(extra_locals)
+    return globalns, localns
+
+
+def _eval_annotation_ref(
+    ann: Any, globalns: dict[str, Any], localns: dict[str, Any]
+) -> Any:
+    """Resolve string / ForwardRef annotations, including non-type DSL descriptors."""
+    if isinstance(ann, str):
+        return _eval_annotation_ref(eval(ann, globalns, localns), globalns, localns)
+    if isinstance(ann, ForwardRef):
+        return _eval_annotation_ref(
+            eval(ann.__forward_arg__, globalns, localns), globalns, localns
+        )
+    origin = get_origin(ann)
+    if origin is not None:
+        args = get_args(ann)
+        if any(_has_unresolved_ref(arg) for arg in args):
+            new_args = tuple(
+                _eval_annotation_ref(arg, globalns, localns) for arg in args
+            )
+            if origin is Union:
+                return Union[new_args]
+            if origin is types.UnionType:
+                result = new_args[0]
+                for item in new_args[1:]:
+                    result = result | item
+                return result
+            if origin is Annotated and hasattr(ann, "__metadata__"):
+                return Annotated[(new_args[0], *ann.__metadata__)]
+            if hasattr(ann, "copy_with"):
+                return ann.copy_with(new_args)
+            return (
+                origin[new_args]
+                if len(new_args) != 1
+                else origin[new_args[0]]
+            )
+    return ann
+
+
+def resolve_class_annotations(
+    cls: type, *, include_inherited: bool = False
+) -> dict[str, Any]:
+    """Resolve PEP 563 stringified and local-scope annotations on ``cls``.
+
+    Supports both standard Python types and non-``type`` DSL descriptors
+    (such as ``@cute.struct`` instances, ``cute.struct.MemRange[...]``,
+    ``cute.struct.Align[...]``, and MLIR ``ir.Type`` values) that
+    ``typing.get_type_hints()`` rejects with ``TypeError``.
+    """
+    raw = getattr(cls, "__annotations__", None)
+    if not raw and not include_inherited:
+        return {}
+
+    has_refs = bool(raw) and any(_has_unresolved_ref(v) for v in raw.values())
+    if not include_inherited and not has_refs:
+        return dict(raw)
+
+    extra_locals = (
+        {cls.__name__: cls} if isinstance(getattr(cls, "__name__", None), str) else None
+    )
+    globalns, localns = _collect_caller_namespaces(cls, extra_locals=extra_locals)
+
+    if include_inherited:
+        try:
+            return get_type_hints(
+                cls, globalns=globalns, localns=localns, include_extras=True
+            )
+        except TypeError:
+            # Annotations containing non-type DSL descriptors (e.g., ir.Type
+            # instances or MemRange) fail typing._type_check under PEP 563;
+            # evaluate per field along MRO instead.
+            resolved: dict[str, Any] = {}
+            for base in reversed(cls.__mro__):
+                base_raw = getattr(base, "__annotations__", None)
+                if not base_raw:
+                    continue
+                base_mod = sys.modules.get(getattr(base, "__module__", ""), None)
+                base_globalns = (
+                    dict(vars(base_mod)) if base_mod is not None else globalns
+                )
+                for field_name, ann in base_raw.items():
+                    resolved[field_name] = _eval_annotation_ref(
+                        ann, base_globalns, localns
+                    )
+            return resolved
+
+    return {
+        name: _eval_annotation_ref(ann, globalns, localns)
+        for name, ann in raw.items()
+    }
 
 
 def _is_constexpr_annotation(ann: type) -> bool:
@@ -172,7 +308,7 @@ def native_struct(
     """
 
     def decorate(cls: type) -> type:
-        hints = get_type_hints(cls)
+        hints = resolve_class_annotations(cls, include_inherited=True)
         if not hints:
             raise TypeError(
                 f"{cls.__name__}: @native_struct requires at least one type-annotated field"
@@ -364,7 +500,7 @@ def native_struct(
         new_cls = type(cls.__name__, cls.__bases__, attrs)
         new_cls.__module__ = cls.__module__
         new_cls.__qualname__ = cls.__qualname__
-        new_cls.__annotations__ = cls.__annotations__
+        new_cls.__annotations__ = dict(hints)
         if cls.__doc__ is not None:
             new_cls.__doc__ = cls.__doc__
         return new_cls

@@ -18,6 +18,7 @@ from typing import Any
 
 import cutlass
 from cutlass import cute
+from cutlass.base_dsl.native_struct import resolve_class_annotations
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import lir as _lir_ir
 from cutlass._mlir.dialects.core import OperationTypeEnum
@@ -212,7 +213,10 @@ class B32PayloadCodec:
         """
         annotations = getattr(struct_cls, "_annotations", None)
         if annotations is None:
-            annotations = getattr(struct_cls, "__annotations__", None)
+            if isinstance(struct_cls, type):
+                annotations = resolve_class_annotations(struct_cls)
+            else:
+                annotations = getattr(struct_cls, "__annotations__", None)
         if not annotations:
             raise TypeError(
                 "B32PayloadCodec.from_struct expects a cute.struct or "
