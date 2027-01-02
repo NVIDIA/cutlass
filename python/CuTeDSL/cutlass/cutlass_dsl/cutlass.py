@@ -614,6 +614,60 @@ def _format_pipeline_section(pipeline: _CompilerPipeline, options: str) -> str:
     return f"{name}{{{options}}}" if options else name
 
 
+def _canonical_tvm_ffi_value(value: Any) -> Any:
+    """Convert TVM-FFI spec objects to a deterministic JSON-serializable structure."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if value is inspect.Parameter.empty:
+        return "<empty>"
+    if isinstance(value, enum.Enum):
+        return {
+            "__enum__": f"{type(value).__module__}.{type(value).__qualname__}",
+            "value": _canonical_tvm_ffi_value(value.value),
+        }
+    if isinstance(value, bytes):
+        return {"__bytes__": value.hex()}
+    if isinstance(value, ir.Type):
+        return {"__ir_type__": str(value)}
+    if isinstance(value, type):
+        return {"__type__": f"{value.__module__}.{value.__qualname__}"}
+    if isinstance(value, (list, tuple)):
+        return [_canonical_tvm_ffi_value(v) for v in value]
+    if isinstance(value, dict):
+        return [
+            [str(k), _canonical_tvm_ffi_value(v)]
+            for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+        ]
+    if isinstance(value, (set, frozenset)):
+        return sorted(
+            (_canonical_tvm_ffi_value(v) for v in value),
+            key=lambda x: str(x),
+        )
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {
+            "__dataclass__": f"{type(value).__module__}.{type(value).__qualname__}",
+            "fields": {
+                f.name: _canonical_tvm_ffi_value(getattr(value, f.name))
+                for f in dataclasses.fields(value)
+            },
+        }
+    mod = getattr(value, "__module__", "")
+    if isinstance(mod, str) and mod.startswith("tvm_ffi"):
+        return {
+            "__tvm_ffi__": f"{type(value).__module__}.{type(value).__qualname__}:{value}"
+        }
+    if hasattr(value, "__dict__"):
+        return {
+            "__obj__": f"{type(value).__module__}.{type(value).__qualname__}",
+            "attrs": {
+                k: _canonical_tvm_ffi_value(v)
+                for k, v in sorted(vars(value).items())
+                if not callable(v)
+            },
+        }
+    return repr(value)
+
+
 class CutlassBaseDSL(BaseDSL):
     """This abstract class provides a DSL for Cutlass."""
 
@@ -1358,6 +1412,71 @@ class CutlassBaseDSL(BaseDSL):
         )
         return requires_workspace_query_func
 
+    def _resolve_tvm_ffi_args_spec(
+        self,
+        function_name: str,
+        signature: inspect.Signature,
+        full_args: Any,
+        full_kwargs: Any,
+        adapted_args: list[Any] | None = None,
+    ) -> tuple[Any, Any, Any] | None:
+        """Compute TVM-FFI argument specs when TVM-FFI is enabled, or None."""
+        if not self.compile_options.enable_tvm_ffi:
+            return None
+        if self._tvm_ffi_args_spec_converter is None:
+            from cutlass.cute._tvm_ffi_args_spec_converter import (
+                attach_args_spec_converter,
+            )
+
+            attach_args_spec_converter(self)
+        assert self._tvm_ffi_args_spec_converter is not None
+        try:
+            return self._tvm_ffi_args_spec_converter(
+                function_name,
+                signature,
+                full_args or (),
+                full_kwargs or {},
+                adapted_args,
+            )
+        except ModuleNotFoundError:
+            # Defer missing-tvm_ffi diagnostic to compile_and_cache.
+            return None
+
+    def get_extra_module_hash_bytes(
+        self,
+        function_name: str,
+        sig: inspect.Signature,
+        args: tuple[Any, ...],
+        kwonlyargs: dict[str, Any],
+        adapted_args: list[Any] | None = None,
+    ) -> bytes:
+        """Mix TVM-FFI ABI / kwargs / dataclass / launch-check state into the cache key."""
+        import hashlib
+        import json
+
+        enable_tvm_ffi = bool(self.compile_options.enable_tvm_ffi)
+        debug_launch_check = bool(self.compile_options.debug_launch_check)
+        resolved = (
+            self._resolve_tvm_ffi_args_spec(
+                function_name, sig, args, kwonlyargs, adapted_args
+            )
+            if enable_tvm_ffi
+            else None
+        )
+        self._cached_tvm_ffi_resolved = (
+            (function_name, sig, resolved) if resolved is not None else None
+        )
+        payload = {
+            "enable_tvm_ffi": enable_tvm_ffi,
+            "debug_launch_check": debug_launch_check,
+            "tvm_ffi_spec": (
+                _canonical_tvm_ffi_value(resolved) if resolved is not None else None
+            ),
+        }
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).digest()
+
     def compile_and_cache(
         self,
         module: ir.Module,
@@ -1413,20 +1532,33 @@ class CutlassBaseDSL(BaseDSL):
             )
             from cutlass.base_dsl.tvm_ffi_builder import attach_ffi_func
 
-            if self._tvm_ffi_args_spec_converter is None:
-                from cutlass.cute._tvm_ffi_args_spec_converter import (
-                    attach_args_spec_converter,
-                )
+            cached_resolved = getattr(self, "_cached_tvm_ffi_resolved", None)
+            if (
+                cached_resolved is not None
+                and cached_resolved[0] == function_name
+                and cached_resolved[1] == signature
+            ):
+                self._cached_tvm_ffi_resolved = None
+                (
+                    tvm_ffi_spec_params,
+                    kwargs_wrapper_spec,
+                    map_dataclass_to_tuple,
+                ) = cached_resolved[2]
+            else:
+                if self._tvm_ffi_args_spec_converter is None:
+                    from cutlass.cute._tvm_ffi_args_spec_converter import (
+                        attach_args_spec_converter,
+                    )
 
-                attach_args_spec_converter(self)
-            assert self._tvm_ffi_args_spec_converter is not None
-            (
-                tvm_ffi_spec_params,
-                kwargs_wrapper_spec,
-                map_dataclass_to_tuple,
-            ) = self._tvm_ffi_args_spec_converter(
-                function_name, signature, full_args, full_kwargs, adapted_args
-            )
+                    attach_args_spec_converter(self)
+                assert self._tvm_ffi_args_spec_converter is not None
+                (
+                    tvm_ffi_spec_params,
+                    kwargs_wrapper_spec,
+                    map_dataclass_to_tuple,
+                ) = self._tvm_ffi_args_spec_converter(
+                    function_name, signature, full_args, full_kwargs, adapted_args
+                )
             tvm_ffi_provider = TVMFFICuteCallProvider(
                 function_name, has_gpu_module=self.num_kernels > 0
             )
@@ -1434,12 +1566,19 @@ class CutlassBaseDSL(BaseDSL):
 
             # ensure we run the postprocessor hook after the compiler has run its passes
             def post_compile_hook(module: ir.Module) -> None:
-                with module.context, module.operation.location:
-                    if self.compile_options.debug_launch_check:
-                        from cutlass.base_dsl.tvm_ffi_builder.tvm_ffi_builder import (
-                            TVMFFIFunctionBuilder,
-                        )
+                from cutlass.base_dsl.tvm_ffi_builder.tvm_ffi_builder import (
+                    TVMFFIFunctionBuilder,
+                )
 
+                with module.context, module.operation.location:
+                    # When reloading a lowered module from the on-disk file cache,
+                    # the TVM-FFI wrapper and preflight instrumentation are already
+                    # attached under the exact TVM-FFI-keyed module_hash.
+                    if TVMFFIFunctionBuilder(module)._module_symbol_exists(
+                        module, f"__tvm_ffi_{function_name}"
+                    ):
+                        return
+                    if self.compile_options.debug_launch_check:
                         # debug{launch-check} changes the module bytecode here,
                         # so it is naturally represented in the JIT cache key.
                         TVMFFIFunctionBuilder(

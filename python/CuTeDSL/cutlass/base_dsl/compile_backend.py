@@ -179,7 +179,7 @@ class CompilerBackend(ABC):
         fn: JitCompiledFunction,
         load_from_file_cache: bool,
     ) -> None:
-        if not ctx.cache_enabled:
+        if not ctx.cache_enabled or fn.engine is None:
             return
 
         assert ctx.module_hash is not None

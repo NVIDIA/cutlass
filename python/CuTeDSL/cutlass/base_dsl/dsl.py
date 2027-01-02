@@ -291,8 +291,14 @@ class DSLSingletonMeta(type):
     _stacktrace_filter_disabled: ClassVar[bool] = False
 
     def __call__(cls, *args: Any, **kwargs: Any) -> Any:
+        # Lock-free fast path once the concrete singleton exists.
+        if cls is not BaseDSL:
+            existing = cls._instances.get(cls)
+            if existing is not None:
+                return existing
         with cls._lock:
-            log().info(f"DSLSingletonMeta __call__ for {cls}")
+            if log().isEnabledFor(logging.INFO):
+                log().info(f"DSLSingletonMeta __call__ for {cls}")
             if cls is BaseDSL:
                 # If one is querying a BaseDSL which is abstract, returns an arbitrary instance of a concrete subclass should be fine.
                 # Here we just return the first instance of a concrete subclass.
@@ -303,7 +309,8 @@ class DSLSingletonMeta(type):
             elif cls not in cls._instances:
                 instance = super().__call__(*args, **kwargs)
                 cls._instances[cls] = instance
-            log().info(f"Active DSL singleton instances: {cls._instances}")
+            if log().isEnabledFor(logging.INFO):
+                log().info(f"Active DSL singleton instances: {cls._instances}")
             return cls._instances[cls]
 
     def clear_instances(cls) -> None:
@@ -1740,12 +1747,29 @@ class BaseDSL(metaclass=DSLSingletonMeta):
 
         return version_hash
 
+    def get_extra_module_hash_bytes(
+        self,
+        function_name: str,
+        sig: inspect.Signature,
+        args: tuple[Any, ...],
+        kwonlyargs: dict[str, Any],
+        adapted_args: list[Any] | None = None,
+    ) -> bytes:
+        """Return subclass-specific cache key bytes mixed into ``get_module_hash``.
+
+        Subclasses (such as ``CutlassBaseDSL`` for TVM-FFI post-compile ABI
+        specs) override this to include lowering inputs that are attached after
+        MLIR tracing and would otherwise collide on the same pre-hook bytecode.
+        """
+        return b""
+
     def get_module_hash(
         self,
         module: ir.Module,
         function_name: str,
         *,
         extra_link_libs: tuple[str, ...] = (),
+        extra_cache_key: bytes = b"",
     ) -> str:
         s = io.BytesIO()
         module.operation.write_bytecode(s)
@@ -1756,6 +1780,9 @@ class BaseDSL(metaclass=DSLSingletonMeta):
         for lib in extra_link_libs:
             s.write(b"\0extra_link_lib\0")
             s.write(os.fsencode(lib))
+        if extra_cache_key:
+            s.write(b"\0extra_cache_key\0")
+            s.write(extra_cache_key)
         hash_obj = self.get_version().copy()
         hash_obj.update(s.getvalue())
         module_hash = hash_obj.hexdigest()
@@ -1964,6 +1991,7 @@ class BaseDSL(metaclass=DSLSingletonMeta):
         *,
         no_cache: bool = False,
         extra_link_libs: tuple[str, ...] = (),
+        adapted_args: list[Any] | None = None,
     ) -> tuple[ir.Module, str | None, Any]:
         def build_ir_module() -> tuple[ir.Module, Any]:
             loc = self.get_ir_location(location)
@@ -2079,10 +2107,18 @@ class BaseDSL(metaclass=DSLSingletonMeta):
             self._run_trace_finalize_hooks(module, function_name)
             module_hash = None
             if not no_cache:
+                extra_cache_key = self.get_extra_module_hash_bytes(
+                    function_name,
+                    sig,
+                    args,
+                    kwonlyargs,
+                    adapted_args=adapted_args,
+                )
                 module_hash = self.get_module_hash(
                     module,
                     function_name,
                     extra_link_libs=extra_link_libs,
+                    extra_cache_key=extra_cache_key,
                 )
             return self.build_module(module, function_name), module_hash, result
 
@@ -2314,6 +2350,7 @@ class BaseDSL(metaclass=DSLSingletonMeta):
         # reset decorator location after the compilation is done.
         self.decorator_location = None
         self._arch_checked = False
+        self._cached_tvm_ffi_resolved = None
 
     def extract_dynamic_args(
         self,
@@ -2506,6 +2543,7 @@ class BaseDSL(metaclass=DSLSingletonMeta):
                     location=location,
                     no_cache=no_cache,
                     extra_link_libs=extra_link_libs,
+                    adapted_args=adapted_args,
                 )
 
                 # add ffi bitcode sources to link options
@@ -2889,10 +2927,6 @@ class BaseDSL(metaclass=DSLSingletonMeta):
         ):
             no_cache = True
             self.print_warning("Cache is disabled as user wants to generate PTX/ASM.")
-
-        if not no_cache and compile_only:
-            no_cache = True
-            self.print_warning("Cache is disabled as user wants to compile only.")
 
         # Get signature of the function
         sig = self._get_signature(funcBody)
