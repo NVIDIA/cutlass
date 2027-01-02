@@ -36,6 +36,7 @@ tail arguments are still packed as pointer slots.
 import abc
 import array
 import ctypes
+from functools import lru_cache
 import inspect
 import io
 from typing import (
@@ -466,6 +467,282 @@ def _convert_python_pointer_arg(
     return arg, False
 
 
+_FAST_PATH_FALLBACK = object()
+
+# Byte-aligned scalar types that marshal directly to a single ctypes cell
+# without intermediate Numeric wrapper / list allocation.
+_SCALAR_INT8 = 0
+_SCALAR_INT16 = 1
+_SCALAR_INT32 = 2
+_SCALAR_INT64 = 3
+_SCALAR_UINT8 = 4
+_SCALAR_UINT16 = 5
+_SCALAR_UINT32 = 6
+_SCALAR_UINT64 = 7
+_SCALAR_FLOAT32 = 8
+_SCALAR_FLOAT64 = 9
+_SCALAR_BOOL = 10
+
+_CUDA_HANDLE_KIND = 11
+_DIRECT_CPTR_KIND = 12
+_TORCH_MEMREF_KIND = 13
+
+_I32_MIN = -(1 << 31)
+_I32_MAX = (1 << 31) - 1
+_I64_MIN = -(1 << 63)
+_I64_MAX = (1 << 63) - 1
+
+
+def _get_torch_dtype_map() -> dict[Any, Any]:
+    """Return cached mapping from byte-aligned CuTe Numeric types to torch.dtype."""
+    cached = getattr(_get_torch_dtype_map, "_cache", None)
+    if cached is not None:
+        return cached
+    import torch
+
+    mapping: dict[Any, Any] = {
+        t.Boolean: torch.bool,
+        t.Int8: torch.int8,
+        t.Int16: torch.int16,
+        t.Int32: torch.int32,
+        t.Int64: torch.int64,
+        t.Uint8: torch.uint8,
+        t.Uint16: getattr(torch, "uint16", None),
+        t.Uint32: getattr(torch, "uint32", None),
+        t.Uint64: getattr(torch, "uint64", None),
+        t.Float16: torch.float16,
+        t.BFloat16: torch.bfloat16,
+        t.Float32: torch.float32,
+        t.Float64: torch.float64,
+        t.Float8E4M3FN: getattr(torch, "float8_e4m3fn", None),
+        t.Float8E5M2: getattr(torch, "float8_e5m2", None),
+    }
+    mapping = {k: v for k, v in mapping.items() if v is not None}
+    _get_torch_dtype_map._cache = mapping  # type: ignore[attr-defined]
+    return mapping
+
+
+def _make_scalar_slot_spec(ann: Any) -> tuple[int, int, int] | None:
+    """Build a fast scalar packing spec for 1-pointer ctypes-marshalable types."""
+    specs: dict[Any, tuple[int, int, int]] = {
+        t.Int8: (_SCALAR_INT8, -128, 127),
+        t.Int16: (_SCALAR_INT16, -32768, 32767),
+        t.Int32: (_SCALAR_INT32, _I32_MIN, _I32_MAX),
+        t.Int64: (_SCALAR_INT64, _I64_MIN, _I64_MAX),
+        t.Uint8: (_SCALAR_UINT8, 0, 255),
+        t.Uint16: (_SCALAR_UINT16, 0, 65535),
+        t.Uint32: (_SCALAR_UINT32, 0, (1 << 32) - 1),
+        t.Uint64: (_SCALAR_UINT64, 0, -1),
+        t.Float32: (_SCALAR_FLOAT32, 0, 0),
+        t.TFloat32: (_SCALAR_FLOAT32, 0, 0),
+        t.Float64: (_SCALAR_FLOAT64, 0, 0),
+        t.Boolean: (_SCALAR_BOOL, 0, 0),
+    }
+    return specs.get(ann)
+
+
+@lru_cache(maxsize=64)
+def _memref_struct_type(
+    n_shapes: int, n_strides: int, stride_is_32bit: bool
+) -> type[ctypes.Structure]:
+    """Return a cached ctypes.Structure matching cute::abi::MemRef flat layout."""
+    fields: list[tuple[str, Any]] = [("data_ptr", ctypes.c_uint64)]
+    for k in range(n_shapes):
+        fields.append((f"s{k}", ctypes.c_int32))
+    st_type = ctypes.c_int32 if stride_is_32bit else ctypes.c_int64
+    for j in range(n_strides):
+        fields.append((f"d{j}", st_type))
+    return type(f"_MemRef_{n_shapes}_{n_strides}_{int(stride_is_32bit)}", (ctypes.Structure,), {"_fields_": fields})
+
+
+def _write_flat_memref_u32(
+    buf: Any,
+    ptr: int,
+    dyn_shape_indices: tuple[int, ...],
+    dyn_stride_indices: tuple[int, ...],
+    dyn_shape_u32_offsets: tuple[int, ...],
+    dyn_stride_u32_offsets: tuple[int, ...],
+    stride_is_32bit: bool,
+    shape: Sequence[int],
+    strides: Sequence[int],
+) -> bool:
+    """Write a flat dynamic CuTe MemRef descriptor into ``buf`` (c_uint32 array).
+
+    Returns ``False`` without mutating caller-visible invariants if any dynamic
+    shape or stride falls outside the target integer width.
+    """
+    buf[0] = ptr & 0xFFFFFFFF
+    buf[1] = (ptr >> 32) & 0xFFFFFFFF
+    for d, off in zip(dyn_shape_indices, dyn_shape_u32_offsets):
+        s = shape[d]
+        if s < 0 or s > _I32_MAX:
+            return False
+        buf[off] = s
+    if stride_is_32bit:
+        for d, off in zip(dyn_stride_indices, dyn_stride_u32_offsets):
+            st = strides[d]
+            if st < _I32_MIN or st > _I32_MAX:
+                return False
+            buf[off] = st & 0xFFFFFFFF
+    else:
+        for d, off in zip(dyn_stride_indices, dyn_stride_u32_offsets):
+            st = strides[d]
+            if st < _I64_MIN or st > _I64_MAX:
+                return False
+            buf[off] = st & 0xFFFFFFFF
+            buf[off + 1] = (st >> 32) & 0xFFFFFFFF
+    return True
+
+
+def _build_torch_memref_spec(
+    rt_tensor: Any,
+) -> tuple[Any, tuple[Any, ...]] | None:
+    """Derive and self-verify a flat-memref fast-pack spec from a compile-time _Tensor.
+
+    Returns ``(slot_spec, keepalive)`` where ``slot_spec`` retains no reference
+    to the compile-time tensor storage. Performs a one-time byte-for-byte check
+    against ``DLTensorWrapper.build_memref_desc`` so the fast path can never
+    drift from the runtime C ABI.
+    """
+    get_spec = getattr(rt_tensor, "_get_fast_memref_spec", None)
+    if get_spec is None:
+        return None
+    raw = get_spec()
+    if raw is None:
+        return None
+    dtype, device_type, static_shape, static_stride, stride_is_32bit, layout_spec = raw
+    if static_stride is None:
+        return None
+    torch_dtype_map = _get_torch_dtype_map()
+    torch_dtype = torch_dtype_map.get(dtype)
+    if torch_dtype is None:
+        return None
+
+    layout_mode = layout_spec[0]
+    rank = len(static_shape)
+    if layout_mode == "layout_dynamic":
+        leading_dim = layout_spec[1]
+        dyn_shape_mask = layout_spec[2]
+        dyn_stride_mask = layout_spec[3]
+        if len(dyn_shape_mask) != rank or len(dyn_stride_mask) != rank:
+            return None
+        if not all(m in (0, 1) for m in dyn_shape_mask) or not all(
+            m in (0, 1) for m in dyn_stride_mask
+        ):
+            return None
+        dyn_shape_indices = tuple(d for d, m in enumerate(dyn_shape_mask) if m)
+        dyn_stride_indices = tuple(d for d, m in enumerate(dyn_stride_mask) if m)
+        compact_mode = -1
+        compact_stride_order: tuple[int, ...] | None = None
+        compact_divisibility = 1
+    elif layout_mode == "compact_shape_dynamic":
+        compact_mode = layout_spec[1]
+        compact_stride_order = layout_spec[2]
+        compact_divisibility = layout_spec[3]
+        dyn_shape_mask = layout_spec[4]
+        dyn_stride_mask = layout_spec[5]
+        leading_dim = None
+        if len(dyn_shape_mask) != rank or len(dyn_stride_mask) != rank:
+            return None
+        if not all(m in (0, 1) for m in dyn_shape_mask) or not all(
+            m in (0, 1) for m in dyn_stride_mask
+        ):
+            return None
+        if compact_stride_order is None:
+            # Deduce default compact stride order from compile-time strides (innermost first).
+            compact_stride_order = tuple(
+                sorted(range(rank), key=lambda d: (static_stride[d], d))
+            )
+        if len(compact_stride_order) != rank:
+            return None
+        dyn_shape_indices = tuple(d for d, m in enumerate(dyn_shape_mask) if m)
+        dyn_stride_indices = tuple(d for d, m in enumerate(dyn_stride_mask) if m)
+    elif layout_mode == "static":
+        if layout_spec[1] != rank:
+            return None
+        leading_dim = None
+        dyn_shape_mask = (0,) * rank
+        dyn_stride_mask = (0,) * rank
+        dyn_shape_indices = ()
+        dyn_stride_indices = ()
+        compact_mode = -1
+        compact_stride_order = None
+        compact_divisibility = 1
+    else:
+        return None
+
+    # Compute exact byte offsets matching cute::abi::MemRef flat descriptor:
+    #   offset 0:                 void* data (8 bytes)
+    #   offset 8:                 int32_t dyn_shapes[N] (4 * N bytes)
+    #   [optional 4B align pad]:  present when dyn_strides is i64 and offset % 8 != 0
+    #   offset S:                 int64_t/int32_t dyn_strides[M]
+    byte_off = 8 + 4 * len(dyn_shape_indices)
+    if dyn_stride_indices and not stride_is_32bit and (byte_off & 7):
+        byte_off += 4
+    dyn_shape_u32_offsets = tuple(2 + k for k in range(len(dyn_shape_indices)))
+    if stride_is_32bit:
+        dyn_stride_u32_offsets = tuple(
+            (byte_off // 4) + j for j in range(len(dyn_stride_indices))
+        )
+        total_bytes = byte_off + 4 * len(dyn_stride_indices)
+    else:
+        dyn_stride_u32_offsets = tuple(
+            (byte_off // 4) + 2 * j for j in range(len(dyn_stride_indices))
+        )
+        total_bytes = byte_off + 8 * len(dyn_stride_indices)
+    buf_u32_len = max(2, ((total_bytes + 7) // 8) * 2)
+
+    # Self-verify byte-for-byte against build_memref_desc on the compile-time tensor.
+    try:
+        wrapper = rt_tensor._dltensor_wrapper
+        data_ptr = wrapper.data_ptr
+        c_ptrs = rt_tensor.__c_pointers__()
+        if len(c_ptrs) != 1:
+            return None
+        check_buf = (ctypes.c_uint32 * buf_u32_len)()
+        if not _write_flat_memref_u32(
+            check_buf,
+            data_ptr,
+            dyn_shape_indices,
+            dyn_stride_indices,
+            dyn_shape_u32_offsets,
+            dyn_stride_u32_offsets,
+            stride_is_32bit,
+            static_shape,
+            static_stride,
+        ):
+            return None
+        if ctypes.string_at(c_ptrs[0], buf_u32_len * 4) != bytes(check_buf):
+            return None
+    except Exception:
+        return None
+
+    # Keep the compile-time tensor's memref capsule alive only if needed; the
+    # slot spec itself stores purely immutable Python primitives and types.
+    _ = rt_tensor
+    slot_spec = (
+        _TORCH_MEMREF_KIND,
+        torch_dtype,
+        device_type,
+        rank,
+        stride_is_32bit,
+        dyn_shape_indices,
+        dyn_stride_indices,
+        dyn_shape_u32_offsets,
+        dyn_stride_u32_offsets,
+        buf_u32_len,
+        layout_mode,
+        leading_dim,
+        tuple(dyn_stride_mask),
+        static_shape,
+        static_stride,
+        compact_mode,
+        compact_stride_order,
+        compact_divisibility,
+    )
+    return slot_spec, None
+
+
 class ExecutionArgs:
     """Runtime argument binder for compiled JIT functions.
 
@@ -505,6 +782,7 @@ class ExecutionArgs:
         # Whether the function was compiled with ``None`` in each argument slot,
         # or "unknown" when the compile-time arguments were not recorded.
         self._compiled_with_none: list[Any] = ["unknown"] * self._meta.arg_count
+        self._fast_slot_specs: list[Any] = [None] * self._meta.arg_count
         # When True (set when debugging mode is ON), generate_execution_args
         # runs thorough per-argument validation that is otherwise skipped to
         # keep the launch path fast.
@@ -521,6 +799,7 @@ class ExecutionArgs:
         if adapter_scope != self._jit_arg_adapter_scope:
             self._jit_arg_adapter_scope = adapter_scope
             self._tls = threading.local()
+            self._fast_slot_specs = [None] * self._meta.arg_count
 
     @property
     def has_pointer_address_arg_specs(self) -> bool:
@@ -610,6 +889,94 @@ class ExecutionArgs:
         self._has_tvm_ffi_wrapped_arg_specs = any(
             spec is not None for spec in tvm_ffi_wrapped_arg_specs
         )
+        self._record_fast_slot_specs(input_args)
+
+    def _record_fast_slot_specs(self, input_args: Sequence[Any]) -> None:
+        """Record static per-slot fast-launch specs from compile-time arguments.
+
+        Only immutable type/layout metadata is stored; no references to
+        compile-time tensor storage are retained.
+        """
+        arg_count = self._meta.arg_count
+        fast_specs: list[Any] = [None] * arg_count
+        if self._full_arg_check or self._has_pointer_address_arg_specs:
+            self._fast_slot_specs = fast_specs
+            return
+
+        # Lazily inspect runtime _Tensor type if cute.runtime is loaded.
+        runtime_tensor_type: type | None = None
+        cute_runtime_mod = sys.modules.get("cutlass.cute.runtime")
+        if cute_runtime_mod is not None:
+            runtime_tensor_type = getattr(cute_runtime_mod, "_Tensor", None)
+
+        # Lazily inspect CudaHandleAdapter subclasses if loaded.
+        cuda_handle_type: type | None = None
+        cuda_handle_mod = sys.modules.get("cutlass.base_dsl.runtime.cuda_handle_adapter")
+        if cuda_handle_mod is not None:
+            cuda_handle_type = getattr(cuda_handle_mod, "CudaHandleAdapter", None)
+
+        with JitArgAdapterRegistry.using_scope(self._jit_arg_adapter_scope):
+            for index, arg in enumerate(input_args):
+                ann = self._meta.annotated_types[index]
+                if self._meta.numeric_flags[index]:
+                    fast_specs[index] = _make_scalar_slot_spec(ann)
+                    continue
+
+                if runtime_tensor_type is not None and type(arg) is runtime_tensor_type:
+                    built = _build_torch_memref_spec(arg)
+                    if built is not None:
+                        fast_specs[index] = built[0]
+                        continue
+
+                if cuda_handle_type is not None and isinstance(arg, cuda_handle_type):
+                    fast_specs[index] = (_CUDA_HANDLE_KIND, type(arg))
+                    continue
+
+                adapter = JitArgAdapterRegistry.get_registered_adapter(arg)
+                if adapter is not None:
+                    # Avoid calling adapters for arbitrary user types unless they
+                    # are known fast-eligible runtime adapters.
+                    adapter_mod = getattr(adapter, "__module__", "")
+                    if (
+                        adapter_mod == "cutlass.cute.runtime"
+                        and getattr(adapter, "__name__", "") == "TensorAdapter"
+                    ):
+                        try:
+                            adapted = adapter(arg)
+                            inner = getattr(adapted, "_arg", None)
+                            if inner is not None:
+                                built = _build_torch_memref_spec(inner)
+                                if built is not None:
+                                    fast_specs[index] = built[0]
+                                    continue
+                        except Exception:
+                            pass
+                    elif (
+                        cuda_handle_type is not None
+                        and isinstance(adapter, type)
+                        and issubclass(adapter, cuda_handle_type)
+                    ):
+                        fast_specs[index] = (_CUDA_HANDLE_KIND, type(arg))
+                        continue
+
+                cptr_method = getattr(arg, "__c_pointers__", None)
+                if cptr_method is not None:
+                    try:
+                        cptrs = cptr_method()
+                        if len(cptrs) == 1:
+                            fast_specs[index] = (_DIRECT_CPTR_KIND, type(arg))
+                            continue
+                    except Exception:
+                        pass
+
+        self._fast_slot_specs = fast_specs
+
+    def can_use_fast_launch(self) -> bool:
+        """Return True when every runtime parameter slot has a fast-pack spec."""
+        if self._full_arg_check or self._has_pointer_address_arg_specs:
+            return False
+        specs = self._fast_slot_specs
+        return bool(specs) and all(s is not None for s in specs)
 
     def convert_python_pointer_args_for_tvm_ffi(
         self, args: tuple[Any, ...], kwargs: dict[str, Any]
@@ -862,37 +1229,42 @@ class ExecutionArgs:
         else:
             input_args = self.get_rectified_args(args, kwargs)
 
-        if self._full_arg_check:
-            JitArgAdapterRegistry.call_with_scope(
-                self._jit_arg_adapter_scope, self._validate_args_full, input_args
-            )
-
-        for index, arg in enumerate(input_args):
-            pointer_arg, is_pointer_address = _convert_python_pointer_arg(
-                arg, self._pointer_address_arg_specs[index]
-            )
-            if is_pointer_address:
-                adapted_args.append(pointer_arg)
-                exe_arg_chunks[index] = get_c_pointers(pointer_arg)
-                continue
-
-            cptr_method = getattr(arg, "__c_pointers__", None)
-            if cptr_method is not None:
-                exe_arg_chunks[index] = cptr_method()
-                continue
-
-            if self._meta.numeric_flags[index]:
-                arg = t.cast(arg, self._meta.annotated_types[index])  # type: ignore[arg-type]
-                exe_arg_chunks[index] = get_c_pointers(arg)
-            else:
-                cache = adapter_caches[index]
-                exe_arg_chunks[index] = JitArgAdapterRegistry.call_with_scope(
-                    self._jit_arg_adapter_scope,
-                    self._adapt_and_get_c_pointers,
-                    arg,
-                    cache,
-                    adapted_args,
+        def _fill_all_args() -> None:
+            for index, arg in enumerate(input_args):
+                pointer_arg, is_pointer_address = _convert_python_pointer_arg(
+                    arg, self._pointer_address_arg_specs[index]
                 )
+                if is_pointer_address:
+                    adapted_args.append(pointer_arg)
+                    exe_arg_chunks[index] = get_c_pointers(pointer_arg)
+                    continue
+
+                cptr_method = getattr(arg, "__c_pointers__", None)
+                if cptr_method is not None:
+                    exe_arg_chunks[index] = cptr_method()
+                    continue
+
+                if self._meta.numeric_flags[index]:
+                    arg = t.cast(arg, self._meta.annotated_types[index])  # type: ignore[arg-type]
+                    exe_arg_chunks[index] = get_c_pointers(arg)
+                else:
+                    cache = adapter_caches[index]
+                    exe_arg_chunks[index] = self._adapt_and_get_c_pointers(
+                        arg, cache, adapted_args
+                    )
+
+        if self._full_arg_check:
+            def _validate_and_fill() -> None:
+                self._validate_args_full(input_args)
+                _fill_all_args()
+
+            JitArgAdapterRegistry.call_with_scope(
+                self._jit_arg_adapter_scope, _validate_and_fill
+            )
+        else:
+            JitArgAdapterRegistry.call_with_scope(
+                self._jit_arg_adapter_scope, _fill_all_args
+            )
 
         exe_args = [p for chunk in exe_arg_chunks for p in chunk]  # type: ignore[union-attr]
 
@@ -1283,6 +1655,407 @@ def _pyir_validate_spec_reentry(
     _validate(spec, execution_args, args, kwargs)
 
 
+def _make_scalar_cell(kind: int) -> Any:
+    """Allocate a single ctypes cell for a fast-packed scalar argument."""
+    if kind == _SCALAR_INT8:
+        return ctypes.c_int8()
+    if kind == _SCALAR_INT16:
+        return ctypes.c_int16()
+    if kind == _SCALAR_INT32:
+        return ctypes.c_int32()
+    if kind == _SCALAR_INT64:
+        return ctypes.c_int64()
+    if kind == _SCALAR_UINT8:
+        return ctypes.c_uint8()
+    if kind == _SCALAR_UINT16:
+        return ctypes.c_uint16()
+    if kind == _SCALAR_UINT32:
+        return ctypes.c_uint32()
+    if kind == _SCALAR_UINT64:
+        return ctypes.c_uint64()
+    if kind == _SCALAR_FLOAT32:
+        return ctypes.c_float()
+    if kind == _SCALAR_FLOAT64:
+        return ctypes.c_double()
+    if kind == _SCALAR_BOOL:
+        return ctypes.c_uint8()
+    raise ValueError(f"Unsupported scalar kind: {kind}")
+
+
+def _check_auto_leading_dim(
+    strides: Sequence[int],
+    shape: Sequence[int],
+    expected_mask: tuple[int, ...],
+) -> bool:
+    """Match DLTensorWrapper.mark_layout_dynamic(None) stride-mask deduction."""
+    unit_mode = -1
+    for d, st in enumerate(strides):
+        if st == 1:
+            if unit_mode == -1:
+                unit_mode = d
+            else:
+                unit_mode = -2
+                break
+    if unit_mode == -2:
+        for d, (st, sh) in enumerate(zip(strides, shape)):
+            if st == 1 and sh > 1:
+                if unit_mode == -2:
+                    unit_mode = d
+                else:
+                    return False
+        if unit_mode == -2:
+            return False
+    if unit_mode >= 0:
+        for d, st in enumerate(strides):
+            if d == unit_mode or st == 0:
+                if expected_mask[d] != 0:
+                    return False
+            elif expected_mask[d] != 1:
+                return False
+    else:
+        for m in expected_mask:
+            if m != 1:
+                return False
+    return True
+
+
+def _make_memref_slot_packer(
+    spec: tuple[Any, ...],
+    buf: Any,
+    packed_args: Any,
+    slot_idx: int,
+    torch_tensor_type: type,
+    runtime_tensor_type: type,
+) -> Callable[[Any], bool]:
+    """Build a tight per-slot packer for flat dynamic/static runtime _Tensor slots."""
+    (
+        _,
+        expected_torch_dtype,
+        device_type,
+        rank,
+        stride_is_32bit,
+        dyn_shape_indices,
+        dyn_stride_indices,
+        dyn_shape_u32_offsets,
+        dyn_stride_u32_offsets,
+        _,
+        layout_mode,
+        leading_dim,
+        expected_dyn_stride_mask,
+        expected_static_shape,
+        expected_static_stride,
+        compact_mode,
+        compact_stride_order,
+        compact_divisibility,
+    ) = spec
+    is_cuda = device_type == "cuda"
+    st_lo = _I32_MIN if stride_is_32bit else _I64_MIN
+    st_hi = _I32_MAX if stride_is_32bit else _I64_MAX
+
+    # Struct-backed fast descriptor buffer for all-dynamic-shape layouts where
+    # ctypes.Structure writes data_ptr/shapes/strides directly in C.
+    s_buf: Any = None
+    d_field_names: tuple[str, ...] = ()
+    if layout_mode != "static" and len(dyn_shape_indices) == rank:
+        struct_cls = _memref_struct_type(
+            rank, len(dyn_stride_indices), stride_is_32bit
+        )
+        s_buf = struct_cls.from_buffer(buf)
+        d_field_names = tuple(f"d{j}" for j in range(len(dyn_stride_indices)))
+
+    def _write_fields(
+        ptr: int, shape: Sequence[int], strides: Sequence[int]
+    ) -> bool:
+        if s_buf is not None:
+            s_buf.data_ptr = ptr
+            for k, fname in enumerate(_SHAPE_FIELD_NAMES[rank]):
+                v = shape[k]
+                if v < 0 or v > _I32_MAX:
+                    return False
+                setattr(s_buf, fname, v)
+            for d, fname in zip(dyn_stride_indices, d_field_names):
+                st = strides[d]
+                if st < st_lo or st > st_hi:
+                    return False
+                setattr(s_buf, fname, st)
+            return True
+        return _write_flat_memref_u32(
+            buf,
+            ptr,
+            dyn_shape_indices,
+            dyn_stride_indices,
+            dyn_shape_u32_offsets,
+            dyn_stride_u32_offsets,
+            stride_is_32bit,
+            shape,
+            strides,
+        )
+
+    def _pack_runtime_tensor(arg: Any) -> bool:
+        cptrs = arg.__c_pointers__()
+        if len(cptrs) != 1:
+            return False
+        packed_args[slot_idx] = cptrs[0]
+        return True
+
+    if layout_mode == "static":
+        c_u64_buf = ctypes.c_uint64.from_buffer(buf)
+
+        def _pack_static(arg: Any) -> bool:
+            arg_type = type(arg)
+            if arg_type is torch_tensor_type:
+                if (
+                    arg.dtype is not expected_torch_dtype
+                    or arg.ndim != rank
+                    or (not arg.is_cuda if is_cuda else not arg.is_cpu)
+                    or arg.is_conj()
+                    or arg.is_neg()
+                ):
+                    return False
+                if (
+                    arg.shape != expected_static_shape
+                    or arg.stride() != expected_static_stride
+                ):
+                    return False
+                c_u64_buf.value = arg.data_ptr()
+                return True
+            return arg_type is runtime_tensor_type and _pack_runtime_tensor(arg)
+
+        return _pack_static
+
+    if layout_mode == "layout_dynamic":
+        if leading_dim is None:
+            # Unrolled hot path for 2D row-major/col-major dynamic layouts.
+            if s_buf is not None and rank == 2:
+                m0, m1 = expected_dyn_stride_mask
+                d0_idx = dyn_stride_indices[0] if dyn_stride_indices else -1
+                n_st = len(dyn_stride_indices)
+
+                def _pack_2d_auto(arg: Any) -> bool:
+                    arg_type = type(arg)
+                    if arg_type is torch_tensor_type:
+                        if (
+                            arg.dtype is not expected_torch_dtype
+                            or arg.ndim != 2
+                            or (not arg.is_cuda if is_cuda else not arg.is_cpu)
+                            or arg.is_conj()
+                            or arg.is_neg()
+                        ):
+                            return False
+                        st0, st1 = arg.stride()
+                        if st1 == 1:
+                            if m1 != 0 or (st0 == 0 and m0 != 0) or (st0 != 0 and m0 != 1):
+                                return False
+                        elif st0 == 1:
+                            if m0 != 0 or (st1 == 0 and m1 != 0) or (st1 != 0 and m1 != 1):
+                                return False
+                        elif m0 != 1 or m1 != 1:
+                            return False
+                        sh0, sh1 = arg.shape
+                        if sh0 < 0 or sh0 > _I32_MAX or sh1 < 0 or sh1 > _I32_MAX:
+                            return False
+                        s_buf.data_ptr = arg.data_ptr()
+                        s_buf.s0 = sh0
+                        s_buf.s1 = sh1
+                        if n_st == 1:
+                            st = st0 if d0_idx == 0 else st1
+                            if st < st_lo or st > st_hi:
+                                return False
+                            s_buf.d0 = st
+                        elif n_st == 2:
+                            if (
+                                st0 < st_lo
+                                or st0 > st_hi
+                                or st1 < st_lo
+                                or st1 > st_hi
+                            ):
+                                return False
+                            s_buf.d0 = st0
+                            s_buf.d1 = st1
+                        return True
+                    return arg_type is runtime_tensor_type and _pack_runtime_tensor(arg)
+
+                return _pack_2d_auto
+
+            def _pack_layout_auto(arg: Any) -> bool:
+                arg_type = type(arg)
+                if arg_type is torch_tensor_type:
+                    if (
+                        arg.dtype is not expected_torch_dtype
+                        or arg.ndim != rank
+                        or (not arg.is_cuda if is_cuda else not arg.is_cpu)
+                        or arg.is_conj()
+                        or arg.is_neg()
+                    ):
+                        return False
+                    strides = arg.stride()
+                    shape = arg.shape
+                    if not _check_auto_leading_dim(
+                        strides, shape, expected_dyn_stride_mask
+                    ):
+                        return False
+                    return _write_fields(arg.data_ptr(), shape, strides)
+                return arg_type is runtime_tensor_type and _pack_runtime_tensor(arg)
+
+            return _pack_layout_auto
+
+        def _pack_layout_fixed(arg: Any) -> bool:
+            arg_type = type(arg)
+            if arg_type is torch_tensor_type:
+                if (
+                    arg.dtype is not expected_torch_dtype
+                    or arg.ndim != rank
+                    or (not arg.is_cuda if is_cuda else not arg.is_cpu)
+                    or arg.is_conj()
+                    or arg.is_neg()
+                ):
+                    return False
+                strides = arg.stride()
+                if (
+                    strides[leading_dim] != 1
+                    or expected_dyn_stride_mask[leading_dim] != 0
+                ):
+                    return False
+                return _write_fields(arg.data_ptr(), arg.shape, strides)
+            return arg_type is runtime_tensor_type and _pack_runtime_tensor(arg)
+
+        return _pack_layout_fixed
+
+    # compact_shape_dynamic
+    static_dims = tuple(
+        (d, expected_static_shape[d])
+        for d in range(rank)
+        if d not in dyn_shape_indices
+    )
+
+    def _pack_compact(arg: Any) -> bool:
+        arg_type = type(arg)
+        if arg_type is torch_tensor_type:
+            if (
+                arg.dtype is not expected_torch_dtype
+                or arg.ndim != rank
+                or (not arg.is_cuda if is_cuda else not arg.is_cpu)
+                or arg.is_conj()
+                or arg.is_neg()
+            ):
+                return False
+            shape = arg.shape
+            if compact_divisibility > 1 and (
+                shape[compact_mode] % compact_divisibility
+            ) != 0:
+                return False
+            for sh in shape:
+                if sh == 0:
+                    return False
+            for d, expected_s in static_dims:
+                if shape[d] != expected_s:
+                    return False
+            strides = arg.stride()
+            expected_st = 1
+            for d in compact_stride_order:  # type: ignore[union-attr]
+                if strides[d] != expected_st:
+                    return False
+                expected_st *= shape[d]
+            return _write_fields(arg.data_ptr(), shape, strides)
+        return arg_type is runtime_tensor_type and _pack_runtime_tensor(arg)
+
+    return _pack_compact
+
+
+_SHAPE_FIELD_NAMES: dict[int, tuple[str, ...]] = {
+    r: tuple(f"s{k}" for k in range(r)) for r in range(1, 9)
+}
+
+
+def _make_slot_packer(
+    spec: tuple[Any, ...],
+    buf: Any,
+    packed_args: Any,
+    slot_idx: int,
+    torch_tensor_type: type | None,
+    runtime_tensor_type: type | None,
+) -> Callable[[Any], bool]:
+    """Build a tight per-slot packer closure for the compiled launch fast path."""
+    kind = spec[0]
+    if kind == _TORCH_MEMREF_KIND:
+        assert torch_tensor_type is not None and runtime_tensor_type is not None
+        return _make_memref_slot_packer(
+            spec, buf, packed_args, slot_idx, torch_tensor_type, runtime_tensor_type
+        )
+
+    if kind == _CUDA_HANDLE_KIND:
+        handle_type = spec[1]
+
+        def _pack_handle(arg: Any) -> bool:
+            if type(arg) is not handle_type:
+                return False
+            packed_args[slot_idx] = arg.getPtr()
+            return True
+
+        return _pack_handle
+
+    if kind == _DIRECT_CPTR_KIND:
+        expected_type = spec[1]
+
+        def _pack_direct_cptr(arg: Any) -> bool:
+            if type(arg) is not expected_type:
+                return False
+            cptrs = arg.__c_pointers__()
+            if len(cptrs) != 1:
+                return False
+            packed_args[slot_idx] = cptrs[0]
+            return True
+
+        return _pack_direct_cptr
+
+    # Scalar numeric kinds
+    cell = buf
+    if kind == _SCALAR_INT32:
+        def _pack_i32(arg: Any) -> bool:
+            if type(arg) is int and _I32_MIN <= arg <= _I32_MAX:
+                cell.value = arg
+                return True
+            return False
+
+        return _pack_i32
+    if kind == _SCALAR_FLOAT32 or kind == _SCALAR_FLOAT64:
+        def _pack_float(arg: Any) -> bool:
+            if type(arg) is float:
+                cell.value = arg
+                return True
+            return False
+
+        return _pack_float
+    if kind == _SCALAR_INT64:
+        def _pack_i64(arg: Any) -> bool:
+            if type(arg) is int and _I64_MIN <= arg <= _I64_MAX:
+                cell.value = arg
+                return True
+            return False
+
+        return _pack_i64
+    if kind == _SCALAR_BOOL:
+        def _pack_bool(arg: Any) -> bool:
+            if type(arg) is bool:
+                cell.value = 1 if arg else 0
+                return True
+            return False
+
+        return _pack_bool
+
+    min_val, max_val = spec[1], spec[2]
+
+    def _pack_other_scalar(arg: Any) -> bool:
+        if type(arg) is not int or arg < min_val:
+            return False
+        if max_val >= 0 and arg > max_val:
+            return False
+        cell.value = arg
+        return True
+
+    return _pack_other_scalar
+
+
 class JitExecutor:
     """An executable function that can be called to launch a device kernel.
 
@@ -1335,6 +2108,162 @@ class JitExecutor:
         else:
             self._kernel_ptrs = None
         self._tls = threading.local()
+        self._fast_launch: Callable[[tuple[Any, ...]], Any] | None = (
+            self._build_fast_launch()
+        )
+
+    def _build_fast_launch(self) -> Callable[[tuple[Any, ...]], Any] | None:
+        """Build a zero-allocation thread-local fast launch closure if eligible."""
+        if self.profiler is not None or self._pyir_spec is not None:
+            return None
+        if (
+            self._get_invoke_packed_args_func is not type(self)._get_invoke_packed_args
+            or type(self)._get_invoke_packed_args is not JitExecutor._get_invoke_packed_args
+            or type(self).run_compiled_program is not JitExecutor.run_compiled_program
+        ):
+            return None
+        execution_args = getattr(self.jit_module, "execution_args", None)
+        if execution_args is None or not execution_args.can_use_fast_launch():
+            return None
+        if (
+            type(execution_args).generate_execution_args
+            is not ExecutionArgs.generate_execution_args
+            or type(execution_args)._generate_execution_args
+            is not ExecutionArgs._generate_execution_args
+        ):
+            return None
+        if getattr(self.jit_module, "total_added_arguments", 0) != 0:
+            return None
+
+        specs = tuple(execution_args._fast_slot_specs)
+        has_torch_memref = any(s[0] == _TORCH_MEMREF_KIND for s in specs)
+        torch_tensor_type: type | None = None
+        runtime_tensor_type: type | None = None
+        if has_torch_memref:
+            import torch
+
+            cute_runtime_mod = sys.modules.get("cutlass.cute.runtime")
+            if cute_runtime_mod is None:
+                return None
+            runtime_tensor_type = getattr(cute_runtime_mod, "_Tensor", None)
+            if runtime_tensor_type is None:
+                return None
+            torch_tensor_type = torch.Tensor
+
+        executor = self
+
+        def _get_thread_state() -> tuple[Any, Any, tuple[Callable[[Any], bool], ...]]:
+            state = getattr(executor._tls, "fast_state", None)
+            if state is not None:
+                return state
+            n_base = len(specs)
+            total_args = n_base + executor._num_extra_args
+            packed = (ctypes.c_void_p * total_args)()
+            cuda_res = executor.cuda_result
+            idx = n_base
+            if executor._has_cuda_result:
+                packed[idx] = ctypes.addressof(cuda_res)
+                idx += 1
+            if executor._kernel_ptrs is not None:
+                for ptr in executor._kernel_ptrs:
+                    packed[idx] = ptr
+                    idx += 1
+            bufs: list[Any] = []
+            packers: list[Callable[[Any], bool]] = []
+            for slot_idx, slot_spec in enumerate(specs):
+                kind = slot_spec[0]
+                if kind == _TORCH_MEMREF_KIND:
+                    buf = (ctypes.c_uint32 * slot_spec[9])()
+                    packed[slot_idx] = ctypes.addressof(buf)
+                    bufs.append(buf)
+                    packers.append(
+                        _make_slot_packer(
+                            slot_spec,
+                            buf,
+                            packed,
+                            slot_idx,
+                            torch_tensor_type,
+                            runtime_tensor_type,
+                        )
+                    )
+                elif kind <= _SCALAR_BOOL:
+                    cell = _make_scalar_cell(kind)
+                    packed[slot_idx] = ctypes.addressof(cell)
+                    bufs.append(cell)
+                    packers.append(
+                        _make_slot_packer(
+                            slot_spec,
+                            cell,
+                            packed,
+                            slot_idx,
+                            torch_tensor_type,
+                            runtime_tensor_type,
+                        )
+                    )
+                else:
+                    packers.append(
+                        _make_slot_packer(
+                            slot_spec,
+                            None,
+                            packed,
+                            slot_idx,
+                            torch_tensor_type,
+                            runtime_tensor_type,
+                        )
+                    )
+            state = (packed, cuda_res, tuple(packers))
+            executor._tls.fast_state = state
+            return state
+
+        # Eagerly initialize current thread's fast state so subsequent launches
+        # avoid extra initialization overhead.
+        _get_thread_state()
+        capi_func = self.capi_func
+        has_cuda_result = self._has_cuda_result
+        n_base = len(specs)
+
+        if n_base <= 8:
+            def _fast_call_unrolled(args: tuple[Any, ...]) -> Any:
+                tls = executor._tls
+                state = getattr(tls, "fast_state", None)
+                if state is None:
+                    state = _get_thread_state()
+                packed, cuda_res, cur_packers = state
+                for p, a in zip(cur_packers, args):
+                    if not p(a):
+                        return _FAST_PATH_FALLBACK
+                capi_func(packed)
+                if has_cuda_result:
+                    error_code = cuda_res.value
+                    if error_code == 0:
+                        return error_code
+                    raise cuda_helpers.create_cuda_runtime_error(
+                        error_code, cuda_helpers.cudart.cudaError_t
+                    )
+                return None
+
+            return _fast_call_unrolled
+
+        def _fast_call(args: tuple[Any, ...]) -> Any:
+            tls = executor._tls
+            state = getattr(tls, "fast_state", None)
+            if state is None:
+                state = _get_thread_state()
+            packed, cuda_res, cur_packers = state
+            for idx, arg in enumerate(args):
+                if not cur_packers[idx](arg):
+                    return _FAST_PATH_FALLBACK
+            capi_func(packed)
+            if has_cuda_result:
+                error_code = cuda_res.value
+                if error_code == 0:
+                    return error_code
+                raise cuda_helpers.create_cuda_runtime_error(
+                    error_code, cuda_helpers.cudart.cudaError_t
+                )
+            return None
+
+        return _fast_call
 
     @property
     def cuda_result(self) -> Any:
@@ -1419,6 +2348,15 @@ class JitExecutor:
                 args,
                 kwargs,
             )
+        elif (
+            not kwargs
+            and self._fast_launch is not None
+            and len(args) == self.jit_module.execution_args._meta.arg_count
+            and type(self).generate_execution_args is JitExecutor.generate_execution_args
+        ):
+            res = self._fast_launch(args)
+            if res is not _FAST_PATH_FALLBACK:
+                return res
         exe_args, adapted_args = self.generate_execution_args(*args, **kwargs)
         return self.run_compiled_program(exe_args)
 
@@ -1786,12 +2724,24 @@ class JitCompiledFunction:
                 args,
                 kwargs,
             )
+        executor = self._default_executor
+        if executor is not None:  # Only lock on first call
+            fast = executor._fast_launch
+            if (
+                fast is not None
+                and not kwargs
+                and len(args) == self.execution_args._meta.arg_count
+            ):
+                res = fast(args)
+                if res is not _FAST_PATH_FALLBACK:
+                    return res
+            exe_args, adapted_args = self.execution_args.generate_execution_args(
+                args, kwargs
+            )
+            return executor.run_compiled_program(exe_args)
         exe_args, adapted_args = self.execution_args.generate_execution_args(
             args, kwargs
         )
-        executor = self._default_executor
-        if executor is not None:  # Only lock on first call
-            return executor.run_compiled_program(exe_args)
         return self.run_compiled_program(exe_args)
 
     def run_compiled_program(self, exe_args: list[Any]) -> int | None:

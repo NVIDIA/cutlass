@@ -175,6 +175,40 @@ class _Pointer(Pointer):
         return (self.dtype, self._addr_space, self._assumed_align)
 
 
+# Shared lock serializing first-time ``__c_pointers__`` descriptor creation
+# across ``_Tensor`` instances without allocating a per-instance Lock on every
+# ``from_dlpack`` call.
+_C_POINTERS_INIT_LOCK = threading.Lock()
+
+# Byte-aligned scalar dtypes eligible for direct flat-memref marshalling
+# (excludes packed sub-byte dtypes whose logical DLPack shape differs from
+# their storage tensor shape).
+_FAST_MEMREF_DTYPES = frozenset(
+    {
+        t
+        for name in (
+            "Boolean",
+            "Int8",
+            "Int16",
+            "Int32",
+            "Int64",
+            "Uint8",
+            "Uint16",
+            "Uint32",
+            "Uint64",
+            "Float16",
+            "BFloat16",
+            "Float32",
+            "Float64",
+            "Float8E4M3FN",
+            "Float8E5M2",
+        )
+        if (t := getattr(__import__("cutlass.base_dsl.typing", fromlist=[name]), name, None))
+        is not None
+    }
+)
+
+
 class _Tensor(Tensor):
     def __init__(
         self,
@@ -208,8 +242,7 @@ class _Tensor(Tensor):
         self._dtype: Any = None
         self._use_32bit_stride = use_32bit_stride
         self._c_pointers_cache: Optional[List[int]] = None
-        # Serializes the first call to ``__c_pointers__``; see there.
-        self._c_pointers_lock = threading.Lock()
+        self._dynamic_layout_spec: Optional[tuple[Any, ...]] = None
 
     @property  # type: ignore[misc]
     def __class__(self) -> Type[Tensor]:  # type: ignore[override]
@@ -253,6 +286,12 @@ class _Tensor(Tensor):
         """
         self.load_dltensor()
         self._dltensor_wrapper.mark_layout_dynamic(leading_dim)
+        self._dynamic_layout_spec = (
+            "layout_dynamic",
+            leading_dim,
+            tuple(self._dltensor_wrapper.get_dynamic_shapes_mask()),
+            tuple(self._dltensor_wrapper.get_dynamic_strides_mask()),
+        )
         return self
 
     def mark_compact_shape_dynamic(
@@ -294,6 +333,14 @@ class _Tensor(Tensor):
         self.load_dltensor()
         self._dltensor_wrapper.mark_compact_shape_dynamic(
             mode, stride_order, divisibility
+        )
+        self._dynamic_layout_spec = (
+            "compact_shape_dynamic",
+            mode,
+            tuple(stride_order) if stride_order is not None else None,
+            divisibility,
+            tuple(self._dltensor_wrapper.get_dynamic_shapes_mask()),
+            tuple(self._dltensor_wrapper.get_dynamic_strides_mask()),
         )
         return self
     @property
@@ -450,7 +497,7 @@ class _Tensor(Tensor):
         # read-only tensors), so we need to protect the cache with a lock.
         cache = self._c_pointers_cache
         if cache is None:
-            with self._c_pointers_lock:
+            with _C_POINTERS_INIT_LOCK:
                 cache = self._c_pointers_cache
                 if cache is None:
                     self.load_dltensor()
@@ -460,6 +507,41 @@ class _Tensor(Tensor):
                     cache = [_cute_ir.pycapsule_get_pointer(self._memref_desc)]
                     self._c_pointers_cache = cache
         return cache
+
+    def _get_fast_memref_spec(self) -> Optional[tuple[Any, ...]]:
+        """Return immutable static metadata for direct flat-memref marshalling.
+
+        Holds no reference to tensor storage. Returns ``None`` when the tensor
+        uses an unsupported feature (TVM-FFI, sub-byte dtype, or non-global/host
+        address space).
+        """
+        if hasattr(self, "_tvm_ffi_tensor"):
+            return None
+        self.load_dltensor()
+        wrapper = self._dltensor_wrapper
+        dtype = self._dtype if self._dtype is not None else wrapper.dtype
+        if dtype not in _FAST_MEMREF_DTYPES:
+            return None
+        addr_space = _as_address_space(wrapper.address_space)
+        if addr_space == AddressSpace.gmem:
+            device_type = "cuda"
+        elif addr_space == AddressSpace.generic:
+            device_type = "cpu"
+        else:
+            return None
+        shape = tuple(wrapper.shape)
+        stride = tuple(wrapper.stride) if wrapper.stride is not None else None
+        spec = self._dynamic_layout_spec
+        if spec is None:
+            spec = ("static", len(shape))
+        return (
+            dtype,
+            device_type,
+            shape,
+            stride,
+            self._use_32bit_stride,
+            spec,
+        )
 
     def __get_mlir_types__(self) -> List[ir.Type]:
         return [self.mlir_type]
@@ -846,7 +928,12 @@ def from_dlpack(
     """
     # If the environment variable `CUTE_DSL_ENABLE_TVM_FFI` is set to True, the tensor will be converted to
     # a TVM-FFI function compatible tensor.
-    enable_tvm_ffi = enable_tvm_ffi or _CuTeDSL._get_dsl().envar.enable_tvm_ffi
+    if not enable_tvm_ffi:
+        dsl_inst = _CuTeDSL._instances.get(_CuTeDSL)
+        if dsl_inst is not None:
+            enable_tvm_ffi = dsl_inst.envar.enable_tvm_ffi
+        else:
+            enable_tvm_ffi = _CuTeDSL._get_dsl().envar.enable_tvm_ffi
     res = _Tensor(
         tensor_dlpack,
         assumed_align=assumed_align,
