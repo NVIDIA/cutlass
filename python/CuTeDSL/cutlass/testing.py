@@ -287,6 +287,68 @@ def _gc_disabled() -> Iterator[None]:
             gc.enable()
 
 
+@contextmanager
+def _nvtx_range(nvtx_mod: Any, tag: Optional[str]) -> Iterator[None]:
+    """Start and end an NVTX range safely when ``tag`` is set."""
+    if tag is None:
+        yield
+        return
+    print(f"Starting nvtx tag {tag}")
+    range_id = nvtx_mod.start_range(tag)
+    try:
+        yield
+    finally:
+        nvtx_mod.end_range(range_id)
+
+
+@contextmanager
+def _capture_cuda_graph(
+    stream: cuda_driver.CUstream,
+    fn: Callable[[], Any],
+    *,
+    begin_err_msg: str,
+    end_err_msg: str,
+) -> Iterator[Any]:
+    """Capture ``fn()`` on ``stream`` into a ``cudaGraph_t`` and destroy it on exit."""
+    with _gc_disabled():
+        err = cuda_runtime.cudaStreamBeginCapture(
+            stream,
+            cuda_runtime.cudaStreamCaptureMode.cudaStreamCaptureModeThreadLocal,
+        )
+        _cuda_success(err, begin_err_msg)
+
+        try:
+            fn()
+        except BaseException:
+            try:
+                end_err, aborted_graph = cuda_runtime.cudaStreamEndCapture(stream)
+                if (
+                    end_err == cuda_runtime.cudaError_t.cudaSuccess
+                    and aborted_graph is not None
+                ):
+                    cuda_runtime.cudaGraphDestroy(aborted_graph)
+            except Exception:
+                pass
+            raise
+
+        err, graph = cuda_runtime.cudaStreamEndCapture(stream)
+        _cuda_success(err, end_err_msg)
+
+    try:
+        yield graph
+    finally:
+        err = cuda_runtime.cudaGraphDestroy(graph)
+        _cuda_success(err, "Error on destroying graph")
+
+
+def _destroy_events(start_event: Any, end_event: Any) -> None:
+    """Destroy both timing events even if the first destroy call fails."""
+    err_start = cuda_driver.cuEventDestroy(start_event)
+    err_end = cuda_driver.cuEventDestroy(end_event)
+    _cuda_success(err_start, "Error on destroying event")
+    _cuda_success(err_end, "Error on destroying event")
+
+
 def _create_timing_events(
     stream: cuda_driver.CUstream,
 ) -> tuple[cuda_driver.CUevent, cuda_driver.CUevent]:
@@ -539,6 +601,7 @@ def benchmark(
     :return: The benchmark time in microseconds
     :rtype: float
     """
+    nvtx: Any = None
     try:
         import nvtx
     except ImportError:
@@ -600,14 +663,14 @@ def benchmark(
         l2_flush_bytes = num_l2_cache_bytes * 2
         err, cache_ptr = cuda_driver.cuMemAlloc(int(l2_flush_bytes))
         _cuda_success(err, "Error on allocating memory")
-
-        err = cuda_driver.cuMemsetD32Async(
-            cache_ptr, 0, int(l2_flush_bytes // 4), stream
-        )
-        _cuda_success(err, "Error on memset")
-
-        err = cuda_driver.cuMemFree(cache_ptr)
-        _cuda_success(err, "Error on freeing memory")
+        try:
+            err = cuda_driver.cuMemsetD32Async(
+                cache_ptr, 0, int(l2_flush_bytes // 4), stream
+            )
+            _cuda_success(err, "Error on memset")
+        finally:
+            err = cuda_driver.cuMemFree(cache_ptr)
+            _cuda_success(err, "Error on freeing memory")
 
     def _loop_and_call_kernel(iterations: int, workspace_index: int = 0) -> int:
         for _ in range(iterations):
@@ -641,12 +704,14 @@ def benchmark(
             return _measure_with_cuda_event(kernel_launcher)
 
         cupti_profiler.start()
-        kernel_launcher()
+        try:
+            kernel_launcher()
 
-        err = cuda_runtime.cudaDeviceSynchronize()
-        _cuda_success(err, "Error on synchronizing device")
-
-        cupti_profiler.stop()
+            err = cuda_runtime.cudaDeviceSynchronize()
+            _cuda_success(err, "Error on synchronizing device")
+        finally:
+            if cupti_profiler._is_active:
+                cupti_profiler.stop()
         duration_ms = cupti_profiler.get_duration()
         return duration_ms
 
@@ -678,166 +743,140 @@ def benchmark(
         _cuda_success(err, "Error on querying elapsed time")
         return duration_ms
 
-    # =========================================================================
-    # Branch 1: CUDA Graphs mode - Capture and replay kernel execution
-    # =========================================================================
-    if use_cuda_graphs:
-        if hasattr(callable, "_dsl_cls"):
-            raise TypeError(
-                "Uncompiled @cute.jit function cannot be captured into a CUDA Graph. "
-                "Use cute.compile() first, or wrap compiled calls in a plain function."
-            )
+    try:
+        # =====================================================================
+        # Branch 1: CUDA Graphs mode - Capture and replay kernel execution
+        # =====================================================================
+        if use_cuda_graphs:
+            if hasattr(callable, "_dsl_cls"):
+                raise TypeError(
+                    "Uncompiled @cute.jit function cannot be captured into a CUDA Graph. "
+                    "Use cute.compile() first, or wrap compiled calls in a plain function."
+                )
 
-        # ---------------------------------------------------------------------
-        # Step 1: Capture warmup graph
-        # ---------------------------------------------------------------------
-        import gc as _gc
+            # -----------------------------------------------------------------
+            # Step 1: Capture warmup graph
+            # -----------------------------------------------------------------
+            # Disable GC during capture to prevent __del__ methods (e.g., cudaFree)
+            # from invalidating the capture with a non-capturable CUDA call.
+            gc.collect()
+            warmup_workspace_idx = 0
 
-        # Disable GC during capture to prevent __del__ methods (e.g., cudaFree)
-        # from invalidating the capture with a non-capturable CUDA call.
-        _gc.collect()
-        _gc.disable()
-        err = cuda_runtime.cudaStreamBeginCapture(
-            stream, cuda_runtime.cudaStreamCaptureMode.cudaStreamCaptureModeThreadLocal
-        )
-        _cuda_success(err, "Error on beginning warmup stream capture")
+            def _capture_warmup() -> None:
+                nonlocal warmup_workspace_idx
+                warmup_workspace_idx = _loop_and_call_kernel(warmup_iterations)
 
-        try:
-            warmup_workspace_idx = _loop_and_call_kernel(warmup_iterations)
-        except Exception:
-            _gc.enable()
-            try:
-                cuda_runtime.cudaStreamEndCapture(stream)
-            except Exception:
-                pass
-            raise
+            with _capture_cuda_graph(
+                stream,
+                _capture_warmup,
+                begin_err_msg="Error on beginning warmup stream capture",
+                end_err_msg="Error on ending warmup stream capture",
+            ) as warmup_graph:
+                # Validate warmup graph node count
+                # Each kernel launch should produce at least one graph node
+                err, _, warmup_node_count = cuda_runtime.cudaGraphGetNodes(warmup_graph)
+                _cuda_success(err, "Error on querying warmup graph nodes")
+                # Use >= since one host function may launch multiple kernels
+                if warmup_node_count < warmup_iterations:
+                    raise ValueError(
+                        "CUDA stream passed to benchmark does not match the stream the kernel was launched in"
+                    )
 
-        err, warmup_graph = cuda_runtime.cudaStreamEndCapture(stream)
-        _gc.enable()
-        _cuda_success(err, "Error on ending warmup stream capture")
+                # -------------------------------------------------------------
+                # Step 2: Capture profiling graph
+                # -------------------------------------------------------------
+                gc.collect()
+                with _capture_cuda_graph(
+                    stream,
+                    lambda: _loop_and_call_kernel(iterations, warmup_workspace_idx),
+                    begin_err_msg="Error on beginning profiling stream capture",
+                    end_err_msg="Error on ending profiling stream capture",
+                ) as profiling_graph:
+                    # ---------------------------------------------------------
+                    # Step 3: Instantiate executable graphs
+                    # ---------------------------------------------------------
+                    graph_execs: list[Any] = []
+                    try:
+                        err, warmup_graph_exec = cuda_runtime.cudaGraphInstantiate(
+                            warmup_graph, 0
+                        )
+                        _cuda_success(err, "Error on instantiating warmup graph")
+                        graph_execs.append(warmup_graph_exec)
 
-        # Validate warmup graph node count
-        # Each kernel launch should produce at least one graph node
-        err, _, warmup_node_count = cuda_runtime.cudaGraphGetNodes(warmup_graph)
-        _cuda_success(err, "Error on querying warmup graph nodes")
-        # Use >= since one host function may launch multiple kernels
-        if warmup_node_count < warmup_iterations:
-            raise ValueError(
-                "CUDA stream passed to benchmark does not match the stream the kernel was launched in"
-            )
+                        err, profiling_graph_exec = cuda_runtime.cudaGraphInstantiate(
+                            profiling_graph, 0
+                        )
+                        _cuda_success(err, "Error on instantiating profiling graph")
+                        graph_execs.append(profiling_graph_exec)
 
-        # ---------------------------------------------------------------------
-        # Step 2: Capture profiling graph
-        # ---------------------------------------------------------------------
-        _gc.collect()
-        _gc.disable()
-        err = cuda_runtime.cudaStreamBeginCapture(
-            stream, cuda_runtime.cudaStreamCaptureMode.cudaStreamCaptureModeThreadLocal
-        )
-        _cuda_success(err, "Error on beginning profiling stream capture")
+                        # -----------------------------------------------------
+                        # Step 4: Execute warmup graph (cache warming)
+                        # -----------------------------------------------------
+                        err = cuda_runtime.cudaGraphLaunch(warmup_graph_exec, stream)
+                        _cuda_success(err, "Error on launching warmup graph")
 
-        try:
-            _loop_and_call_kernel(iterations, warmup_workspace_idx)
-        except Exception:
-            _gc.enable()
-            try:
-                cuda_runtime.cudaStreamEndCapture(stream)
-            except Exception:
-                pass
-            raise
+                        # -----------------------------------------------------
+                        # Step 5: Profile execution using selected profiler
+                        # -----------------------------------------------------
+                        def launch_profiling_graph() -> None:
+                            err = cuda_runtime.cudaGraphLaunch(
+                                profiling_graph_exec, stream
+                            )
+                            _cuda_success(err, "Error on launching profiling graph")
 
-        err, profiling_graph = cuda_runtime.cudaStreamEndCapture(stream)
-        _gc.enable()
-        _cuda_success(err, "Error on ending profiling stream capture")
+                        with _nvtx_range(nvtx, nvtx_tag):
+                            if use_cupti:
+                                elapsed_time = _measure_with_cupti(
+                                    launch_profiling_graph
+                                )
+                            else:
+                                elapsed_time = _measure_with_cuda_event(
+                                    launch_profiling_graph
+                                )
+                    finally:
+                        first_destroy_err = None
+                        for graph_exec in reversed(graph_execs):
+                            destroy_err = cuda_runtime.cudaGraphExecDestroy(graph_exec)
+                            if (
+                                first_destroy_err is None
+                                and destroy_err != cuda_runtime.cudaError_t.cudaSuccess
+                            ):
+                                first_destroy_err = destroy_err
+                        if first_destroy_err is not None:
+                            _cuda_success(
+                                first_destroy_err,
+                                "Error on destroying graph executable",
+                            )
 
-        # ---------------------------------------------------------------------
-        # Step 3: Instantiate executable graphs
-        # ---------------------------------------------------------------------
-        err, warmup_graph_exec = cuda_runtime.cudaGraphInstantiate(warmup_graph, 0)
-        _cuda_success(err, "Error on instantiating warmup graph")
-        err, profiling_graph_exec = cuda_runtime.cudaGraphInstantiate(
-            profiling_graph, 0
-        )
-        _cuda_success(err, "Error on instantiating profiling graph")
+        # =====================================================================
+        # Branch 2: CUPTI profiler mode (without CUDA Graphs)
+        # =====================================================================
+        elif use_cupti:
+            with _gc_disabled():
+                # Warmup iterations to stabilize GPU state
+                warmup_workspace_idx = _loop_and_call_kernel(warmup_iterations)
 
-        # ---------------------------------------------------------------------
-        # Step 4: Execute warmup graph (cache warming)
-        # ---------------------------------------------------------------------
-        err = cuda_runtime.cudaGraphLaunch(warmup_graph_exec, stream)
-        _cuda_success(err, "Error on launching warmup graph")
+                def run_profiling_iterations() -> None:
+                    _loop_and_call_kernel(iterations, warmup_workspace_idx)
 
-        # ---------------------------------------------------------------------
-        # Step 5: Profile execution using selected profiler
-        # ---------------------------------------------------------------------
-        def launch_profiling_graph() -> None:
-            err = cuda_runtime.cudaGraphLaunch(profiling_graph_exec, stream)
-            _cuda_success(err, "Error on launching profiling graph")
+                with _nvtx_range(nvtx, nvtx_tag):
+                    elapsed_time = _measure_with_cupti(run_profiling_iterations)
 
-        if nvtx_tag is not None:
-            print(f"Starting nvtx tag {nvtx_tag}")
-            range_id = nvtx.start_range(nvtx_tag)
-
-        if use_cupti:
-            elapsed_time = _measure_with_cupti(launch_profiling_graph)
+        # =====================================================================
+        # Branch 3: CUDA event profiler mode (default)
+        # =====================================================================
         else:
-            elapsed_time = _measure_with_cuda_event(launch_profiling_graph)
+            with _gc_disabled():
+                # Warmup iterations to stabilize GPU state
+                warmup_workspace_idx = _loop_and_call_kernel(warmup_iterations)
 
-        if nvtx_tag is not None:
-            nvtx.end_range(range_id)
+                def run_profiling_iterations() -> None:
+                    _loop_and_call_kernel(iterations, warmup_workspace_idx)
 
-        # ---------------------------------------------------------------------
-        # Step 6: Cleanup - Destroy graph executables
-        # ---------------------------------------------------------------------
-        err = cuda_runtime.cudaGraphExecDestroy(warmup_graph_exec)
-        _cuda_success(err, "Error on destroying warmup graph executable")
-        err = cuda_runtime.cudaGraphExecDestroy(profiling_graph_exec)
-        _cuda_success(err, "Error on destroying profiling graph executable")
-
-    # =========================================================================
-    # Branch 2: CUPTI profiler mode (without CUDA Graphs)
-    # =========================================================================
-    elif use_cupti:
-        with _gc_disabled():
-            # Warmup iterations to stabilize GPU state
-            warmup_workspace_idx = _loop_and_call_kernel(warmup_iterations)
-
-            if nvtx_tag is not None:
-                print(f"Starting nvtx tag {nvtx_tag}")
-                range_id = nvtx.start_range(nvtx_tag)
-
-            def run_profiling_iterations() -> None:
-                _loop_and_call_kernel(iterations, warmup_workspace_idx)
-
-            elapsed_time = _measure_with_cupti(run_profiling_iterations)
-
-            if nvtx_tag is not None:
-                nvtx.end_range(range_id)
-
-    # =========================================================================
-    # Branch 3: CUDA event profiler mode (default)
-    # =========================================================================
-    else:
-        with _gc_disabled():
-            # Warmup iterations to stabilize GPU state
-            warmup_workspace_idx = _loop_and_call_kernel(warmup_iterations)
-
-            if nvtx_tag is not None:
-                print(f"Starting nvtx tag {nvtx_tag}")
-                range_id = nvtx.start_range(nvtx_tag)
-
-            def run_profiling_iterations() -> None:
-                _loop_and_call_kernel(iterations, warmup_workspace_idx)
-
-            elapsed_time = _measure_with_cuda_event(run_profiling_iterations)
-
-            if nvtx_tag is not None:
-                nvtx.end_range(range_id)
-
-    # Destroy events
-    err = cuda_driver.cuEventDestroy(start_event)
-    _cuda_success(err, "Error on destroying event")
-    err = cuda_driver.cuEventDestroy(end_event)
-    _cuda_success(err, "Error on destroying event")
+                with _nvtx_range(nvtx, nvtx_tag):
+                    elapsed_time = _measure_with_cuda_event(run_profiling_iterations)
+    finally:
+        _destroy_events(start_event, end_event)
 
     return elapsed_time / iterations * 1e3
 
@@ -929,46 +968,48 @@ def _benchmark_for_autotune(
         err, cache_ptr = cuda_driver.cuMemAlloc(int(num_l2_cache_bytes))
         _cuda_success(err, "Error on allocating memory")
 
-    start_event, end_event = _create_timing_events(current_stream)
     try:
-        # warmup
-        for _ in range(warmup_iterations):
-            callable(*args, **kwargs)
+        start_event, end_event = _create_timing_events(current_stream)
+        try:
+            # warmup
+            for _ in range(warmup_iterations):
+                callable(*args, **kwargs)
 
-        _time = 0
-        execution_time_ms = []
-        for _ in range(iterations):
-            if use_cold_l2:
-                # clear L2 cache by memset to zero for every run
-                err = cuda_driver.cuMemsetD32Async(
-                    cache_ptr, 0, int(num_l2_cache_bytes // 4), current_stream
+            _time = 0
+            execution_time_ms = []
+            for _ in range(iterations):
+                if use_cold_l2:
+                    # clear L2 cache by memset to zero for every run
+                    err = cuda_driver.cuMemsetD32Async(
+                        cache_ptr, 0, int(num_l2_cache_bytes // 4), current_stream
+                    )
+                    _cuda_success(err, "Error on memset")
+                err = cuda_driver.cuEventRecord(start_event, current_stream)
+                _cuda_success(err, "Error on recording event")
+                callable(*args, **kwargs)
+                err = cuda_driver.cuEventRecord(end_event, current_stream)
+                _cuda_success(err, "Error on recording event")
+                err = cuda_driver.cuEventSynchronize(end_event)
+                _cuda_success(err, "Error on synchronizing event")
+                err, elapsed_time = cuda_driver.cuEventElapsedTime(
+                    start_event, end_event
                 )
-                _cuda_success(err, "Error on memset")
-            err = cuda_driver.cuEventRecord(start_event, current_stream)
-            _cuda_success(err, "Error on recording event")
-            callable(*args, **kwargs)
-            err = cuda_driver.cuEventRecord(end_event, current_stream)
-            _cuda_success(err, "Error on recording event")
-            err = cuda_driver.cuEventSynchronize(end_event)
-            _cuda_success(err, "Error on synchronizing event")
-            err, elapsed_time = cuda_driver.cuEventElapsedTime(start_event, end_event)
-            _cuda_success(err, "Error on querying event")
-            execution_time_ms.append(elapsed_time)
-        # unit: us
-        time_us = sum(execution_time_ms) * 1e3 / len(execution_time_ms)
-    except Exception as e:
-        print(f"This config execution error: {e}")
-        time_us = float("inf")
+                _cuda_success(err, "Error on querying event")
+                execution_time_ms.append(elapsed_time)
+            # unit: us
+            time_us = sum(execution_time_ms) * 1e3 / len(execution_time_ms)
+        except Exception as e:
+            print(f"This config execution error: {e}")
+            time_us = float("inf")
+        finally:
+            _destroy_events(start_event, end_event)
+    finally:
+        if use_cold_l2:
+            err = cuda_driver.cuMemFree(cache_ptr)
+            _cuda_success(err, "Error on freeing memory")
+
     if print_verbose:
         print(f"Execution time: {time_us:.4f} us")
-
-    if use_cold_l2:
-        err = cuda_driver.cuMemFree(cache_ptr)
-        _cuda_success(err, "Error on freeing memory")
-    err = cuda_driver.cuEventDestroy(start_event)
-    _cuda_success(err, "Error on destroying event")
-    err = cuda_driver.cuEventDestroy(end_event)
-    _cuda_success(err, "Error on destroying event")
     return time_us
 
 
