@@ -31,6 +31,7 @@ from ..base_dsl.jit_executor import (
     JitModule,
     ExecutionArgs,
     JitFunctionArtifacts,
+    _FAST_PATH_FALLBACK,
     _notify_library_unload,
 )
 from ..base_dsl.compiler import HostTarget
@@ -154,6 +155,19 @@ class CudaDialectJitCompiledFunction(JitCompiledFunction):
             )
 
     def __call__(self, *args: Any, **kwargs: Any) -> int | None:
+        executor = self._default_executor
+        if (
+            executor is not None
+            and not kwargs
+            and self.total_added_arguments == 0
+            and self._pyir_spec is None
+            and len(args) == self.execution_args._meta.arg_count
+        ):
+            fast = executor._fast_launch
+            if fast is not None:
+                res = fast(args)
+                if res is not _FAST_PATH_FALLBACK:
+                    return res
         n = self.execution_args._meta.arg_count
         n_extra = max(0, len(args) - n)
         if n_extra != self.total_added_arguments:
