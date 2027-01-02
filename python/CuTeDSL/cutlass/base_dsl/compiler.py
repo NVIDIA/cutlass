@@ -2280,7 +2280,7 @@ class CompileCallable:
         finalize_hook = kwargs.pop("trace_finalize_hooks", None)
 
         kwargs["compile_only"] = True
-        kwargs["no_cache"] = True
+        kwargs.setdefault("no_cache", False)
 
         if inspect.isfunction(func):
             # regular function
