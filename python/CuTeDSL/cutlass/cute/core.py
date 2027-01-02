@@ -60,6 +60,7 @@ from cutlass.base_dsl.ast_helpers import (
     check_printf_placeholder_count as _check_printf_placeholder_count,
     translate_printf_format as _translate_printf_format,
 )
+from cutlass.base_dsl.native_struct import resolve_class_annotations
 from cutlass.base_dsl.typing import Int8 as _BaseInt8
 from cutlass.base_dsl.typing import Pointer as _BasePointer
 
@@ -6231,8 +6232,8 @@ class struct:
         """
         self._cls = cls
         self.__name__ = f"cute.struct::{cls.__name__}"
-        # Get the class annotations
-        self._annotations = getattr(cls, "__annotations__", {})
+        # Get and resolve the class annotations (supports PEP 563 & local scopes)
+        self._annotations = resolve_class_annotations(cls)
         # Create a dictionary to store the offsets
         self._offsets: Dict[str, int] = {}
 
@@ -6445,8 +6446,10 @@ class union(struct):
         """
         object.__setattr__(self, "_cls", cls)
         object.__setattr__(self, "__name__", f"cute.union::{cls.__name__}")
-        # Get the class annotations
-        object.__setattr__(self, "_annotations", getattr(cls, "__annotations__", {}))
+        # Get and resolve the class annotations (supports PEP 563 & local scopes)
+        object.__setattr__(
+            self, "_annotations", resolve_class_annotations(cls)
+        )
         # Create a dictionary to store the offsets (all zeros for union)
         object.__setattr__(self, "_offsets", {})
 
@@ -6500,7 +6503,7 @@ class union(struct):
             else:
                 raise TypeError(
                     f"Union element only support struct/array/DSL scalar, "
-                    f"but got `{item.__qualname__}`"
+                    f"but got `{getattr(item, '__qualname__', repr(item))}`"
                 )
             # Union alignment is the maximum alignment of all members
             max_alignment = max(max_alignment, sub_align)

@@ -96,6 +96,7 @@ from typing import Protocol, cast
 
 import cutlass
 from cutlass import cute
+from cutlass.base_dsl.native_struct import resolve_class_annotations
 from cutlass.cute.typing import Integer, Numeric
 
 
@@ -414,7 +415,10 @@ class B32PayloadCodec:
         """
         annotations = getattr(struct_cls, "_annotations", None)
         if annotations is None:
-            annotations = getattr(struct_cls, "__annotations__", None)
+            if isinstance(struct_cls, type):
+                annotations = resolve_class_annotations(struct_cls)
+            else:
+                annotations = getattr(struct_cls, "__annotations__", None)
         if not annotations:
             raise TypeError(
                 "B32PayloadCodec.from_struct expects a cute.struct or "
